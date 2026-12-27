@@ -472,6 +472,33 @@ func (e *CommandSubstitutionOutputLimitError) Unwrap() error {
 // and running through mvdan.
 var NoUnset atomic.Bool
 
+// LaunchGate is the per-substitution admission consulted by ExpandValue
+// when one is bound to its context (WithLaunchGate). Production passes it
+// only from the MCP launch path: it is the consent gate checked before
+// every $(...) an MCP config value would run. It must be short and never
+// cache a verdict.
+type LaunchGate func(ctx context.Context) error
+
+type launchGateKey struct{}
+
+// WithLaunchGate binds gate to ctx so ExpandValue consults it before each
+// command substitution. Used only by the MCP launch path; every other
+// shell consumer sees no gate and unchanged behavior.
+func WithLaunchGate(ctx context.Context, gate LaunchGate) context.Context {
+	if gate == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, launchGateKey{}, gate)
+}
+
+func launchGateFrom(ctx context.Context) LaunchGate {
+	if ctx == nil {
+		return nil
+	}
+	gate, _ := ctx.Value(launchGateKey{}).(LaunchGate)
+	return gate
+}
+
 // ExpandValue expands shell-style substitutions in a single config value.
 //
 // Supported constructs match the bash tool:
@@ -528,6 +555,23 @@ func ExpandValue(ctx context.Context, value string, env []string) (string, error
 			stderrBuf := new(bytes.Buffer)
 			runCtx, cancel := context.WithCancel(ctx)
 			defer cancel()
+			// MCP launch admission: each $(...) is admitted immediately before
+			// its statements run, so several substitutions in one field are
+			// each checked, as are nested $(...) reached through the inner
+			// runner's exec handler (gatedExternalExecHandlerOption below).
+			// This entry gate also covers builtin-only and structural
+			// substitutions ($(cat file), parameter-only bodies) whose runner
+			// never reaches the gated external handler. Boundary: once a
+			// substitution is admitted, its builtin and structural statements
+			// run without further re-checks in that runner — only external
+			// process launches are gated per command. No other ExpandValue
+			// caller carries a gate, so global shell behavior is unchanged.
+			gate := launchGateFrom(ctx)
+			if gate != nil {
+				if err := gate(runCtx); err != nil {
+					return err
+				}
+			}
 			limits := &commandSubstitutionLimitState{cancel: cancel}
 			stdout := &commandSubstitutionWriter{
 				dst:    w,
@@ -547,6 +591,19 @@ func ExpandValue(ctx context.Context, value string, env []string) (string, error
 			// like an MCP server's "env" entry resolve from .env — but no
 			// child process of the substitution inherits them.
 			substEnv := envkit.Child(env)
+			// The nested runner's exec handler: the standard chain when no
+			// gate is bound (unchanged global behavior), or the same chain
+			// with every external process launch admitted first.
+			execOpt := execHandlerOption(s.blockFuncs, nil)
+			if gate != nil {
+				// Gate external process launches inside the admitted
+				// runner, including launches from nested $(...) that
+				// mvdan's internal substitution callback never surfaces
+				// to the outer CmdSubst hook. Builtins above the base
+				// handler stay unmodified; the entry gate above already
+				// admitted them.
+				execOpt = gatedExternalExecHandlerOption(s.blockFuncs, gate)
+			}
 			runnerOpts := []interp.RunnerOption{
 				interp.StdIO(nil, stdout, stderr),
 				interp.Interactive(false),
@@ -556,7 +613,7 @@ func ExpandValue(ctx context.Context, value string, env []string) (string, error
 				// parent's ctx-driven kill, and the parent Run's pid
 				// registration already covers what the hooks abandon
 				// path needs.
-				execHandlerOption(s.blockFuncs, nil),
+				execOpt,
 			}
 			if strict {
 				// Match the outer NoUnset: an unset $VAR inside

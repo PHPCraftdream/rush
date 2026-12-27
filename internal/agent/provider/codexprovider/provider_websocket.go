@@ -72,6 +72,10 @@ type WebSocketRequest struct {
 	// CredentialCurrent reports credential-only currency; a busy lease whose
 	// credential rotated survives sweeps and retires at Release.
 	CredentialCurrent func() bool
+	// Admit carries the consent gate bound to the snapshot that produced
+	// Policy. The transport runs it at dial and at every established write;
+	// a denial surfaces as the gate's original typed error. Nil allows.
+	Admit func(context.Context) error
 }
 
 type websocketObjectAcceptanceKey struct{}
@@ -118,6 +122,15 @@ type WebSocketOptions struct {
 	Current     func() (WebSocketPolicy, error)
 	EncodeFrame func([]byte) ([]byte, error)
 	HTTPClient  func() (*http.Client, error)
+	// CurrentWithAdmission returns the policy AND its consent gate
+	// atomically from one snapshot read, so the gate is bound to the exact
+	// snapshot that produced the policy and can never be restamped from a
+	// second read between the two. Optional: when nil (existing callback
+	// test constructors), only Current is used and no gate is enforced
+	// here. The gate does its own epoch+grants revalidation per call; it
+	// must only run outside the manager mutex (StillCurrent stays
+	// memory-only).
+	CurrentWithAdmission func() (WebSocketPolicy, func(context.Context) error, error)
 	// Endpoint is intentionally private: production always uses the Codex origin.
 	endpoint string
 }
@@ -138,90 +151,136 @@ func closedBeforeAnyFrame(err error) bool {
 // retried once: the rejected connection is retired, so the next exchange opens
 // a fresh connection whose first frame is necessarily a full one.
 func (m *languageModel) streamWebSocket(ctx context.Context, payload []byte, userAgent string, yield func(fantasy.StreamPart) bool, obs *transportObservation) bool {
-	handled, retryFull := m.streamWebSocketOnce(ctx, payload, userAgent, yield, obs, true)
+	handled, retryFull, usedAdmit := m.streamWebSocketOnce(ctx, payload, userAgent, yield, obs, true, nil)
 	if !retryFull {
 		return handled
 	}
 	obs.recovered++
-	handled, _ = m.streamWebSocketOnce(ctx, payload, userAgent, yield, obs, false)
+	handled, _, _ = m.streamWebSocketOnce(ctx, payload, userAgent, yield, obs, false, usedAdmit)
 	return handled
 }
 
-func (m *languageModel) streamWebSocketOnce(ctx context.Context, payload []byte, userAgent string, yield func(fantasy.StreamPart) bool, obs *transportObservation, allowRecovery bool) (handled, retryFull bool) {
+func (m *languageModel) streamWebSocketOnce(ctx context.Context, payload []byte, userAgent string, yield func(fantasy.StreamPart) bool, obs *transportObservation, allowRecovery bool, priorAdmit func(context.Context) error) (handled, retryFull bool, usedAdmit func(context.Context) error) {
 	options := m.provider.websocket
 	if options == nil || ctx.Value(cliprovider.TitleGenerationContextKey) == true {
-		return false, false
+		return false, false, nil
 	}
 	if options.Manager.Closed() {
 		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeError, Error: errors.New("openai-codex websocket owner closed")})
-		return true, false
+		return true, false, nil
 	}
 	conversation, _ := ctx.Value(cliprovider.SessionIDContextKey).(string)
-	policy, err := options.Current()
+	// A chain recovery re-admits the carried gate BEFORE recapturing, so a
+	// reload between attempts can never restamp the gate from a newer
+	// snapshot ahead of the check.
+	if err := revalidateUsedAdmission(ctx, priorAdmit); err != nil {
+		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeError, Error: err})
+		return true, false, nil
+	}
+	policy, usedAdmit, err := m.currentPolicyWithAdmission(options)
 	if err != nil {
 		options.Manager.InvalidateConversation(conversation)
 		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeError, Error: err})
-		return true, false
+		return true, false, nil
 	}
 	if policy.Transport == WebSocketTransportHTTP {
 		options.Manager.InvalidateConversation(conversation)
 		obs.useHTTP(fallbackPolicyHTTP)
-		return false, false
+		return false, false, nil
 	}
 	if conversation == "" {
 		obs.useHTTP(fallbackNoConversation)
-		return false, false
+		return false, false, nil
 	}
 	frame, err := options.EncodeFrame(payload)
 	if err != nil {
 		obs.useHTTP(fallbackFrameEncode)
-		return false, false
+		return false, false, nil
 	}
 	used, ok := m.provider.source.Current()
 	if !ok || strings.TrimSpace(used.AccessToken) == "" {
 		options.Manager.InvalidateConversation(conversation)
 		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeError, Error: errors.New("openai-codex OAuth credentials unavailable")})
-		return true, false
+		return true, false, nil
 	}
 	acceptance, _ := ctx.Value(websocketObjectAcceptanceKey{}).(*websocketObjectAcceptance)
 	lease := WebSocketLease(nil)
 	for attempt := 0; attempt < 2; attempt++ {
 		if attempt > 0 {
-			policy, err = options.Current()
-			if err != nil {
+			if policy, usedAdmit, err = m.currentPolicyWithAdmission(options); err != nil {
 				options.Manager.InvalidateConversation(conversation)
 				yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeError, Error: err})
-				return true, false
+				return true, false, nil
 			}
 			if policy.Transport == WebSocketTransportHTTP {
 				obs.useHTTP(fallbackPolicyHTTP)
-				return false, false
+				return false, false, nil
 			}
 		}
-		lease, err = options.Manager.Acquire(ctx, m.webSocketConnectionOptions(options, policy, used, conversation, userAgent))
+		request := m.webSocketConnectionOptions(options, policy, used, conversation, userAgent)
+		request.Admit = usedAdmit
+		lease, err = options.Manager.Acquire(ctx, request)
 		if err == nil {
 			break
+		}
+		// Typed admission denial: terminal. It comes before the 401 refresh
+		// and before any HTTP fallback, and the gate's original error is
+		// surfaced unchanged. Any existing idle connection of the
+		// conversation is retired so it cannot be reused under a denied
+		// policy.
+		if isAdmissionDenied(err) {
+			options.Manager.InvalidateConversation(conversation)
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeError, Error: err})
+			return true, false, nil
+		}
+		// Revalidate the used gate once before either fallback or the 401
+		// refresh: Acquire can fail before its internal dial (busy
+		// conversation, capacity, unsupported endpoint), so the dial-time
+		// gate never ran, and the refresh itself must not proceed under a
+		// denied policy.
+		if admitErr := revalidateUsedAdmission(ctx, usedAdmit); admitErr != nil {
+			options.Manager.InvalidateConversation(conversation)
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeError, Error: admitErr})
+			return true, false, nil
 		}
 		if !options.Manager.UnauthorizedHandshake(err) {
 			obs.useHTTP(fallbackAcquire)
 			slog.Debug("responses transport: websocket unavailable, using http", "provider", Name, "reason", fallbackAcquire, "error", err.Error())
-			return false, false
+			return false, false, nil
 		}
-		if attempt != 0 || m.provider.source.Refresh(ctx, used) != nil {
+		if attempt != 0 {
 			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeError, Error: errors.New("openai-codex websocket authentication rejected")})
-			return true, false
+			return true, false, nil
+		}
+		// A refresh failure preserves its typed admission error; any other
+		// failure keeps the historical generic authentication rejection.
+		if refreshErr := m.provider.source.Refresh(ctx, used); refreshErr != nil {
+			if isAdmissionDenied(refreshErr) {
+				yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeError, Error: refreshErr})
+				return true, false, nil
+			}
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeError, Error: errors.New("openai-codex websocket authentication rejected")})
+			return true, false, nil
+		}
+		// The refresh can take time: recheck the OLD gate before
+		// recapturing a newer snapshot, so a denial observed while it ran is
+		// terminal and never restamped ahead of the check.
+		if admitErr := revalidateUsedAdmission(ctx, usedAdmit); admitErr != nil {
+			options.Manager.InvalidateConversation(conversation)
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeError, Error: admitErr})
+			return true, false, nil
 		}
 		current, exists := m.provider.source.Current()
 		if !exists || strings.TrimSpace(current.AccessToken) == "" || reflect.DeepEqual(current, used) {
 			options.Manager.InvalidateConversation(conversation)
 			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeError, Error: errors.New("openai-codex websocket credentials unavailable after refresh")})
-			return true, false
+			return true, false, nil
 		}
 		used = current
 	}
 	if lease == nil {
 		obs.useHTTP(fallbackAcquire)
-		return false, false
+		return false, false, nil
 	}
 	held := false
 	defer func() {
@@ -230,27 +289,36 @@ func (m *languageModel) streamWebSocketOnce(ctx context.Context, payload []byte,
 		}
 	}()
 	conn := lease.Conn()
+	// Independent used-policy revalidation after acquisition, before the
+	// freshness check and its mismatch fallback: a denial observed now is
+	// terminal — close the connection (the deferred release covers the
+	// lease) and surface the gate's typed error.
+	if err = revalidateUsedAdmission(ctx, usedAdmit); err != nil {
+		_ = conn.Close()
+		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeError, Error: err})
+		return true, false, nil
+	}
 	current, exists := m.provider.source.Current()
 	latestPolicy, policyErr := options.Current()
 	if !exists || !reflect.DeepEqual(current, used) || policyErr != nil || !reflect.DeepEqual(policy, latestPolicy) {
 		_ = conn.Close()
 		obs.useHTTP(fallbackStaleCredentials)
-		return false, false
+		return false, false, nil
 	}
 	if err = conn.BeginExchange(); err != nil {
 		_ = conn.Close()
 		obs.useHTTP(fallbackBeginExchange)
-		return false, false
+		return false, false, nil
 	}
 	if err = conn.SendRaw(ctx, frame); err != nil {
 		var send WebSocketExchangeError
 		if errors.As(err, &send) && send.RetrySafe() {
 			obs.useHTTP(fallbackSendNotSent)
-			return false, false
+			return false, false, nil
 		}
 		obs.useWebSocket(conn)
 		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeError, Error: err})
-		return true, false
+		return true, false, nil
 	}
 	obs.useWebSocket(conn)
 	reportWebSocketConnectionAge(ctx, conn)
@@ -270,6 +338,14 @@ func (m *languageModel) streamWebSocketOnce(ctx context.Context, payload []byte,
 	for {
 		raw, receiveErr := conn.ReceiveRaw(ctx)
 		if receiveErr != nil {
+			// A typed admission denial outranks the context failure and any
+			// replay/recovery classification: it is surfaced as the gate's
+			// original error, terminal, no recovery.
+			if isAdmissionDenied(receiveErr) {
+				_ = conn.Close()
+				acceptPart(fantasy.StreamPart{Type: fantasy.StreamPartTypeError, Error: receiveErr})
+				return true, false, nil
+			}
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				receiveErr = conn.Abort(ctxErr)
 			} else if allowRecovery && !state.acceptedOutput && closedBeforeAnyFrame(receiveErr) {
@@ -278,25 +354,25 @@ func (m *languageModel) streamWebSocketOnce(ctx context.Context, payload []byte,
 				// on a fresh connection.
 				slog.Warn("responses websocket closed by the provider before any frame, retrying once on a new connection", "provider", Name, "session_hash", session.HashID(conversation))
 				_ = conn.Close()
-				return false, true
+				return false, true, usedAdmit
 			}
 			acceptPart(fantasy.StreamPart{Type: fantasy.StreamPartTypeError, Error: receiveErr})
-			return true, false
+			return true, false, nil
 		}
 		if err = state.consume(raw, acceptPart); err != nil {
 			if errors.Is(err, errStreamStopped) {
 				_ = conn.Abort(err)
-				return true, false
+				return true, false, nil
 			}
 			if allowRecovery && !state.acceptedOutput && webSocketChained(conn) && codexChainRejected(raw) {
 				// Nothing was generated or delivered: retire the connection
 				// (clearing its chain state) and let the caller resend in full.
 				slog.Debug("responses websocket chain rejected before output, retrying with a full frame", "provider", Name, "session_hash", session.HashID(conversation))
 				_ = conn.Close()
-				return false, true
+				return false, true, usedAdmit
 			}
 			acceptPart(fantasy.StreamPart{Type: fantasy.StreamPartTypeError, Error: webSocketStreamFailure(conn, err, state.acceptedOutput)})
-			return true, false
+			return true, false, nil
 		}
 		if state.completed {
 			// Incomplete responses cannot establish a reusable parent connection.
@@ -309,28 +385,28 @@ func (m *languageModel) streamWebSocketOnce(ctx context.Context, payload []byte,
 			_ = json.Unmarshal(raw, &event)
 			if event.Type == "response.completed" && event.Response.Status != "completed" {
 				acceptPart(fantasy.StreamPart{Type: fantasy.StreamPartTypeError, Error: conn.Abort(errors.New("invalid Codex terminal response"))})
-				return true, false
+				return true, false, nil
 			}
 			if event.Type == "response.incomplete" && event.Response.Status != "incomplete" {
 				acceptPart(fantasy.StreamPart{Type: fantasy.StreamPartTypeError, Error: conn.Abort(errors.New("invalid Codex terminal response"))})
-				return true, false
+				return true, false, nil
 			}
 			if event.Type != "response.completed" && event.Type != "response.incomplete" {
 				acceptPart(fantasy.StreamPart{Type: fantasy.StreamPartTypeError, Error: conn.Abort(errors.New("invalid Codex terminal response"))})
-				return true, false
+				return true, false, nil
 			}
 			state.finish(acceptPart)
 			if event.Type == "response.incomplete" && event.Response.Status == "incomplete" {
 				_ = conn.Close()
-				return true, false
+				return true, false, nil
 			}
 			if !allAccepted || !finishAccepted || ctx.Err() != nil {
 				_ = conn.Close()
-				return true, false
+				return true, false, nil
 			}
 			if event.Type != "response.completed" || event.Response.Status != "completed" {
 				_ = conn.Close()
-				return true, false
+				return true, false, nil
 			}
 			if acceptance != nil {
 				acceptance.hold(func(accepted bool) {
@@ -347,9 +423,40 @@ func (m *languageModel) streamWebSocketOnce(ctx context.Context, payload []byte,
 			} else if err = conn.MarkCompleted(); err != nil {
 				acceptPart(fantasy.StreamPart{Type: fantasy.StreamPartTypeError, Error: conn.Abort(err)})
 			}
-			return true, false
+			return true, false, nil
 		}
 	}
+}
+
+func (m *languageModel) currentPolicyWithAdmission(options *WebSocketOptions) (WebSocketPolicy, func(context.Context) error, error) {
+	if options.CurrentWithAdmission != nil {
+		return options.CurrentWithAdmission()
+	}
+	policy, err := options.Current()
+	return policy, nil, err
+}
+
+// revalidateUsedAdmission runs the gate captured with the used policy. The
+// gate re-checks its captured consent artefact (epoch and grants) per call;
+// nil allows.
+func revalidateUsedAdmission(ctx context.Context, admit func(context.Context) error) error {
+	if admit == nil {
+		return nil
+	}
+	return admit(ctx)
+}
+
+// admissionTerminal classifies consent admission denials structurally: the
+// concrete error type lives in modelkit, which codexprovider cannot import
+// (dependency cycle).
+type admissionTerminal interface{ AdmissionTerminal() bool }
+
+// isAdmissionDenied reports a terminal consent admission denial. Denials on
+// the wire surface as the gate's original typed error, so classification is
+// a pure errors.As.
+func isAdmissionDenied(err error) bool {
+	var terminal admissionTerminal
+	return errors.As(err, &terminal) && terminal.AdmissionTerminal()
 }
 
 func (m *languageModel) webSocketConnectionOptions(options *WebSocketOptions, policy WebSocketPolicy, token oauth.Token, conversation, userAgent string) WebSocketRequest {

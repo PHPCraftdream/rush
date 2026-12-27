@@ -76,6 +76,11 @@ type ResponsesWSOptions struct {
 	// Release, and is never reused. When nil, StillCurrent keeps its
 	// combined credential-and-policy semantics.
 	CredentialCurrent func() bool
+	// Admit is an optional consent gate invoked with the caller's context
+	// before the handshake dial; a denial is returned as-is. The same
+	// callback gates every established on-wire write at the outbound
+	// net.Conn with the current operation context.
+	Admit func(context.Context) error
 }
 
 type ResponsesWSHandshakeError struct {
@@ -171,6 +176,7 @@ type ResponsesWSConn struct {
 	state            ResponsesWSSendState
 	exchangeBytes    int64
 	active           bool
+	guarded          *responsesWSCancelConn
 	hasCompleted     bool
 	closed           bool
 	closeOnce        sync.Once
@@ -267,6 +273,7 @@ func DialResponsesWebSocket(ctx context.Context, options ResponsesWSOptions) (*R
 				return nil, dialErr
 			}
 			guarded = newResponsesWSCancelConn(handshakeCtx, conn)
+			guarded.setWriteGate(options.Admit)
 			return guarded, nil
 		},
 	}
@@ -281,6 +288,11 @@ func DialResponsesWebSocket(ctx context.Context, options ResponsesWSOptions) (*R
 	}
 	if options.AuthToken != "" {
 		header.Set("Authorization", "Bearer "+options.AuthToken)
+	}
+	if options.Admit != nil {
+		if err := options.Admit(handshakeCtx); err != nil {
+			return nil, err
+		}
 	}
 	wire, response, dialErr := dialer.DialContext(handshakeCtx, endpoint.String(), header)
 	if response != nil && response.Body != nil {
@@ -322,6 +334,7 @@ func DialResponsesWebSocket(ctx context.Context, options ResponsesWSOptions) (*R
 		maxExchangeBytes: options.MaxExchangeBytes,
 		deltaEnabled:     responsesWSDeltaAllowed(options.Protocol, header),
 		delta:            responsesWSDeltaState{requireStream: options.Protocol == "codex-responses"},
+		guarded:          guarded,
 	}, nil
 }
 
@@ -439,6 +452,8 @@ func (c *ResponsesWSConn) SendRaw(ctx context.Context, frame []byte) error {
 	c.deltaMu.Unlock()
 	stopClose := contextDeadlineFunc(ctx, func() { _ = c.Close() })
 	defer stopClose()
+	c.armWriteGate(ctx)
+	defer c.disarmWriteGate()
 	c.stateMu.Lock()
 	if c.closed || c.state != ResponsesWSSendNotSent {
 		state := c.state
@@ -464,7 +479,14 @@ func (c *ResponsesWSConn) SendRaw(ctx context.Context, frame []byte) error {
 		slog.Debug("responses websocket frame sent", c.diagAttrsLocked()...)
 	}
 	c.stateMu.Unlock()
-	if err := c.wire.WriteMessage(websocket.TextMessage, wireFrame); err != nil {
+	err := c.wire.WriteMessage(websocket.TextMessage, wireFrame)
+	// A denial is returned raw even when Gorilla swallows the write error;
+	// fail() deliberately has no Unwrap, so it must never carry the denial.
+	if denial := c.writeDenial(); denial != nil {
+		_ = c.Close()
+		return denial
+	}
+	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			err = ctxErr
 		}
@@ -500,7 +522,13 @@ func (c *ResponsesWSConn) ReceiveRaw(ctx context.Context) ([]byte, error) {
 	}
 	stopClose := contextDeadlineFunc(ctx, func() { _ = c.Close() })
 	defer stopClose()
+	c.armWriteGate(ctx)
+	defer c.disarmWriteGate()
 	messageType, raw, err := c.wire.ReadMessage()
+	if denial := c.writeDenial(); denial != nil {
+		_ = c.Close()
+		return nil, denial
+	}
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			err = ctxErr
@@ -636,6 +664,9 @@ type responsesWSCancelConn struct {
 	closeOnce sync.Once
 	detached  bool
 	aborted   bool
+	gate      func(context.Context) error
+	gateCtx   context.Context
+	denied    error
 }
 
 func newResponsesWSCancelConn(ctx context.Context, conn net.Conn) *responsesWSCancelConn {

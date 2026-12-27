@@ -162,11 +162,17 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.bumpBatchResumeAttemptQuestionSeqStmt, err = db.PrepareContext(ctx, bumpBatchResumeAttemptQuestionSeq); err != nil {
 		return nil, fmt.Errorf("error preparing query BumpBatchResumeAttemptQuestionSeq: %w", err)
 	}
+	if q.bumpWebQueueItemRetryCASStmt, err = db.PrepareContext(ctx, bumpWebQueueItemRetryCAS); err != nil {
+		return nil, fmt.Errorf("error preparing query BumpWebQueueItemRetryCAS: %w", err)
+	}
 	if q.cancelAllWakeSchedulesForOwnerStmt, err = db.PrepareContext(ctx, cancelAllWakeSchedulesForOwner); err != nil {
 		return nil, fmt.Errorf("error preparing query CancelAllWakeSchedulesForOwner: %w", err)
 	}
 	if q.cancelWakeScheduleStmt, err = db.PrepareContext(ctx, cancelWakeSchedule); err != nil {
 		return nil, fmt.Errorf("error preparing query CancelWakeSchedule: %w", err)
+	}
+	if q.checkWebQueueSessionStmt, err = db.PrepareContext(ctx, checkWebQueueSession); err != nil {
+		return nil, fmt.Errorf("error preparing query CheckWebQueueSession: %w", err)
 	}
 	if q.claimWakeScheduleLeaseStmt, err = db.PrepareContext(ctx, claimWakeScheduleLease); err != nil {
 		return nil, fmt.Errorf("error preparing query ClaimWakeScheduleLease: %w", err)
@@ -176,6 +182,12 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	}
 	if q.clearSessionNoticesReactedFailedForOwnerStmt, err = db.PrepareContext(ctx, clearSessionNoticesReactedFailedForOwner); err != nil {
 		return nil, fmt.Errorf("error preparing query ClearSessionNoticesReactedFailedForOwner: %w", err)
+	}
+	if q.collectWebQueueBlobsOfRemovedItemsStmt, err = db.PrepareContext(ctx, collectWebQueueBlobsOfRemovedItems); err != nil {
+		return nil, fmt.Errorf("error preparing query CollectWebQueueBlobsOfRemovedItems: %w", err)
+	}
+	if q.commitWebQueueBlobStmt, err = db.PrepareContext(ctx, commitWebQueueBlob); err != nil {
+		return nil, fmt.Errorf("error preparing query CommitWebQueueBlob: %w", err)
 	}
 	if q.completeOnceWakeScheduleStmt, err = db.PrepareContext(ctx, completeOnceWakeSchedule); err != nil {
 		return nil, fmt.Errorf("error preparing query CompleteOnceWakeSchedule: %w", err)
@@ -212,6 +224,21 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	}
 	if q.countOpenBatchQuestionsForOwnerStmt, err = db.PrepareContext(ctx, countOpenBatchQuestionsForOwner); err != nil {
 		return nil, fmt.Errorf("error preparing query CountOpenBatchQuestionsForOwner: %w", err)
+	}
+	if q.countWebQueueCanceledItemsStmt, err = db.PrepareContext(ctx, countWebQueueCanceledItems); err != nil {
+		return nil, fmt.Errorf("error preparing query CountWebQueueCanceledItems: %w", err)
+	}
+	if q.countWebQueueEditRemoveUsageStmt, err = db.PrepareContext(ctx, countWebQueueEditRemoveUsage); err != nil {
+		return nil, fmt.Errorf("error preparing query CountWebQueueEditRemoveUsage: %w", err)
+	}
+	if q.countWebQueueMutationReceiptsStmt, err = db.PrepareContext(ctx, countWebQueueMutationReceipts); err != nil {
+		return nil, fmt.Errorf("error preparing query CountWebQueueMutationReceipts: %w", err)
+	}
+	if q.countWebQueuePendingItemsStmt, err = db.PrepareContext(ctx, countWebQueuePendingItems); err != nil {
+		return nil, fmt.Errorf("error preparing query CountWebQueuePendingItems: %w", err)
+	}
+	if q.countWebQueueStagedBytesStmt, err = db.PrepareContext(ctx, countWebQueueStagedBytes); err != nil {
+		return nil, fmt.Errorf("error preparing query CountWebQueueStagedBytes: %w", err)
 	}
 	if q.createBatchAdoptParkCursorIfAbsentStmt, err = db.PrepareContext(ctx, createBatchAdoptParkCursorIfAbsent); err != nil {
 		return nil, fmt.Errorf("error preparing query CreateBatchAdoptParkCursorIfAbsent: %w", err)
@@ -254,6 +281,9 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	}
 	if q.deleteBatchSubtreeStmt, err = db.PrepareContext(ctx, deleteBatchSubtree); err != nil {
 		return nil, fmt.Errorf("error preparing query DeleteBatchSubtree: %w", err)
+	}
+	if q.deleteExpiredStagedWebQueueBlobsStmt, err = db.PrepareContext(ctx, deleteExpiredStagedWebQueueBlobs); err != nil {
+		return nil, fmt.Errorf("error preparing query DeleteExpiredStagedWebQueueBlobs: %w", err)
 	}
 	if q.deleteFileStmt, err = db.PrepareContext(ctx, deleteFile); err != nil {
 		return nil, fmt.Errorf("error preparing query DeleteFile: %w", err)
@@ -438,6 +468,15 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.getWakeScheduleStmt, err = db.PrepareContext(ctx, getWakeSchedule); err != nil {
 		return nil, fmt.Errorf("error preparing query GetWakeSchedule: %w", err)
 	}
+	if q.getWebQueueBlobStmt, err = db.PrepareContext(ctx, getWebQueueBlob); err != nil {
+		return nil, fmt.Errorf("error preparing query GetWebQueueBlob: %w", err)
+	}
+	if q.getWebQueueItemStmt, err = db.PrepareContext(ctx, getWebQueueItem); err != nil {
+		return nil, fmt.Errorf("error preparing query GetWebQueueItem: %w", err)
+	}
+	if q.getWebQueueOpReceiptStmt, err = db.PrepareContext(ctx, getWebQueueOpReceipt); err != nil {
+		return nil, fmt.Errorf("error preparing query GetWebQueueOpReceipt: %w", err)
+	}
 	if q.hasOutstandingRunQueueEntryForSessionStmt, err = db.PrepareContext(ctx, hasOutstandingRunQueueEntryForSession); err != nil {
 		return nil, fmt.Errorf("error preparing query HasOutstandingRunQueueEntryForSession: %w", err)
 	}
@@ -482,6 +521,15 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	}
 	if q.insertWakeScheduleStmt, err = db.PrepareContext(ctx, insertWakeSchedule); err != nil {
 		return nil, fmt.Errorf("error preparing query InsertWakeSchedule: %w", err)
+	}
+	if q.insertWebQueueBlobStmt, err = db.PrepareContext(ctx, insertWebQueueBlob); err != nil {
+		return nil, fmt.Errorf("error preparing query InsertWebQueueBlob: %w", err)
+	}
+	if q.insertWebQueueItemStmt, err = db.PrepareContext(ctx, insertWebQueueItem); err != nil {
+		return nil, fmt.Errorf("error preparing query InsertWebQueueItem: %w", err)
+	}
+	if q.insertWebQueueOpReceiptStmt, err = db.PrepareContext(ctx, insertWebQueueOpReceipt); err != nil {
+		return nil, fmt.Errorf("error preparing query InsertWebQueueOpReceipt: %w", err)
 	}
 	if q.leaseRunQueueEntryByIDStmt, err = db.PrepareContext(ctx, leaseRunQueueEntryByID); err != nil {
 		return nil, fmt.Errorf("error preparing query LeaseRunQueueEntryByID: %w", err)
@@ -600,6 +648,15 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.listWakeSchedulesForOwnerStmt, err = db.PrepareContext(ctx, listWakeSchedulesForOwner); err != nil {
 		return nil, fmt.Errorf("error preparing query ListWakeSchedulesForOwner: %w", err)
 	}
+	if q.listWebQueueActionablePageStmt, err = db.PrepareContext(ctx, listWebQueueActionablePage); err != nil {
+		return nil, fmt.Errorf("error preparing query ListWebQueueActionablePage: %w", err)
+	}
+	if q.listWebQueueDonePageStmt, err = db.PrepareContext(ctx, listWebQueueDonePage); err != nil {
+		return nil, fmt.Errorf("error preparing query ListWebQueueDonePage: %w", err)
+	}
+	if q.listWebQueueStateCountsStmt, err = db.PrepareContext(ctx, listWebQueueStateCounts); err != nil {
+		return nil, fmt.Errorf("error preparing query ListWebQueueStateCounts: %w", err)
+	}
 	if q.markBatchEffectOperationUnknownStmt, err = db.PrepareContext(ctx, markBatchEffectOperationUnknown); err != nil {
 		return nil, fmt.Errorf("error preparing query MarkBatchEffectOperationUnknown: %w", err)
 	}
@@ -620,6 +677,9 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	}
 	if q.nextDueWakeScheduleAtStmt, err = db.PrepareContext(ctx, nextDueWakeScheduleAt); err != nil {
 		return nil, fmt.Errorf("error preparing query NextDueWakeScheduleAt: %w", err)
+	}
+	if q.nextWebQueueItemSeqStmt, err = db.PrepareContext(ctx, nextWebQueueItemSeq); err != nil {
+		return nil, fmt.Errorf("error preparing query NextWebQueueItemSeq: %w", err)
 	}
 	if q.projectBatchNodeStmt, err = db.PrepareContext(ctx, projectBatchNode); err != nil {
 		return nil, fmt.Errorf("error preparing query ProjectBatchNode: %w", err)
@@ -680,6 +740,9 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	}
 	if q.settleSessionNoticeReactedFailedForSnapshotRowStmt, err = db.PrepareContext(ctx, settleSessionNoticeReactedFailedForSnapshotRow); err != nil {
 		return nil, fmt.Errorf("error preparing query SettleSessionNoticeReactedFailedForSnapshotRow: %w", err)
+	}
+	if q.snapshotVersionStmt, err = db.PrepareContext(ctx, snapshotVersion); err != nil {
+		return nil, fmt.Errorf("error preparing query SnapshotVersion: %w", err)
 	}
 	if q.stampInterruptedAssistantIfStillLastStmt, err = db.PrepareContext(ctx, stampInterruptedAssistantIfStillLast); err != nil {
 		return nil, fmt.Errorf("error preparing query StampInterruptedAssistantIfStillLast: %w", err)
@@ -755,6 +818,12 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	}
 	if q.updateSessionWorkerReviewerReasoningEffortStmt, err = db.PrepareContext(ctx, updateSessionWorkerReviewerReasoningEffort); err != nil {
 		return nil, fmt.Errorf("error preparing query UpdateSessionWorkerReviewerReasoningEffort: %w", err)
+	}
+	if q.updateWebQueueItemEditCASStmt, err = db.PrepareContext(ctx, updateWebQueueItemEditCAS); err != nil {
+		return nil, fmt.Errorf("error preparing query UpdateWebQueueItemEditCAS: %w", err)
+	}
+	if q.updateWebQueueItemRemoveCASStmt, err = db.PrepareContext(ctx, updateWebQueueItemRemoveCAS); err != nil {
+		return nil, fmt.Errorf("error preparing query UpdateWebQueueItemRemoveCAS: %w", err)
 	}
 	if q.upsertBatchResumeAttemptStmt, err = db.PrepareContext(ctx, upsertBatchResumeAttempt); err != nil {
 		return nil, fmt.Errorf("error preparing query UpsertBatchResumeAttempt: %w", err)
@@ -1006,6 +1075,11 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing bumpBatchResumeAttemptQuestionSeqStmt: %w", cerr)
 		}
 	}
+	if q.bumpWebQueueItemRetryCASStmt != nil {
+		if cerr := q.bumpWebQueueItemRetryCASStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing bumpWebQueueItemRetryCASStmt: %w", cerr)
+		}
+	}
 	if q.cancelAllWakeSchedulesForOwnerStmt != nil {
 		if cerr := q.cancelAllWakeSchedulesForOwnerStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing cancelAllWakeSchedulesForOwnerStmt: %w", cerr)
@@ -1014,6 +1088,11 @@ func (q *Queries) Close() error {
 	if q.cancelWakeScheduleStmt != nil {
 		if cerr := q.cancelWakeScheduleStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing cancelWakeScheduleStmt: %w", cerr)
+		}
+	}
+	if q.checkWebQueueSessionStmt != nil {
+		if cerr := q.checkWebQueueSessionStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing checkWebQueueSessionStmt: %w", cerr)
 		}
 	}
 	if q.claimWakeScheduleLeaseStmt != nil {
@@ -1029,6 +1108,16 @@ func (q *Queries) Close() error {
 	if q.clearSessionNoticesReactedFailedForOwnerStmt != nil {
 		if cerr := q.clearSessionNoticesReactedFailedForOwnerStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing clearSessionNoticesReactedFailedForOwnerStmt: %w", cerr)
+		}
+	}
+	if q.collectWebQueueBlobsOfRemovedItemsStmt != nil {
+		if cerr := q.collectWebQueueBlobsOfRemovedItemsStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing collectWebQueueBlobsOfRemovedItemsStmt: %w", cerr)
+		}
+	}
+	if q.commitWebQueueBlobStmt != nil {
+		if cerr := q.commitWebQueueBlobStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing commitWebQueueBlobStmt: %w", cerr)
 		}
 	}
 	if q.completeOnceWakeScheduleStmt != nil {
@@ -1089,6 +1178,31 @@ func (q *Queries) Close() error {
 	if q.countOpenBatchQuestionsForOwnerStmt != nil {
 		if cerr := q.countOpenBatchQuestionsForOwnerStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing countOpenBatchQuestionsForOwnerStmt: %w", cerr)
+		}
+	}
+	if q.countWebQueueCanceledItemsStmt != nil {
+		if cerr := q.countWebQueueCanceledItemsStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing countWebQueueCanceledItemsStmt: %w", cerr)
+		}
+	}
+	if q.countWebQueueEditRemoveUsageStmt != nil {
+		if cerr := q.countWebQueueEditRemoveUsageStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing countWebQueueEditRemoveUsageStmt: %w", cerr)
+		}
+	}
+	if q.countWebQueueMutationReceiptsStmt != nil {
+		if cerr := q.countWebQueueMutationReceiptsStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing countWebQueueMutationReceiptsStmt: %w", cerr)
+		}
+	}
+	if q.countWebQueuePendingItemsStmt != nil {
+		if cerr := q.countWebQueuePendingItemsStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing countWebQueuePendingItemsStmt: %w", cerr)
+		}
+	}
+	if q.countWebQueueStagedBytesStmt != nil {
+		if cerr := q.countWebQueueStagedBytesStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing countWebQueueStagedBytesStmt: %w", cerr)
 		}
 	}
 	if q.createBatchAdoptParkCursorIfAbsentStmt != nil {
@@ -1159,6 +1273,11 @@ func (q *Queries) Close() error {
 	if q.deleteBatchSubtreeStmt != nil {
 		if cerr := q.deleteBatchSubtreeStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing deleteBatchSubtreeStmt: %w", cerr)
+		}
+	}
+	if q.deleteExpiredStagedWebQueueBlobsStmt != nil {
+		if cerr := q.deleteExpiredStagedWebQueueBlobsStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing deleteExpiredStagedWebQueueBlobsStmt: %w", cerr)
 		}
 	}
 	if q.deleteFileStmt != nil {
@@ -1466,6 +1585,21 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing getWakeScheduleStmt: %w", cerr)
 		}
 	}
+	if q.getWebQueueBlobStmt != nil {
+		if cerr := q.getWebQueueBlobStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing getWebQueueBlobStmt: %w", cerr)
+		}
+	}
+	if q.getWebQueueItemStmt != nil {
+		if cerr := q.getWebQueueItemStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing getWebQueueItemStmt: %w", cerr)
+		}
+	}
+	if q.getWebQueueOpReceiptStmt != nil {
+		if cerr := q.getWebQueueOpReceiptStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing getWebQueueOpReceiptStmt: %w", cerr)
+		}
+	}
 	if q.hasOutstandingRunQueueEntryForSessionStmt != nil {
 		if cerr := q.hasOutstandingRunQueueEntryForSessionStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing hasOutstandingRunQueueEntryForSessionStmt: %w", cerr)
@@ -1539,6 +1673,21 @@ func (q *Queries) Close() error {
 	if q.insertWakeScheduleStmt != nil {
 		if cerr := q.insertWakeScheduleStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing insertWakeScheduleStmt: %w", cerr)
+		}
+	}
+	if q.insertWebQueueBlobStmt != nil {
+		if cerr := q.insertWebQueueBlobStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing insertWebQueueBlobStmt: %w", cerr)
+		}
+	}
+	if q.insertWebQueueItemStmt != nil {
+		if cerr := q.insertWebQueueItemStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing insertWebQueueItemStmt: %w", cerr)
+		}
+	}
+	if q.insertWebQueueOpReceiptStmt != nil {
+		if cerr := q.insertWebQueueOpReceiptStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing insertWebQueueOpReceiptStmt: %w", cerr)
 		}
 	}
 	if q.leaseRunQueueEntryByIDStmt != nil {
@@ -1736,6 +1885,21 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing listWakeSchedulesForOwnerStmt: %w", cerr)
 		}
 	}
+	if q.listWebQueueActionablePageStmt != nil {
+		if cerr := q.listWebQueueActionablePageStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing listWebQueueActionablePageStmt: %w", cerr)
+		}
+	}
+	if q.listWebQueueDonePageStmt != nil {
+		if cerr := q.listWebQueueDonePageStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing listWebQueueDonePageStmt: %w", cerr)
+		}
+	}
+	if q.listWebQueueStateCountsStmt != nil {
+		if cerr := q.listWebQueueStateCountsStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing listWebQueueStateCountsStmt: %w", cerr)
+		}
+	}
 	if q.markBatchEffectOperationUnknownStmt != nil {
 		if cerr := q.markBatchEffectOperationUnknownStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing markBatchEffectOperationUnknownStmt: %w", cerr)
@@ -1769,6 +1933,11 @@ func (q *Queries) Close() error {
 	if q.nextDueWakeScheduleAtStmt != nil {
 		if cerr := q.nextDueWakeScheduleAtStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing nextDueWakeScheduleAtStmt: %w", cerr)
+		}
+	}
+	if q.nextWebQueueItemSeqStmt != nil {
+		if cerr := q.nextWebQueueItemSeqStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing nextWebQueueItemSeqStmt: %w", cerr)
 		}
 	}
 	if q.projectBatchNodeStmt != nil {
@@ -1869,6 +2038,11 @@ func (q *Queries) Close() error {
 	if q.settleSessionNoticeReactedFailedForSnapshotRowStmt != nil {
 		if cerr := q.settleSessionNoticeReactedFailedForSnapshotRowStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing settleSessionNoticeReactedFailedForSnapshotRowStmt: %w", cerr)
+		}
+	}
+	if q.snapshotVersionStmt != nil {
+		if cerr := q.snapshotVersionStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing snapshotVersionStmt: %w", cerr)
 		}
 	}
 	if q.stampInterruptedAssistantIfStillLastStmt != nil {
@@ -1996,6 +2170,16 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing updateSessionWorkerReviewerReasoningEffortStmt: %w", cerr)
 		}
 	}
+	if q.updateWebQueueItemEditCASStmt != nil {
+		if cerr := q.updateWebQueueItemEditCASStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing updateWebQueueItemEditCASStmt: %w", cerr)
+		}
+	}
+	if q.updateWebQueueItemRemoveCASStmt != nil {
+		if cerr := q.updateWebQueueItemRemoveCASStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing updateWebQueueItemRemoveCASStmt: %w", cerr)
+		}
+	}
 	if q.upsertBatchResumeAttemptStmt != nil {
 		if cerr := q.upsertBatchResumeAttemptStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing upsertBatchResumeAttemptStmt: %w", cerr)
@@ -2106,11 +2290,15 @@ type Queries struct {
 	batchRetentionRootsStmt                              *sql.Stmt
 	batchRetentionWriterStmt                             *sql.Stmt
 	bumpBatchResumeAttemptQuestionSeqStmt                *sql.Stmt
+	bumpWebQueueItemRetryCASStmt                         *sql.Stmt
 	cancelAllWakeSchedulesForOwnerStmt                   *sql.Stmt
 	cancelWakeScheduleStmt                               *sql.Stmt
+	checkWebQueueSessionStmt                             *sql.Stmt
 	claimWakeScheduleLeaseStmt                           *sql.Stmt
 	cleanupExpiredLeasesStmt                             *sql.Stmt
 	clearSessionNoticesReactedFailedForOwnerStmt         *sql.Stmt
+	collectWebQueueBlobsOfRemovedItemsStmt               *sql.Stmt
+	commitWebQueueBlobStmt                               *sql.Stmt
 	completeOnceWakeScheduleStmt                         *sql.Stmt
 	consumeBatchAnswerStmt                               *sql.Stmt
 	countActiveWakeSchedulesForOwnerStmt                 *sql.Stmt
@@ -2123,6 +2311,11 @@ type Queries struct {
 	countMessagesMissingUsageStmt                        *sql.Stmt
 	countMessagesMissingUsageInRangeStmt                 *sql.Stmt
 	countOpenBatchQuestionsForOwnerStmt                  *sql.Stmt
+	countWebQueueCanceledItemsStmt                       *sql.Stmt
+	countWebQueueEditRemoveUsageStmt                     *sql.Stmt
+	countWebQueueMutationReceiptsStmt                    *sql.Stmt
+	countWebQueuePendingItemsStmt                        *sql.Stmt
+	countWebQueueStagedBytesStmt                         *sql.Stmt
 	createBatchAdoptParkCursorIfAbsentStmt               *sql.Stmt
 	createBatchAdoptionIfAbsentStmt                      *sql.Stmt
 	createBatchControlRequestStmt                        *sql.Stmt
@@ -2137,6 +2330,7 @@ type Queries struct {
 	deleteBatchResumeEventsStmt                          *sql.Stmt
 	deleteBatchRunnerCheckpointIfIdleStmt                *sql.Stmt
 	deleteBatchSubtreeStmt                               *sql.Stmt
+	deleteExpiredStagedWebQueueBlobsStmt                 *sql.Stmt
 	deleteFileStmt                                       *sql.Stmt
 	deleteMessageStmt                                    *sql.Stmt
 	deleteMessageIfTerminalStmt                          *sql.Stmt
@@ -2198,6 +2392,9 @@ type Queries struct {
 	getUsageByHourStmt                                   *sql.Stmt
 	getUsageByModelStmt                                  *sql.Stmt
 	getWakeScheduleStmt                                  *sql.Stmt
+	getWebQueueBlobStmt                                  *sql.Stmt
+	getWebQueueItemStmt                                  *sql.Stmt
+	getWebQueueOpReceiptStmt                             *sql.Stmt
 	hasOutstandingRunQueueEntryForSessionStmt            *sql.Stmt
 	hasPendingBatchStopStmt                              *sql.Stmt
 	incrementSessionCostStmt                             *sql.Stmt
@@ -2213,6 +2410,9 @@ type Queries struct {
 	insertSessionDriverStmt                              *sql.Stmt
 	insertSessionNoticeStmt                              *sql.Stmt
 	insertWakeScheduleStmt                               *sql.Stmt
+	insertWebQueueBlobStmt                               *sql.Stmt
+	insertWebQueueItemStmt                               *sql.Stmt
+	insertWebQueueOpReceiptStmt                          *sql.Stmt
 	leaseRunQueueEntryByIDStmt                           *sql.Stmt
 	listAllSessionsStmt                                  *sql.Stmt
 	listAllUserMessagesStmt                              *sql.Stmt
@@ -2252,6 +2452,9 @@ type Queries struct {
 	listSubSessionsStmt                                  *sql.Stmt
 	listUserMessagesBySessionStmt                        *sql.Stmt
 	listWakeSchedulesForOwnerStmt                        *sql.Stmt
+	listWebQueueActionablePageStmt                       *sql.Stmt
+	listWebQueueDonePageStmt                             *sql.Stmt
+	listWebQueueStateCountsStmt                          *sql.Stmt
 	markBatchEffectOperationUnknownStmt                  *sql.Stmt
 	markSessionNoticesReactedForOwnerStmt                *sql.Stmt
 	matchSessionPermissionStmt                           *sql.Stmt
@@ -2259,6 +2462,7 @@ type Queries struct {
 	nackRunQueueEntryNoAttemptPenaltyStmt                *sql.Stmt
 	nextBatchResumeEventRevisionStmt                     *sql.Stmt
 	nextDueWakeScheduleAtStmt                            *sql.Stmt
+	nextWebQueueItemSeqStmt                              *sql.Stmt
 	projectBatchNodeStmt                                 *sql.Stmt
 	pullPendingSessionNoticeStmt                         *sql.Stmt
 	purgeSessionNoticesOlderThanStmt                     *sql.Stmt
@@ -2279,6 +2483,7 @@ type Queries struct {
 	setSessionNoticesWakeZeroPendingForOwnersStmt        *sql.Stmt
 	setSummaryMessageCreatedAtStmt                       *sql.Stmt
 	settleSessionNoticeReactedFailedForSnapshotRowStmt   *sql.Stmt
+	snapshotVersionStmt                                  *sql.Stmt
 	stampInterruptedAssistantIfStillLastStmt             *sql.Stmt
 	sumMessageUsageByDayInRangeStmt                      *sql.Stmt
 	sumMessageUsageByModelInRangeStmt                    *sql.Stmt
@@ -2304,6 +2509,8 @@ type Queries struct {
 	updateSessionWorkerReasoningEffortStmt               *sql.Stmt
 	updateSessionWorkerReviewerModelsStmt                *sql.Stmt
 	updateSessionWorkerReviewerReasoningEffortStmt       *sql.Stmt
+	updateWebQueueItemEditCASStmt                        *sql.Stmt
+	updateWebQueueItemRemoveCASStmt                      *sql.Stmt
 	upsertBatchResumeAttemptStmt                         *sql.Stmt
 	voidPendingSessionNoticeStmt                         *sql.Stmt
 	voidUndeliveredSessionNoticesForOwnerStmt            *sql.Stmt
@@ -2361,11 +2568,15 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		batchRetentionRootsStmt:                              q.batchRetentionRootsStmt,
 		batchRetentionWriterStmt:                             q.batchRetentionWriterStmt,
 		bumpBatchResumeAttemptQuestionSeqStmt:                q.bumpBatchResumeAttemptQuestionSeqStmt,
+		bumpWebQueueItemRetryCASStmt:                         q.bumpWebQueueItemRetryCASStmt,
 		cancelAllWakeSchedulesForOwnerStmt:                   q.cancelAllWakeSchedulesForOwnerStmt,
 		cancelWakeScheduleStmt:                               q.cancelWakeScheduleStmt,
+		checkWebQueueSessionStmt:                             q.checkWebQueueSessionStmt,
 		claimWakeScheduleLeaseStmt:                           q.claimWakeScheduleLeaseStmt,
 		cleanupExpiredLeasesStmt:                             q.cleanupExpiredLeasesStmt,
 		clearSessionNoticesReactedFailedForOwnerStmt:         q.clearSessionNoticesReactedFailedForOwnerStmt,
+		collectWebQueueBlobsOfRemovedItemsStmt:               q.collectWebQueueBlobsOfRemovedItemsStmt,
+		commitWebQueueBlobStmt:                               q.commitWebQueueBlobStmt,
 		completeOnceWakeScheduleStmt:                         q.completeOnceWakeScheduleStmt,
 		consumeBatchAnswerStmt:                               q.consumeBatchAnswerStmt,
 		countActiveWakeSchedulesForOwnerStmt:                 q.countActiveWakeSchedulesForOwnerStmt,
@@ -2378,6 +2589,11 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		countMessagesMissingUsageStmt:                        q.countMessagesMissingUsageStmt,
 		countMessagesMissingUsageInRangeStmt:                 q.countMessagesMissingUsageInRangeStmt,
 		countOpenBatchQuestionsForOwnerStmt:                  q.countOpenBatchQuestionsForOwnerStmt,
+		countWebQueueCanceledItemsStmt:                       q.countWebQueueCanceledItemsStmt,
+		countWebQueueEditRemoveUsageStmt:                     q.countWebQueueEditRemoveUsageStmt,
+		countWebQueueMutationReceiptsStmt:                    q.countWebQueueMutationReceiptsStmt,
+		countWebQueuePendingItemsStmt:                        q.countWebQueuePendingItemsStmt,
+		countWebQueueStagedBytesStmt:                         q.countWebQueueStagedBytesStmt,
 		createBatchAdoptParkCursorIfAbsentStmt:               q.createBatchAdoptParkCursorIfAbsentStmt,
 		createBatchAdoptionIfAbsentStmt:                      q.createBatchAdoptionIfAbsentStmt,
 		createBatchControlRequestStmt:                        q.createBatchControlRequestStmt,
@@ -2392,6 +2608,7 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		deleteBatchResumeEventsStmt:                          q.deleteBatchResumeEventsStmt,
 		deleteBatchRunnerCheckpointIfIdleStmt:                q.deleteBatchRunnerCheckpointIfIdleStmt,
 		deleteBatchSubtreeStmt:                               q.deleteBatchSubtreeStmt,
+		deleteExpiredStagedWebQueueBlobsStmt:                 q.deleteExpiredStagedWebQueueBlobsStmt,
 		deleteFileStmt:                                       q.deleteFileStmt,
 		deleteMessageStmt:                                    q.deleteMessageStmt,
 		deleteMessageIfTerminalStmt:                          q.deleteMessageIfTerminalStmt,
@@ -2453,6 +2670,9 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		getUsageByHourStmt:                                   q.getUsageByHourStmt,
 		getUsageByModelStmt:                                  q.getUsageByModelStmt,
 		getWakeScheduleStmt:                                  q.getWakeScheduleStmt,
+		getWebQueueBlobStmt:                                  q.getWebQueueBlobStmt,
+		getWebQueueItemStmt:                                  q.getWebQueueItemStmt,
+		getWebQueueOpReceiptStmt:                             q.getWebQueueOpReceiptStmt,
 		hasOutstandingRunQueueEntryForSessionStmt:            q.hasOutstandingRunQueueEntryForSessionStmt,
 		hasPendingBatchStopStmt:                              q.hasPendingBatchStopStmt,
 		incrementSessionCostStmt:                             q.incrementSessionCostStmt,
@@ -2468,6 +2688,9 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		insertSessionDriverStmt:                              q.insertSessionDriverStmt,
 		insertSessionNoticeStmt:                              q.insertSessionNoticeStmt,
 		insertWakeScheduleStmt:                               q.insertWakeScheduleStmt,
+		insertWebQueueBlobStmt:                               q.insertWebQueueBlobStmt,
+		insertWebQueueItemStmt:                               q.insertWebQueueItemStmt,
+		insertWebQueueOpReceiptStmt:                          q.insertWebQueueOpReceiptStmt,
 		leaseRunQueueEntryByIDStmt:                           q.leaseRunQueueEntryByIDStmt,
 		listAllSessionsStmt:                                  q.listAllSessionsStmt,
 		listAllUserMessagesStmt:                              q.listAllUserMessagesStmt,
@@ -2507,6 +2730,9 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		listSubSessionsStmt:                                  q.listSubSessionsStmt,
 		listUserMessagesBySessionStmt:                        q.listUserMessagesBySessionStmt,
 		listWakeSchedulesForOwnerStmt:                        q.listWakeSchedulesForOwnerStmt,
+		listWebQueueActionablePageStmt:                       q.listWebQueueActionablePageStmt,
+		listWebQueueDonePageStmt:                             q.listWebQueueDonePageStmt,
+		listWebQueueStateCountsStmt:                          q.listWebQueueStateCountsStmt,
 		markBatchEffectOperationUnknownStmt:                  q.markBatchEffectOperationUnknownStmt,
 		markSessionNoticesReactedForOwnerStmt:                q.markSessionNoticesReactedForOwnerStmt,
 		matchSessionPermissionStmt:                           q.matchSessionPermissionStmt,
@@ -2514,6 +2740,7 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		nackRunQueueEntryNoAttemptPenaltyStmt:                q.nackRunQueueEntryNoAttemptPenaltyStmt,
 		nextBatchResumeEventRevisionStmt:                     q.nextBatchResumeEventRevisionStmt,
 		nextDueWakeScheduleAtStmt:                            q.nextDueWakeScheduleAtStmt,
+		nextWebQueueItemSeqStmt:                              q.nextWebQueueItemSeqStmt,
 		projectBatchNodeStmt:                                 q.projectBatchNodeStmt,
 		pullPendingSessionNoticeStmt:                         q.pullPendingSessionNoticeStmt,
 		purgeSessionNoticesOlderThanStmt:                     q.purgeSessionNoticesOlderThanStmt,
@@ -2534,6 +2761,7 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		setSessionNoticesWakeZeroPendingForOwnersStmt:        q.setSessionNoticesWakeZeroPendingForOwnersStmt,
 		setSummaryMessageCreatedAtStmt:                       q.setSummaryMessageCreatedAtStmt,
 		settleSessionNoticeReactedFailedForSnapshotRowStmt:   q.settleSessionNoticeReactedFailedForSnapshotRowStmt,
+		snapshotVersionStmt:                                  q.snapshotVersionStmt,
 		stampInterruptedAssistantIfStillLastStmt:             q.stampInterruptedAssistantIfStillLastStmt,
 		sumMessageUsageByDayInRangeStmt:                      q.sumMessageUsageByDayInRangeStmt,
 		sumMessageUsageByModelInRangeStmt:                    q.sumMessageUsageByModelInRangeStmt,
@@ -2559,6 +2787,8 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		updateSessionWorkerReasoningEffortStmt:               q.updateSessionWorkerReasoningEffortStmt,
 		updateSessionWorkerReviewerModelsStmt:                q.updateSessionWorkerReviewerModelsStmt,
 		updateSessionWorkerReviewerReasoningEffortStmt:       q.updateSessionWorkerReviewerReasoningEffortStmt,
+		updateWebQueueItemEditCASStmt:                        q.updateWebQueueItemEditCASStmt,
+		updateWebQueueItemRemoveCASStmt:                      q.updateWebQueueItemRemoveCASStmt,
 		upsertBatchResumeAttemptStmt:                         q.upsertBatchResumeAttemptStmt,
 		voidPendingSessionNoticeStmt:                         q.voidPendingSessionNoticeStmt,
 		voidUndeliveredSessionNoticesForOwnerStmt:            q.voidUndeliveredSessionNoticesForOwnerStmt,

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/PHPCraftdream/rush/internal/config/domains/datadir"
 	"github.com/PHPCraftdream/rush/internal/config/io/fsx/fileid"
@@ -194,12 +195,61 @@ func LoadExternalMCPDocumentsStableForWorkingDir(paths []string, fingerprints ma
 	return documents, result, nil
 }
 
+// MCPLaunchEntries returns the MCP entry names one Rush raw JSON document
+// defines, sorted deterministically, excluding JSON null values and
+// disabled-only entries (an overlay must not authorize a launch).
+// Every top-level member whose key is case-insensitively "mcp" contributes
+// its entry names, so a null or non-object container cannot erase the union
+// a valid case-equivalent container already contributed. A malformed
+// document yields nil.
+func MCPLaunchEntries(data []byte) []string {
+	var root map[string]json.RawMessage
+	if json.Unmarshal(data, &root) != nil {
+		return nil
+	}
+	names := make(map[string]struct{})
+	for key, raw := range root {
+		if !strings.EqualFold(key, "mcp") {
+			continue
+		}
+		var entries map[string]json.RawMessage
+		if json.Unmarshal(raw, &entries) != nil || entries == nil {
+			// An independently null or non-object container contributes
+			// nothing but must not cancel earlier containers.
+			continue
+		}
+		for name, entry := range entries {
+			var object map[string]json.RawMessage
+			if json.Unmarshal(entry, &object) != nil || object == nil {
+				continue
+			}
+			if IsMCPDisabledOnlyEntry(object, true) {
+				continue
+			}
+			names[name] = struct{}{}
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(names))
+	for name := range names {
+		out = append(out, name)
+	}
+	slices.Sort(out)
+	return out
+}
+
 // MergeExternalMCPServersFromDocuments applies the same MCP precedence used
 // by transaction evaluation. Rush documents are already ordered from lowest
 // to highest priority, followed by external documents in global-to-project
 // order. A complete Rush definition wins over every external definition;
 // disabled-only Rush entries are overlays for an otherwise external server.
-func MergeExternalMCPServersFromDocuments(cfg *cfgmodel.Config, rushDocuments, externalDocuments []StableConfigDocument) {
+func MergeExternalMCPServersFromDocuments(cfg *cfgmodel.Config, rushDocuments, externalDocuments []StableConfigDocument, binder ...func(documentPath, name string)) {
+	var bind func(documentPath, name string)
+	if len(binder) > 0 {
+		bind = binder[0]
+	}
 	if cfg.MCP == nil {
 		cfg.MCP = make(cfgmodel.MCPs)
 	}
@@ -224,6 +274,9 @@ func MergeExternalMCPServersFromDocuments(cfg *cfgmodel.Config, rushDocuments, e
 				external.Disabled = disabled
 			}
 			cfg.MCP[name] = external
+			if bind != nil {
+				bind(document.Path, name)
+			}
 		}
 	}
 }

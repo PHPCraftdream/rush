@@ -85,6 +85,7 @@ Registry layout notes (verified this pass):
 `internal/session/proc/sessioncgroup` | 5 | Session cgroup assignment/teardown (Linux) | — | session
 `internal/session/proc/sessionlock` | 7 | Session host locks: acquire/release, register-race handling, sanitized lock file names | session host lock API | session
 `internal/session/run` | 0 | Session run family grouping | aggregates sub-packages below | session
+`internal/session/run/queueplan` | 5 | Web queue durable data layer: admission with receipts in one transaction, canonical op digests, revision CAS with the pending-freeze rule, quotas with edit/remove reserve and deletion credits, blob staging/collection, consistent snapshot paging | `Store` (Admit/Edit/Remove/Retry/Receipts), `StageBlob`/`Collect`, `Snapshot`/`SnapshotDone`, `RefusalOf` | session
 `internal/session/run/sessionrun` | 6 | Run queue and pump (run rows, costs, subtree spend) | run queue store/service API | session
 `internal/session/run/sessiontest` | 3 | Run-queue test helpers | test support | session
 `internal/session/service` | 6 | Session service facade and lifecycle | `Service` (session), lifecycle and driver APIs | session

@@ -24,6 +24,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config/domains/datadir"
 	"github.com/PHPCraftdream/rush/internal/config/io/cfgcommit"
 	"github.com/PHPCraftdream/rush/internal/config/io/docread"
+	cfgmodel "github.com/PHPCraftdream/rush/internal/config/model"
 	envresolve "github.com/PHPCraftdream/rush/internal/config/model/envresolve"
 	"github.com/PHPCraftdream/rush/internal/config/store/settings"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filelock"
@@ -172,6 +173,30 @@ func (a *consentArtefact) admit(ctx context.Context) error {
 		return fmt.Errorf("no project consent record: %w", ErrConsentEpochChanged)
 	}
 	return a.publish(ctx, func() error { return nil })
+}
+
+// AuthorizeMCPLaunch implements cfgmodel.MCPLaunchAdmission for the captured
+// artefact: one bounded live-record admission per MCP launch, serialized
+// against the revoker under the same file lock as every grant and revoke.
+// It compares the captured epoch and grant set as a whole — never
+// per-command — so a stale artefact is denied outright instead of being
+// merged with the current record, and no lock or read failure ever grants.
+// A nil artefact (a strict store whose record could not be captured) denies.
+func (a *consentArtefact) AuthorizeMCPLaunch(ctx context.Context) error {
+	return a.admit(ctx)
+}
+
+// LaunchAdmission returns the artefact a strict screen captured, as the
+// launch admission to pin onto project-derived MCP definitions. A nil or
+// non-strict screen gates nothing (consent is not required); a strict screen
+// whose capture failed returns a typed-nil artefact whose
+// AuthorizeMCPLaunch denies, so the candidate never publishes an ungated
+// project definition.
+func (s *ConsentScreen) LaunchAdmission() cfgmodel.MCPLaunchAdmission {
+	if s == nil || !s.strict {
+		return nil
+	}
+	return s.artefact
 }
 
 // approvedCommands fails closed: an unreadable record approves nothing.
@@ -414,6 +439,21 @@ func (c *ConsentScreen) ProviderAdmission() func(ctx context.Context, providerID
 		}
 		return nil
 	}
+}
+
+// HookAdmission returns the pinned use-time admission gate of the captured
+// artefact for PreToolUse hook commands — the gate hooks.Runner re-checks at
+// the actual firing (plan A.2-5 hooks). Every call re-reads the consent
+// record fresh under its file lock and compares epoch AND grants to the
+// captured artefact, independent of config reload; any difference and every
+// lock or read failure denies (fail closed). Nil when there is nothing to
+// gate: a nil or non-strict screen or no captured artefact — a project hook
+// could not have survived screening without one. nil-safe.
+func (c *ConsentScreen) HookAdmission() func(ctx context.Context) error {
+	if c == nil || !c.strict || c.artefact == nil {
+		return nil
+	}
+	return c.artefact.admit
 }
 
 // PendingProjectCommands lists the commands in docs that have no consent.

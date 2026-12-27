@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/config/store/cfgstore"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	modelmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/require"
@@ -724,4 +725,121 @@ func mustSession(t *testing.T, name string) *ClientSession {
 	session, ok := sessions.Get(name)
 	require.True(t, ok)
 	return session
+}
+
+// consentStdioDefinition builds the same stdio definition for the global Rush
+// document and the external .mcp.json shadow: the test binary re-invoked as
+// the TestMCPStdioHelper subprocess. The subprocess inherits the process-wide
+// testguard isolation markers, so it never touches real global state on any
+// OS.
+func consentStdioDefinition(t *testing.T) (command string, args []string, env map[string]string) {
+	t.Helper()
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	return filepath.ToSlash(exe), []string{"-test.run=^TestMCPStdioHelper$"}, map[string]string{stdioMCPHelperEnv: "1"}
+}
+
+// Fails if a consent-approved shadow pair (global Rush definition winning over
+// an identical external .mcp.json entry) keeps the external fallback connectable
+// after the project consent record is revoked: the global winner must still
+// connect, and removing it must not launch the external fallback.
+//
+// Side-effect oracle: the subprocess writes a launch marker file before the
+// server starts. Shadowed launch admissions are built in
+// store_mcp_transaction.go via `ext = ext.WithLaunchAdmission(admission)`;
+// shadowing that with `ext = ext.WithLaunchAdmission(nil)` compiles but would
+// drop the gate (CompilePreservingMutation A). In session.go the gate is the
+// direct `err = m.AuthorizeLaunch(lifetimeCtx)`; spelling it `err = nil` also
+// compiles and would let the denied project subprocess start (mutation B).
+func TestConsentRevokedShadowGlobalWinnerThenExternalFailsClosed(t *testing.T) {
+	_, root := originScopeStore(t)
+	t.Cleanup(config.SetProjectConsentRequired(true))
+	command, args, env := consentStdioDefinition(t)
+	const shadowName = "consent.shadow#?"
+	shadowMarkerPath := filepath.ToSlash(filepath.Join(root, "global-launch-marker"))
+	env[stdioLaunchMarkerEnv] = shadowMarkerPath
+	projectMarkerPath := filepath.ToSlash(filepath.Join(root, "shadow-project-launch-marker"))
+	externalPath := filepath.Join(root, ".mcp.json")
+	externalDef := map[string]any{
+		"type": "stdio", "command": command, "args": args,
+		"env": map[string]string{stdioMCPHelperEnv: "1", stdioLaunchMarkerEnv: projectMarkerPath},
+	}
+	writeRushMCPDefinition(t, config.GlobalConfigData(), shadowName, config.MCPConfig{
+		Type: config.MCPStdio, Command: command, Args: args, Env: env, Timeout: 60,
+	})
+	data, err := json.Marshal(map[string]any{"mcpServers": map[string]any{shadowName: externalDef}})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(externalPath, data, 0o600))
+
+	pending, err := config.PendingProjectCommands(root, root)
+	require.NoError(t, err)
+	require.NotEmpty(t, pending)
+	require.NoError(t, config.ApproveProjectCommands(root, root, pending))
+	production, err := config.Load(root, root, false)
+	require.NoError(t, err)
+
+	removed, err := config.RevokeProjectCommands(root, root)
+	require.NoError(t, err)
+	require.Positive(t, removed)
+
+	owner, err := Acquire()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, owner.Close(context.Background())) }()
+
+	require.NoError(t, InitializeSingle(context.Background(), shadowName, production))
+	require.Eventually(t, func() bool {
+		state, ok := GetState(shadowName)
+		return ok && state.State == StateConnected
+	}, 5*time.Second, time.Millisecond)
+	require.FileExists(t, shadowMarkerPath)
+	require.NoFileExists(t, projectMarkerPath)
+
+	require.NoError(t, RemoveServer(production, shadowName))
+	require.Eventually(t, func() bool {
+		state, ok := GetState(shadowName)
+		return ok && state.State == StateError
+	}, 5*time.Second, time.Millisecond)
+	require.ErrorIs(t, mustState(t, shadowName).Error, cfgstore.ErrConsentEpochChanged)
+	fallback, ok := production.MCPConfig(shadowName)
+	require.True(t, ok)
+	require.Equal(t, config.MCPSourceExternal, fallback.Source)
+}
+
+// Fails if a consent-revoked external-only .mcp.json stdio server (a project
+// name with no global substitution) is still admissible through
+// InitializeSingle: the admission must refuse with cfgstore.ErrConsentEpochChanged.
+func TestConsentRevokedExternalOnlyStdioInitializeSingleFails(t *testing.T) {
+	_, root := originScopeStore(t)
+	t.Cleanup(config.SetProjectConsentRequired(true))
+	command, args, env := consentStdioDefinition(t)
+	const directName = "consent.project.direct"
+	directMarkerPath := filepath.ToSlash(filepath.Join(root, "project-launch-marker"))
+	env[stdioLaunchMarkerEnv] = directMarkerPath
+	writeExternalMCPFile(t, filepath.Join(root, ".mcp.json"), directName, map[string]any{
+		"type": "stdio", "command": command, "args": args, "env": env,
+	})
+
+	pending, err := config.PendingProjectCommands(root, root)
+	require.NoError(t, err)
+	require.NotEmpty(t, pending)
+	require.NoError(t, config.ApproveProjectCommands(root, root, pending))
+	production, err := config.Load(root, root, false)
+	require.NoError(t, err)
+
+	removed, err := config.RevokeProjectCommands(root, root)
+	require.NoError(t, err)
+	require.Positive(t, removed)
+
+	owner, err := Acquire()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, owner.Close(context.Background())) }()
+
+	err = InitializeSingle(context.Background(), directName, production)
+	require.ErrorIs(t, err, cfgstore.ErrConsentEpochChanged)
+	require.NoFileExists(t, directMarkerPath)
+	require.Eventually(t, func() bool {
+		state, ok := GetState(directName)
+		return ok && state.State == StateError
+	}, 5*time.Second, time.Millisecond)
+	require.ErrorIs(t, mustState(t, directName).Error, cfgstore.ErrConsentEpochChanged)
 }

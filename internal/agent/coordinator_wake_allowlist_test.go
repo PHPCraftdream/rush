@@ -127,8 +127,9 @@ func TestWakeSession_ReArmsChildRunAllowlistBeforeWaking(t *testing.T) {
 	require.Equal(t, [2]string{"parent-1", "child-1"}, spy.inherits[len(spy.inherits)-1])
 }
 
-// A process that waits for its driver launches no wake until the claim. Fails
-// if wakeHasDriver ignores AwaitingDriver, or the claim keeps the hold.
+// A process that waits for its driver launches no wake until the claim.
+// Fails if wakeHasDriver ignores the hold (never records the wake), or the
+// claim keeps the hold.
 func TestWakeSessionWaitsForTheDriverClaim(t *testing.T) {
 	var runs atomic.Int32
 	agent := &mockSessionAgent{
@@ -150,11 +151,66 @@ func TestWakeSessionWaitsForTheDriverClaim(t *testing.T) {
 
 	require.NoError(t, coord.wakeSession(t.Context(), "child-1", true))
 	require.Zero(t, runs.Load(), "no launch before the claim")
-	require.Equal(t, []string{"child-1"}, coord.drainRecheckSet(), "the held wake is kept")
+	require.Equal(t, []string{"child-1"}, coord.driverHints.TakeHeldWakes(), "the held wake is kept")
 
 	coord.driverHints.ClaimExternalDriver("root")
 	require.NoError(t, coord.wakeSession(t.Context(), "child-1", true))
 	require.EqualValues(t, 1, runs.Load())
+}
+
+// The claim itself must replay the wakes the awaiting hold parked: a `rush
+// run` claims its driver only after wake worker start, so wakes that arrived
+// before the claim sit in DriverHints' held set, and ClaimExternalDriver (the
+// production ReactionDebtSource path) takes and launches them immediately
+// through the same detached recheck machinery -- not on the first 60s tick.
+// Fails if the claim-time handoff (replayParkedWakesAfterClaim, called from
+// ClaimExternalDriver) is dropped: the join returns with runs == 0. The
+// claimed root ("root") stays hint-only: no driver is registered for it.
+func TestClaimExternalDriverReplaysHeldWakesImmediately(t *testing.T) {
+	var runs atomic.Int32
+	agent := &mockSessionAgent{
+		runFunc: func(context.Context, SessionAgentCall) (*fantasy.AgentResult, error) {
+			runs.Add(1)
+			return agentResultWithText("done"), nil
+		},
+	}
+	coord := &coordinator{
+		permissions: newAllowlistSpy(t), subAgentDrivers: toolwrap.NewRegistry(), driverHints: newBatchDriverHints(),
+	}
+	conn, dataDir := batchFixtureConn(t)
+	coord.noticeStore = session.NewSessionNoticeStore(conn)
+	bindBatchNodeFacts(t, coord, conn, dataDir)
+	ensureFixtureSession(t, conn, "child-1")
+	coord.subAgentDrivers.Register("child-1", toolwrap.Driver{Agent: agent, ParentSessionID: "parent-1"})
+	require.NoError(t, coord.noticeStore.InsertSessionNotice(t.Context(), "child-1", "manual_test_notice", "owed", true, ""))
+	StartWakeWorker(coord, nil, true)
+
+	require.NoError(t, DispatchSessionWake(t.Context(), coord, "child-1"))
+	require.Zero(t, runs.Load(), "no launch before the claim")
+
+	// Production claim path (the app_run_async.go call): claims the durable
+	// marker, starts the 60s pass (whose context carries the replay), then
+	// hands the parked wake off. The detached replay joins via the
+	// recheck-wake WaitGroup -- no ticker tick, no sleep; a missing replay
+	// fails promptly here with runs still zero. The ticker is then stopped
+	// and its goroutine joined.
+	require.NoError(t, coord.ClaimExternalDriver(t.Context(), "root"))
+	done := make(chan struct{})
+	go func() {
+		coord.recheckWakes.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-t.Context().Done():
+		t.Fatal("replayed wake never completed")
+	}
+	coord.StopRecheckTicker()
+	<-coord.recheckDone
+	require.EqualValues(t, 1, runs.Load(), "the held wake must replay at claim time, not on the first tick")
+	_, kept := coord.recheckSet["child-1"]
+	require.False(t, kept, "the replay must drain the parked entry")
+	require.Empty(t, coord.driverHints.TakeHeldWakes(), "the held set is drained")
 }
 
 // TestRunSubAgent_DoesNotClearChildAllowlistOnReturn pins §6.2: runSubAgent

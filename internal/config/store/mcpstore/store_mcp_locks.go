@@ -401,6 +401,9 @@ func (s *Store) UpdateMCP(name string, mutate func(*MCPConfig)) (MCPConfig, bool
 		}
 		updated = cloneMCPConfig(current)
 		mutate(&updated)
+		// Whole-struct COW replacement would otherwise discard project launch
+		// admission provenance carried by the prior definition.
+		updated = updated.WithLaunchAdmissionFrom(current)
 		next := mutationNext()
 		cfgCopy := *config
 		cfgCopy.MCP = maps.Clone(config.MCP)

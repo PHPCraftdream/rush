@@ -646,13 +646,22 @@ func loadConfigCandidateStableForWorkingDir(configPaths []string, workingDir str
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
-	for _, document := range documents {
-		if document.Present && len(document.Data) > 0 && !json.Valid(document.Data) {
-			return nil, nil, nil, nil, fmt.Errorf("invalid JSON in config file %s", document.Path)
+	for i := range documents {
+		// A present but empty or whitespace-only document carries no
+		// configuration: normalize the decoded content to nil so it is
+		// treated exactly like an empty file downstream (the merge, the
+		// global floor and the consent tagger all skip blank bytes). The
+		// fingerprint keeps the raw file identity: the file was really
+		// there, so staleness tracking must still see it.
+		if documents[i].Present && blankConfigBytes(documents[i].Data) {
+			documents[i].Data = nil
 		}
-		if document.Present {
-			if err := validateMCPDisabledOverlays(document.Data); err != nil {
-				return nil, nil, nil, nil, fmt.Errorf("invalid MCP configuration in config file %s: %w", document.Path, err)
+		if documents[i].Present && len(documents[i].Data) > 0 && !json.Valid(documents[i].Data) {
+			return nil, nil, nil, nil, fmt.Errorf("invalid JSON in config file %s", documents[i].Path)
+		}
+		if documents[i].Present {
+			if err := validateMCPDisabledOverlays(documents[i].Data); err != nil {
+				return nil, nil, nil, nil, fmt.Errorf("invalid MCP configuration in config file %s: %w", documents[i].Path, err)
 			}
 		}
 	}
