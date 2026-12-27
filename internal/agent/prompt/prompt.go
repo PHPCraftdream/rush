@@ -268,6 +268,9 @@ func (p *Prompt) promptData(ctx context.Context, provider, model string, store *
 }
 
 func promptUsesCLIModel(cfg *config.Config, providerID, modelID string) bool {
+	if cfg.Providers == nil {
+		return false
+	}
 	provider, ok := cfg.Providers.Get(providerID)
 	return ok && config.IsLocalCLIProvider(provider.ID, string(provider.Type)) && cfg.GetModel(providerID, modelID) != nil
 }
