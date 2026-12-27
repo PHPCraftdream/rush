@@ -762,8 +762,9 @@ func TestReloadFromDiskRefusesRevokeBetweenBuildAndPublish(t *testing.T) {
 	require.ErrorIs(t, err, ErrConsentEpochChanged,
 		"a revoke between candidate build and publish must refuse the swap")
 	require.Equal(t, 1, removed, "the hook's revoke must have dropped the one approval")
-	require.Equal(t, gen, s.Generation(), "the seed has no standby inputs; the fallback keeps the published generation")
-	require.NotEmpty(t, s.Config().Hooks["PreToolUse"], "the seed has no standby inputs; the consent-gated generation stays published")
+	// The healthy reload above captured the standby inputs.
+	require.Equal(t, gen+1, s.Generation(), "the refused candidate gives way to the global fallback")
+	require.Empty(t, s.Config().Hooks["PreToolUse"], "the revoked project hook is not published")
 }
 
 // TestBrokenStandbyKeepsConsentGatedGeneration pins the fallback's failure
