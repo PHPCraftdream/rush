@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/store/db"
@@ -244,6 +245,16 @@ func (e *Executor) failPreMarker(ctx context.Context, h *sql.DB, sessionID, exec
 	return refuse(RefusalInvalid, ReasonMaterializationFailed, "", 0)
 }
 
+// beforeMarkerSeam, when set, runs before the marker transaction.
+var beforeMarkerSeam atomic.Pointer[func()]
+
+// SetBeforeMarkerSeamForTest runs hook before BeginExecution's marker
+// transaction, so a kill test can hold an executor in the pre-marker window.
+func SetBeforeMarkerSeamForTest(hook func()) (restore func()) {
+	prev := beforeMarkerSeam.Swap(&hook)
+	return func() { beforeMarkerSeam.Store(prev) }
+}
+
 // BeginExecution is Phase E (plan 2.2): ONE transaction inserts the joined
 // user transcript row (deterministic id, plan 1.3) and flips the frozen
 // prefix leased -> executing guarded on the attempt fence — the
@@ -269,6 +280,9 @@ func (e *Executor) BeginExecution(ctx context.Context, sessionID, executionID st
 	}
 	defer release()
 
+	if seam := beforeMarkerSeam.Load(); seam != nil {
+		(*seam)()
+	}
 	tx, err := h.BeginTx(ctx, nil)
 	if err != nil {
 		return "", fmt.Errorf("begin tx: %w", err)
