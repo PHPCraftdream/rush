@@ -637,12 +637,12 @@ func (s *ConfigStore) persistConsent(path []string, value any) {
 // under a live settings lock is refused with ErrConsentEpochChanged instead.
 // The only caller (reload.go) passes allowCarry exactly when its own consent
 // comparison shows the candidate was built under the same artefact prev was.
-func (s *ConfigStore) keepLockedPolicy(cfg, prev *Config, allowCarry bool) error {
+func (s *ConfigStore) keepLockedPolicy(cfg, prev *Config, allowCarry bool) (carriedProjectNetwork *bool, err error) {
 	if prev == nil || s.settings == nil || !s.settings.AnyLockExists() {
-		return nil
+		return nil, nil
 	}
 	if !allowCarry {
-		return ErrConsentEpochChanged
+		return nil, ErrConsentEpochChanged
 	}
 	cfg.Hooks = prev.Hooks
 	cfg.Permissions = prev.Permissions
@@ -651,8 +651,14 @@ func (s *ConfigStore) keepLockedPolicy(cfg, prev *Config, allowCarry bool) error
 			slog.Warn("Settings are locked: changed network settings are not applied; restart rush to apply them")
 		}
 		cfg.Options.Network = prev.Options.Network
+		// Tri-state: nil would mean "no carry", so the carried value's
+		// provenance — the previous generation's, an exact scoped metadata
+		// claim — is returned as a non-nil bool. A carried global network
+		// (false) is never misread as a rejected new project network.
+		carried := prev.ProjectNetworkScoped()
+		return &carried, nil
 	}
-	return nil
+	return nil, nil
 }
 
 // splitDocuments separates the documents outside the project from the project

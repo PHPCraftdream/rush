@@ -198,7 +198,11 @@ func (s *ConfigStore) buildAndPublishReload(ctx context.Context, expectedUncerta
 	} else {
 		hold = s.newReloadHold(prev)
 	}
-	screen := &ConsentScreen{hold: hold, artefact: consent}
+	// strict mirrors the store: a strict (consent-gated) store's reload
+	// screen gates candidate expansions and pins ProviderAdmission on the
+	// published cfg, exactly like the Load path; a non-strict screen never
+	// gates (AdmissionCheck/ProviderAdmission return nil).
+	screen := &ConsentScreen{hold: hold, artefact: consent, strict: s.strict}
 	assembled, err := AssembleCandidate(CandidateSpec{
 		WorkingDir:     s.workingDir,
 		GlobalDataPath: s.globalDataPath,
@@ -234,9 +238,11 @@ func (s *ConfigStore) buildAndPublishReload(ctx context.Context, expectedUncerta
 	configPaths, externalPaths := assembled.ConfigPaths, assembled.ExternalPaths
 	configDocuments, externalDocuments := assembled.Documents, assembled.External
 	loadedPaths, workspacePath := assembled.LoadedPaths, assembled.WorkspacePath
-	if err := s.keepLockedPolicy(cfg, prev.config, !s.strict || sameArtefact(prev.consent, consent)); err != nil {
+	carried, err := s.keepLockedPolicy(cfg, prev.config, !s.strict || sameArtefact(prev.consent, consent))
+	if err != nil {
 		return err
 	}
+	assembled.CarriedProjectNetwork = carried
 	mcpOff := s.holdEnables(cfg, prev, slices.Concat(configDocuments, externalDocuments))
 
 	// env/resolvers are built fresh from the real process environment on
@@ -244,7 +250,10 @@ func (s *ConfigStore) buildAndPublishReload(ctx context.Context, expectedUncerta
 	// abort an in-flight shell substitution, while the resolver published
 	// below must remain usable after this reload returns.
 	baseEnv := env.New()
-	candidateResolverOpts := []ShellResolverOption{WithContext(ctx)}
+	// The candidate resolver carries the consent admission check: every
+	// project-derived expansion re-admits against the captured artefact,
+	// including after a RUSH_ overlay rebase (the option survives rebasing).
+	candidateResolverOpts := []ShellResolverOption{WithContext(ctx), ConsentResolverOption(screen, projectScopedProviders(assembled), projectScopedFields(assembled))}
 	if s.reloadResolverExpander != nil {
 		candidateResolverOpts = append(candidateResolverOpts, WithExpander(s.reloadResolverExpander))
 	}

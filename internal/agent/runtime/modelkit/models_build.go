@@ -98,7 +98,16 @@ func (p *modelsComponent) BuildRoleContractModels(ctx context.Context, cfg *conf
 // resolveBuiltModelAPI expands the provider base URL ONCE; the caller hands the
 // expanded value to the provider build so the looked-up host and the request
 // host are the same even for a non-deterministic template.
-func resolveBuiltModelAPI(store *config.ConfigStore, provider config.ProviderConfig, modelID string) (apimode.API, string, string) {
+func resolveBuiltModelAPI(ctx context.Context, cfg *config.Config, store *config.ConfigStore, provider config.ProviderConfig, modelID string) (apimode.API, string, string, error) {
+	// Pinned consent admission immediately BEFORE the effectful base-url
+	// expansion (plan A.2-5/A.4-4): without this the resolve runs ahead of
+	// the provider build gate. Denial is the terminal
+	// *ProviderAdmissionError; nil gate (global/no strict) allows.
+	if admit := ProviderAdmissionFromConfig(cfg, provider.ID); admit != nil {
+		if err := admit(ctx); err != nil {
+			return "", "", "", err
+		}
+	}
 	baseURL := provider.BaseURL
 	if store != nil {
 		if expanded, err := store.Resolve(provider.BaseURL); err == nil {
@@ -106,7 +115,7 @@ func resolveBuiltModelAPI(store *config.ConfigStore, provider config.ProviderCon
 		}
 	}
 	api, source := ResolveModelAPI(apimode.Open(filepath.Dir(config.GlobalConfigData())), provider.ID, baseURL, modelID)
-	return api, source, baseURL
+	return api, source, baseURL, nil
 }
 
 // buildModelsFromCfg builds Model objects from explicit SelectedModel configs.
@@ -118,7 +127,10 @@ func (p *modelsComponent) BuildModelsFromCfg(ctx context.Context, cfg *config.Co
 		return Model{}, Model{}, p.host.errSmartModelProviderNotConfigured()
 	}
 
-	smartAPI, smartSource, smartBaseURL := resolveBuiltModelAPI(p.host.cfg(), smartProviderCfg, smartModelCfg.Model)
+	smartAPI, smartSource, smartBaseURL, err := resolveBuiltModelAPI(ctx, cfg, p.host.cfg(), smartProviderCfg, smartModelCfg.Model)
+	if err != nil {
+		return Model{}, Model{}, err
+	}
 	smartModelCfg.API, smartModelCfg.APISource = string(smartAPI), smartSource
 	smartProviderCfg.BaseURL = smartBaseURL
 	smartProvider, err := p.host.buildProvider(cfg, smartProviderCfg, smartModelCfg, isSubAgent)
@@ -131,7 +143,10 @@ func (p *modelsComponent) BuildModelsFromCfg(ctx context.Context, cfg *config.Co
 		return Model{}, Model{}, p.host.errFastModelProviderNotConfigured()
 	}
 
-	fastAPI, fastSource, fastBaseURL := resolveBuiltModelAPI(p.host.cfg(), fastProviderCfg, fastModelCfg.Model)
+	fastAPI, fastSource, fastBaseURL, err := resolveBuiltModelAPI(ctx, cfg, p.host.cfg(), fastProviderCfg, fastModelCfg.Model)
+	if err != nil {
+		return Model{}, Model{}, err
+	}
 	fastModelCfg.API, fastModelCfg.APISource = string(fastAPI), fastSource
 	fastProviderCfg.BaseURL = fastBaseURL
 	fastProvider, err := p.host.buildProvider(cfg, fastProviderCfg, fastModelCfg, true)

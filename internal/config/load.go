@@ -175,8 +175,14 @@ func loadOnce(ktavCtx context.Context, workingDir, dataDir string, debug bool, c
 	})
 
 	env := env.New()
-	// Configure providers
+	// The published runtime resolver stays unguarded: post-reload runtime
+	// expansions (global included) must never deny on project consent.
+	// Use-time admission is field/provider scoped: the consent-aware
+	// candidate resolver below is used ONLY while building this candidate,
+	// and published project providers are gated per provider at dispatch via
+	// (*Config).ProviderAdmission.
 	valueResolver := NewShellVariableResolver(env)
+	candidateResolver := NewShellVariableResolver(env, cfgstore.ConsentResolverOption(consent, cfgstore.ProjectScopedProviders(assembled), cfgstore.ProjectScopedFields(assembled)))
 
 	if err := store.InitialLoad(fingerprints, func(publish func(*InitialSnapshot) error) error {
 		publishSnapshot := func() *InitialSnapshot {
@@ -197,7 +203,7 @@ func loadOnce(ktavCtx context.Context, workingDir, dataDir string, debug bool, c
 			}
 		}
 
-		if err := cfgstore.ConfigureCandidate(context.Background(), assembled, env, valueResolver, store.RemoveConfigFieldBestEffort, cliModels, discoveryProviders, consent, nil); err != nil {
+		if err := cfgstore.ConfigureCandidate(context.Background(), assembled, env, candidateResolver, store.RemoveConfigFieldBestEffort, cliModels, discoveryProviders, consent, nil); err != nil {
 			return err
 		}
 
