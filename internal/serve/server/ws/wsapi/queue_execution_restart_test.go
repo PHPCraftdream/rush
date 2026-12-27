@@ -63,6 +63,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
 	appPkg "github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	server "github.com/PHPCraftdream/rush/internal/serve/server/server"
 	wire "github.com/PHPCraftdream/rush/internal/serve/server/wire"
 	"github.com/PHPCraftdream/rush/internal/session/run/queueplan"
@@ -335,7 +336,7 @@ func TestQueueWebExecutionKillHelper(t *testing.T) {
 // subprocess over the shared workspace and registers its kill.
 func startQueueKillHelper(t *testing.T, mode, workspace, providerURL string) *exec.Cmd {
 	t.Helper()
-	cmd := exec.CommandContext(context.Background(), os.Args[0], "-test.run", "^TestQueueWebExecutionKillHelper$", "-test.v")
+	cmd := platform.Command(context.Background(), os.Args[0], "-test.run", "^TestQueueWebExecutionKillHelper$", "-test.v")
 	cmd.Env = append(os.Environ(),
 		queueKillHelperModeEnv+"="+mode,
 		"RUSH_WQ_WORKSPACE="+workspace,
