@@ -3,12 +3,15 @@
 package diag
 
 import (
+	"encoding/json"
 	"fmt"
+	"io"
 	"path/filepath"
 	"slices"
 	"strings"
 	"text/tabwriter"
 	"time"
+	"unicode"
 
 	"github.com/PHPCraftdream/rush/internal/session/heartbeat"
 )
@@ -22,7 +25,31 @@ const (
 	// psOtherModelName is the fold target the writer uses when the model
 	// list overflows its budget.
 	psOtherModelName = "(other)"
+	psMaxTextRunes   = 24
+	psMaxPurposes    = 4
+	psMaxSummaryRows = 64
 )
+
+func psText(s string) string {
+	var b strings.Builder
+	n := 0
+	truncated := false
+	for _, r := range s {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' || r == '\u0085' {
+			r = ' '
+		}
+		if n == psMaxTextRunes {
+			truncated = true
+			break
+		}
+		b.WriteRune(r)
+		n++
+	}
+	if truncated {
+		b.WriteString("…")
+	}
+	return b.String()
+}
 
 // psRowState derives the displayed state: running/idle for live processes
 // (idle once no request has run for psIdleAfterSec), stopped/stale otherwise.
@@ -57,20 +84,25 @@ func psFrameText(rows []psRow, hidden int, slots psSlots, now time.Time) string 
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\t%s\t%s\t%s\n",
 			r.state,
 			psHumanAge(r.beatAgeSec),
-			psModelLabel(r),
-			psRoleLabel(r.roles),
-			psShortSession(r.entry.Session),
-			psShortDir(r.entry.LaunchCwd),
+			psText(psModelLabel(r)),
+			psText(psRoleLabel(r.roles)),
+			psText(psShortSession(r.entry.Session)),
+			psText(psShortDir(r.entry.LaunchCwd)),
 			r.entry.PID,
 			r.requests,
 			psHumanTokens(r.tokens),
 			psFormatCost(r.costUSD),
-			psStaleLabel(r.stale),
+			psText(psStaleLabel(r.stale)),
 		)
 		if len(r.purposes) > 1 {
-			for _, p := range r.purposes {
+			shownPurposes := r.purposes
+			if len(shownPurposes) > psMaxPurposes {
+				fmt.Fprintf(tw, "\t\t  +%d purpose(s) omitted\n", len(shownPurposes)-psMaxPurposes)
+				shownPurposes = shownPurposes[:psMaxPurposes]
+			}
+			for _, p := range shownPurposes {
 				fmt.Fprintf(tw, "\t\t  %s %dreq %s tok %s\n",
-					p.Name, p.Requests, psHumanTokens(p.Tokens), psFormatCost(p.CostUSD))
+					psText(p.Name), p.Requests, psHumanTokens(p.Tokens), psFormatCost(p.CostUSD))
 			}
 		}
 	}
@@ -83,6 +115,23 @@ func psFrameText(rows []psRow, hidden int, slots psSlots, now time.Time) string 
 	return b.String()
 }
 
+func psFrameFullText(f psFrame) string {
+	base := psFrameText(f.rows, f.hidden, f.slots, f.at)
+	if len(f.warnings) == 0 {
+		return base
+	}
+	if len(f.rows) == 0 && f.hbPartial {
+		base = strings.TrimSuffix(base, "\n") + " (listing incomplete)\n"
+	}
+	if len(f.rows) == 0 && f.slots.known {
+		base += psSlotsLine(f.slots) + "\n"
+	}
+	for _, w := range f.warnings {
+		base += "note: " + w + "\n"
+	}
+	return base
+}
+
 // psFooterText renders the per-model summary over the shown rows plus the
 // current slot selection the STALE-MODEL column is judged against.
 func psFooterText(rows []psRow, slots psSlots, now time.Time) string {
@@ -90,13 +139,18 @@ func psFooterText(rows []psRow, slots psSlots, now time.Time) string {
 	b.WriteString("MODELS (shown rows)\n")
 	tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "MODEL\tLIVE\tREQS\tERR\tLIMITS\tTOKENS\tCOST\tLAST")
-	for _, s := range psSummaryRows(rows) {
+	summaries := psSummaryRows(rows)
+	for i, s := range summaries {
+		if i == psMaxSummaryRows {
+			fmt.Fprintf(tw, "+%d model(s) omitted\n", len(summaries)-psMaxSummaryRows)
+			break
+		}
 		last := "-"
 		if !s.LastAt.IsZero() {
 			last = psHumanAge(max64(0, int64(now.Sub(s.LastAt).Seconds()))) + " ago"
 		}
 		fmt.Fprintf(tw, "%s\t%d\t%d\t%d\t%d\t%s\t%s\t%s\n",
-			s.Model, s.Live, s.Requests, s.Errors, s.LimitHits,
+			psText(s.Model), s.Live, s.Requests, s.Errors, s.LimitHits,
 			psHumanTokens(s.Input+s.Output), psFormatCost(s.CostUSD), last)
 	}
 	tw.Flush()
@@ -131,9 +185,9 @@ func psSlotsLine(slots psSlots) string {
 	parts := make([]string, 0, len(psSlotNames))
 	for _, slot := range psSlotNames {
 		if m, ok := slots.bySlot[slot]; ok {
-			parts = append(parts, slot+"="+psModelKey(m.Provider, m.Model))
+			parts = append(parts, psText(slot)+"="+psText(psModelKey(m.Provider, m.Model)))
 		} else {
-			parts = append(parts, slot+"=-")
+			parts = append(parts, psText(slot)+"=-")
 		}
 	}
 	return "SLOTS: " + strings.Join(parts, " ")
@@ -261,3 +315,228 @@ func max64(a, b int64) int64 {
 	}
 	return b
 }
+
+type psJSONDoc struct {
+	SlotsKnown bool                    `json:"slots_known"`
+	Slots      map[string]*psSlotModel `json:"slots"`
+	Entries    []psJSONEntry           `json:"entries"`
+	Summary    []psJSONSummary         `json:"summary"`
+	Skipped    []psJSONSkip            `json:"skipped,omitempty"`
+}
+
+type psJSONSkip struct {
+	Source string `json:"source"`
+	Reason string `json:"reason"`
+}
+
+type psJSONEntry struct {
+	PID           int               `json:"pid"`
+	PPID          int               `json:"ppid"`
+	Parent        string            `json:"parent"`
+	State         string            `json:"state"`
+	Session       string            `json:"session"`
+	LaunchDir     string            `json:"launch_dir"`
+	Workspace     string            `json:"workspace"`
+	StartedAt     string            `json:"started_at"`
+	LastBeat      string            `json:"last_beat"`
+	LastRequestAt string            `json:"last_request_at"`
+	BeatAgeSec    int64             `json:"beat_age_sec"`
+	SlotsAtStart  map[string]string `json:"slots_at_start,omitempty"`
+	Totals        psJSONUsage       `json:"totals"`
+	Models        []psJSONModel     `json:"models"`
+	Agents        []psJSONAgent     `json:"agents"`
+	StaleModels   []psStaleModel    `json:"stale_models"`
+}
+
+type psJSONUsage struct {
+	Requests   int64   `json:"requests"`
+	Errors     int64   `json:"errors"`
+	LimitHits  int64   `json:"limit_hits"`
+	Input      int64   `json:"input"`
+	Output     int64   `json:"output"`
+	CacheRead  int64   `json:"cache_read"`
+	CacheWrite int64   `json:"cache_write"`
+	CostUSD    float64 `json:"cost_usd"`
+}
+
+type psJSONModel struct {
+	Provider   string             `json:"provider"`
+	Model      string             `json:"model"`
+	Requests   int64              `json:"requests"`
+	Errors     int64              `json:"errors"`
+	LimitHits  int64              `json:"limit_hits"`
+	Input      int64              `json:"input"`
+	Output     int64              `json:"output"`
+	CacheRead  int64              `json:"cache_read"`
+	CacheWrite int64              `json:"cache_write"`
+	CostUSD    float64            `json:"cost_usd"`
+	FirstAt    string             `json:"first_at"`
+	LastAt     string             `json:"last_at"`
+	LastError  string             `json:"last_error,omitempty"`
+	Roles      []string           `json:"roles,omitempty"`
+	Sources    []string           `json:"sources,omitempty"`
+	Purposes   map[string]psUsage `json:"purposes"`
+}
+
+type psJSONAgent struct {
+	ID       string `json:"id"`
+	Model    string `json:"model"`
+	Role     string `json:"role"`
+	Requests int64  `json:"requests"`
+	LastAt   string `json:"last_at"`
+}
+
+// psUsage is the stable shape of a usage/counter bucket.
+type psUsage struct {
+	Requests int64   `json:"requests"`
+	Input    int64   `json:"input"`
+	Output   int64   `json:"output"`
+	CostUSD  float64 `json:"cost_usd"`
+}
+
+type psJSONSummary struct {
+	Model     string  `json:"model"`
+	Live      int     `json:"live"`
+	Entries   int     `json:"entries"`
+	Requests  int64   `json:"requests"`
+	Errors    int64   `json:"errors"`
+	LimitHits int64   `json:"limit_hits"`
+	Input     int64   `json:"input"`
+	Output    int64   `json:"output"`
+	CostUSD   float64 `json:"cost_usd"`
+	LastAt    string  `json:"last_at"`
+}
+
+func psEncodeJSON(w io.Writer, rows []psRow, slots psSlots, skips []psJSONSkip) error {
+	doc := psJSONDoc{SlotsKnown: slots.known, Entries: []psJSONEntry{}, Summary: []psJSONSummary{}, Skipped: skips}
+	if slots.known {
+		doc.Slots = psJSONSlots(slots)
+	}
+	for _, r := range rows {
+		doc.Entries = append(doc.Entries, psJSONEntryFromRow(r))
+	}
+	sums := psSummaryRows(rows)
+	if len(sums) > psMaxSummaryRows {
+		doc.Skipped = append(doc.Skipped, psJSONSkip{
+			Source: "summary",
+			Reason: fmt.Sprintf("summary cap %d reached: %d more model summary rows omitted",
+				psMaxSummaryRows, len(sums)-psMaxSummaryRows),
+		})
+		sums = sums[:psMaxSummaryRows]
+	}
+	for _, s := range sums {
+		doc.Summary = append(doc.Summary, psJSONSummary{
+			Model:     s.Model,
+			Live:      s.Live,
+			Entries:   s.Entries,
+			Requests:  s.Requests,
+			Errors:    s.Errors,
+			LimitHits: s.LimitHits,
+			Input:     s.Input,
+			Output:    s.Output,
+			CostUSD:   s.CostUSD,
+			LastAt:    psFormatRFC3339(s.LastAt),
+		})
+	}
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(doc)
+}
+
+// psJSONSlots builds the stable slots map in the fixed psSlotNames order.
+func psJSONSlots(slots psSlots) map[string]*psSlotModel {
+	m := map[string]*psSlotModel{}
+	for _, name := range psSlotNames {
+		if v, ok := slots.bySlot[name]; ok {
+			c := v
+			m[name] = &c
+		} else {
+			m[name] = nil
+		}
+	}
+	return m
+}
+
+// psFormatRFC3339 renders a time as UTC RFC3339, or "" when zero.
+func psFormatRFC3339(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
+// psJSONEntryFromRow converts one derived row into its stable JSON shape.
+// Field access on the snapshot's unexported member types happens inline so
+// the types never need naming here.
+func psJSONEntryFromRow(r psRow) psJSONEntry {
+	e := r.entry
+	out := psJSONEntry{
+		PID:           e.PID,
+		PPID:          e.PPID,
+		Parent:        e.Parent,
+		State:         r.state,
+		Session:       e.Session,
+		LaunchDir:     e.LaunchCwd,
+		Workspace:     e.Workspace,
+		StartedAt:     e.StartedAt,
+		LastBeat:      e.LastBeat,
+		LastRequestAt: e.LastRequestAt,
+		BeatAgeSec:    r.beatAgeSec,
+		SlotsAtStart:  e.SlotsAtStart,
+		Totals:        psJSONUsage{},
+		Models:        []psJSONModel{},
+		Agents:        []psJSONAgent{},
+		StaleModels:   r.stale,
+	}
+	if t := e.Totals; t != nil {
+		out.Totals = psJSONUsage{
+			Requests:   t.Requests,
+			Errors:     t.Errors,
+			LimitHits:  t.LimitHits,
+			Input:      t.Input,
+			Output:     t.Output,
+			CacheRead:  t.CacheRead,
+			CacheWrite: t.CacheWrite,
+			CostUSD:    t.CostUSD,
+		}
+	}
+	for _, key := range psModelKeysByRecency(e) {
+		m := e.Models[key]
+		purposes := map[string]psUsage{}
+		for name, p := range m.ByPurpose {
+			if p == nil || p.Requests <= 0 {
+				continue
+			}
+			purposes[name] = psUsage{Requests: p.Requests, Input: p.Input, Output: p.Output, CostUSD: p.CostUSD}
+		}
+		out.Models = append(out.Models, psJSONModel{
+			Provider:   m.Provider,
+			Model:      m.Model,
+			Requests:   m.Requests,
+			Errors:     m.Errors,
+			LimitHits:  m.LimitHits,
+			Input:      m.Input,
+			Output:     m.Output,
+			CacheRead:  m.CacheRead,
+			CacheWrite: m.CacheWrite,
+			CostUSD:    m.CostUSD,
+			FirstAt:    m.FirstAt,
+			LastAt:     m.LastAt,
+			LastError:  m.LastError,
+			Roles:      m.Roles,
+			Sources:    m.Sources,
+			Purposes:   purposes,
+		})
+	}
+	for _, a := range e.Agents {
+		if a == nil {
+			continue
+		}
+		out.Agents = append(out.Agents, psJSONAgent{
+			ID: a.ID, Model: a.Model, Role: a.Role, Requests: a.Requests, LastAt: a.LastAt,
+		})
+	}
+	return out
+}
+
+// NewPsCmd returns a fresh ps command from the registered template.
