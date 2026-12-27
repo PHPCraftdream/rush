@@ -1,6 +1,7 @@
 import { AntiHookComponent, bind } from "@react-carburetor/core";
 import type { TReadonly } from "@react-carburetor/core";
 import type { QueuedMessage } from "../../../../actions";
+import { connectionCarburetor } from "../../../../state/link/connection";
 import { QueuedMessageItem } from "./QueuedMessageItem";
 
 /** Props of the queue section. */
@@ -33,8 +34,11 @@ export class QueueSection extends AntiHookComponent<IQueueSectionProps> {
     );
   }
 
-  /** Renders the header and the rows. */
+  /** Renders the header, the tab-only warning and the rows. */
   public render() {
+    const { connected } = this.useCarburetor(connectionCarburetor);
+    const showTabWarning =
+      !connected || this.props.items.some((item) => item.failureState !== undefined);
     return (
       <div className="shrink-0 border-t border-surface bg-canvas">
         <div className="flex items-center gap-2 px-5 py-1.5">
@@ -42,6 +46,11 @@ export class QueueSection extends AntiHookComponent<IQueueSectionProps> {
           <span className="section-label">Queue · {this.props.items.length}</span>
           <div className="divider-line" />
         </div>
+        {showTabWarning && (
+          <div role="status" className="mx-5 mb-2 rounded-xl border border-yellow/40 bg-yellow/10 px-3 py-2 text-xs text-yellow">
+            Queued messages live only in this tab and are lost if you reload or close it.
+          </div>
+        )}
         {this.props.items.map(this.renderItem)}
       </div>
     );
