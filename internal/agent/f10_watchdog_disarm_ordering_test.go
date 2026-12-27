@@ -107,7 +107,6 @@ func TestRunTurn_DisarmsWatchdogOnErrorReturn_NotJustSuccessPath(t *testing.T) {
 
 		const hardCap = 100 * time.Millisecond
 		const titleGrace = 200 * time.Millisecond
-		sa.SetTimeoutOptions(false, hardCap)
 		sa.titleJoinGrace = titleGrace
 		sa.titleGenerationMaxDuration = time.Hour
 		sa.streamWatchdogTick = 10 * time.Millisecond
@@ -137,6 +136,7 @@ func TestRunTurn_DisarmsWatchdogOnErrorReturn_NotJustSuccessPath(t *testing.T) {
 				Prompt:          "hello",
 				SessionID:       sess.ID,
 				MaxOutputTokens: 100,
+				CallOptions:     &CallOptions{TimeoutOptionsSet: true, TimeoutHardCap: hardCap},
 			})
 		}()
 

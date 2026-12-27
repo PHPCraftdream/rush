@@ -463,17 +463,6 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	idleTimeout := a.effectiveIdleTimeoutForCall(call.CallOptions)
 	toolMaxDuration := a.effectiveToolMaxDuration()
 	toolCleanupGrace := a.effectiveToolCleanupGrace()
-	// R1-1: resolve the watchdog's deadline-extension policy per call.
-	// The sessionAgent's shared timeoutExtendsOnProgress/timeoutHardCap
-	// fields are written by SetTimeoutOptions — previously per-run from
-	// ExecuteRun, so two overlapping runs raced: one run's
-	// --timeout-extends-on-progress/--timeout-hard-cap could land in the
-	// other's watchdog. A call carrying CallOptions uses its own values;
-	// everyone else keeps the shared fields exactly as before.
-	// R3-6: presence (TimeoutOptionsSet), not zero-ness, decides — the
-	// old (extends || hardCap > 0) heuristic made a deliberate "no
-	// extension, no cap" CallOptions fall through to the shared fields,
-	// possibly another run's.
 	timeoutExtends, timeoutHardCap := a.watchdogTimeoutPolicyForCall(call.CallOptions)
 	var watchdogCauseVal atomic.Int32 // stores watchdog.Cause
 	wd := watchdog.StartStreamWatchdog(

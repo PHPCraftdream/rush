@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"sync"
 	"testing"
-	"time"
 
 	"charm.land/catwalk/pkg/catwalk"
 	"charm.land/fantasy"
@@ -114,10 +113,9 @@ func (m *mockSessionAgent) SummarizeQueued(string) bool { return false }
 func (m *mockSessionAgent) TakeSummarizeQueue(string) (*SummarizeSnapshot, bool) {
 	return nil, false
 }
-func (m *mockSessionAgent) CancelQueuedSummarize(string)          {}
-func (m *mockSessionAgent) SetSystemPromptPrefix(string)          {}
-func (m *mockSessionAgent) SystemPrompt() string                  { return "" }
-func (m *mockSessionAgent) SetTimeoutOptions(bool, time.Duration) {}
+func (m *mockSessionAgent) CancelQueuedSummarize(string) {}
+func (m *mockSessionAgent) SetSystemPromptPrefix(string) {}
+func (m *mockSessionAgent) SystemPrompt() string         { return "" }
 
 // ReserveExclusive/ReleaseExclusive/RunWithReservedOwnership: this mock's
 // IsSessionBusy always reports false, so ReserveExclusive always succeeds

@@ -1,10 +1,10 @@
 // Package turnstep leaf helpers for per-turn step logic. turn_budget.go
 // holds the stream-watchdog onFire handler moved verbatim from the agent
 // package's turnBudget component (EX-0H): a pure helper with no package
-// state — every value it touches arrives as a parameter, including the
-// hard-cap configuration, which the agent-side root passes as the
-// h.timeoutHardCapCfg method value so it is only ever evaluated in the
-// causeHardCap branch, at the original point.
+// state — every value it touches arrives as a parameter. The
+// causeHardCap branch logs a constant zero hard cap for diagnostic parity:
+// the main turn's per-call hard cap (CallOptions.TimeoutHardCap, resolved in
+// agent_turn.go) is unrelated to this shared-timeout-free helper.
 package turnstep
 
 import (
@@ -148,10 +148,9 @@ func DedupInjects[T any](due []T, historyIDs map[string]struct{}, id func(T) str
 // hung (task #252 — the #243 extraction regressed exactly this by re-reading
 // a.smartModel here).
 //
-// hardCap is the host's timeoutHardCapCfg method value (config lookup), NOT
-// a resolved duration: it is called only in the causeHardCap branch below,
-// exactly where the original body called h.timeoutHardCapCfg() — other fire
-// causes pay no config-read cost.
+// The causeHardCap branch logs a constant zero hard cap — a diagnostic log
+// kept in its original shape (a "0s" duration string) for parity; the main
+// turn's per-call hard cap (agent_turn.go) is not consulted here.
 //
 // INVARIANT (task #227 + #232, preserved verbatim by this extraction): the
 // cause is stored FIRST, synchronously, before any other work in this
@@ -172,7 +171,6 @@ func HandleWatchdogFire(
 	watchdogCauseVal *atomic.Int32,
 	toolMaxDuration, idleTimeout time.Duration,
 	smartModel agentcall.Model,
-	hardCap func() time.Duration,
 ) {
 	watchdogCauseVal.Store(int32(cause))
 	// The watchdog firing IS the hang, caught at the only moment the
@@ -220,15 +218,6 @@ func HandleWatchdogFire(
 			"model", smartModel.ModelCfg.Model,
 			"elapsed", elapsed.String(),
 			"cap", toolMaxDuration.String(),
-		)
-	case watchdog.CauseHardCap:
-		slog.Warn(
-			"agent: watchdog firing — turn exceeded --timeout-hard-cap, force-cancelling",
-			"session_id", sessionID,
-			"provider", smartModel.ModelCfg.Provider,
-			"model", smartModel.ModelCfg.Model,
-			"elapsed", elapsed.String(),
-			"hard_cap", hardCap().String(),
 		)
 	default:
 		slog.Warn(
@@ -560,16 +549,14 @@ type RunSummarizeDeps struct {
 	Requeue   func()
 	TakeQueue func() bool
 
-	// Watchdog start configuration, each resolved once by the root exactly
-	// where the original body read it. HardCap is the exception: the original
-	// body re-read h.timeoutHardCapCfg() at fire time inside the
-	// causeHardCap log branch, so it stays a use-time provider.
-	// ExtendsOnProgress is likewise evaluated at the original argument site
-	// (the StartStreamWatchdog call below), once.
+	// Watchdog start configuration, resolved once by the root exactly
+	// where the original body read it. ExtendsOnProgress/HardCap are gone:
+	// the summarize watchdog runs with no deadline extension and no hard
+	// cap (both passed as zero values), matching the removed shared
+	// timeout configuration. The main turn's per-call hard cap is
+	// unaffected.
 	IdleTimeout        time.Duration
 	WatchdogTick       time.Duration
-	ExtendsOnProgress  func() bool
-	HardCap            func() time.Duration
 	NotifyActivity     func(ctx context.Context)
 	WithWatchdogBump   func(ctx context.Context, bump func()) context.Context
 	WithActivityNotify func(ctx context.Context, lk *sessionlock.SessionLock) context.Context
@@ -668,7 +655,7 @@ func RunSummarize(deps RunSummarizeDeps, ctx context.Context, genCtx context.Con
 					"agent.runSummarize: watchdog firing — summarization exceeded hard cap, force-cancelling",
 					"session_id", sessionID,
 					"elapsed", elapsed.String(),
-					"hard_cap", deps.HardCap().String(),
+					"hard_cap", time.Duration(0).String(),
 				)
 			default:
 				slog.Warn(
@@ -679,8 +666,8 @@ func RunSummarize(deps RunSummarizeDeps, ctx context.Context, genCtx context.Con
 				)
 			}
 		},
-		deps.ExtendsOnProgress(),
-		deps.HardCap(),
+		false,
+		time.Duration(0),
 		toolMaxDuration,
 		toolCleanupGrace,
 		// IMPORTANT: this closure captures the genCtx VARIABLE, exactly as
