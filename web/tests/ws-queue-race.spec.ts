@@ -164,6 +164,42 @@ test("reconnect keeps a queued session busy until the authoritative replay flush
   await expect(page.getByText("Queue · 1")).toBeHidden();
 });
 
+/** Browser-side: dispatches a synthetic cancelable beforeunload event. */
+function dispatchUnload() {
+  const e = new Event("beforeunload", { cancelable: true }) as BeforeUnloadEvent;
+  window.dispatchEvent(e);
+  return e.defaultPrevented;
+}
+
+// ── Unload warning: armed only while queued work exists (P2-1 fallback) ──
+
+test("beforeunload warns only while queued work exists", async ({ page }) => {
+  await openSession(page, "race-unload", "Race Unload");
+  await setBusy(page, "race-unload", true);
+
+  // Queue one message; the warning listener must now be armed.
+  await page.getByTestId("chat-input-textarea").fill("unload guard");
+  await page.getByTestId("chat-input-send-button").click();
+  await expect(page.getByText("Queue · 1")).toBeVisible();
+
+  // Synthetic cancelable BeforeUnloadEvent: queued work cancels the unload.
+  const canceled = await page.evaluate(dispatchUnload);
+  expect(canceled).toBe(true);
+
+  // Flush via the authoritative replay, then the queue is empty again.
+  await sendMockWSMessage(page, {
+    type: "agent_busy",
+    payload: { SessionID: "race-unload", Busy: false },
+  });
+  const msg = await waitForWSSend(page, "send_message", 5_000);
+  expect(payloadOf(msg).content).toBe("unload guard");
+  await expect(page.getByText("Queue · 1")).toBeHidden();
+
+  // With no queued work the second event must NOT be canceled.
+  const canceledAgain = await page.evaluate(dispatchUnload);
+  expect(canceledAgain).toBe(false);
+});
+
 // ── Stale-action policy: inject parked offline becomes send_message ─────
 
 test("inject parked during a disconnect is delivered as a fresh send_message", async ({ page }) => {

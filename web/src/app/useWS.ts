@@ -41,12 +41,14 @@ import type { ISessionsState } from "../state/sessions/SessionsCarburetor";
 import { batchWorkCarburetor } from "../state/runtime/batchWork";
 import { busyCarburetor } from "../state/status/busy";
 import { connectionCarburetor } from "../state/link/connection";
+import type { IConnectionState } from "../state/link/ConnectionCarburetor";
 import { configCarburetor } from "../state/config/config";
 import { liveWorkCarburetor } from "../state/live/liveWork";
 import { mcpCarburetor } from "../state/config/mcp";
 import { messagesCarburetor } from "../state/transcript/messages";
 import { noticesCarburetor } from "../state/status/notices";
 import { queueCarburetor } from "../state/transcript/queue";
+import type { IQueueState } from "../state/transcript/QueueCarburetor";
 import { sessionsCarburetor } from "../state/sessions/sessions";
 import { skillsCarburetor } from "../state/config/skills";
 import { wakeCancelCarburetor } from "../state/live/wakeCancel";
@@ -113,6 +115,55 @@ const registerHandler = (entry: readonly [string, (msg: WSMessage) => void]): ((
  * @param off - the remover
  */
 const callOff = (off: () => void): void => off();
+
+/**
+ * Warns the user on reload/close while work is still queued or parked offline
+ * (report P2-1 minimum fallback; the queue/delivery behavior itself is unchanged).
+ */
+const onBeforeUnloadWarn = (e: BeforeUnloadEvent): void => {
+  // Chromium needs preventDefault plus a returnValue to show the dialog.
+  e.preventDefault();
+  e.returnValue = "";
+};
+
+/**
+ * Whether a session's queued list still holds messages.
+ *
+ * @param msgs - the session's queue
+ */
+const hasMessages = (msgs: { readonly length: number }): boolean => msgs.length > 0;
+
+/**
+ * Whether any session (not just the active one) still has queued messages.
+ */
+const hasQueuedWork = (): boolean => Object.values(queueCarburetor.getData().messageQueue).some(hasMessages);
+
+/**
+ * Registers the unload warning exactly while queued messages or offline-outbox
+ * frames exist; removes it again once both are clear.
+ */
+const syncUnloadWarning = (): void => {
+  if (hasQueuedWork() || connectionCarburetor.getData().outboxCount > 0) {
+    window.addEventListener("beforeunload", onBeforeUnloadWarn);
+  } else {
+    window.removeEventListener("beforeunload", onBeforeUnloadWarn);
+  }
+};
+
+/**
+ * Whether any session has queued messages (queue watcher).
+ *
+ * @param state - the queue state
+ */
+const selectQueueHasWork = (state: TReadonly<IQueueState>): boolean =>
+  Object.values(state.messageQueue).some(hasMessages);
+
+/**
+ * Whether the offline outbox holds undelivered frames (connection watcher).
+ *
+ * @param state - the connection state
+ */
+const selectOutboxHasWork = (state: TReadonly<IConnectionState>): boolean => state.outboxCount > 0;
 
 /** The session id in the URL hash (#/uuid), or null. */
 const getIDFromHash = (): string | null => {
@@ -783,7 +834,11 @@ export function connectWS(): () => void {
   const offs = [
     ...FRAME_HANDLERS.map(registerHandler),
     sessionsCarburetor.watch(selectActiveSessionID, onActiveSessionChanged),
+    // Reload/close warning: re-evaluated on every queue or outbox change.
+    queueCarburetor.watch(selectQueueHasWork, syncUnloadWarning),
+    connectionCarburetor.watch(selectOutboxHasWork, syncUnloadWarning),
   ];
+  syncUnloadWarning();
 
   const poller = new VisibilityPoller();
   poller.attach();
@@ -793,6 +848,8 @@ export function connectWS(): () => void {
     poller.detach();
     cleanupKeepAliveAutoResume();
     offs.forEach(callOff);
+    // Unmount clears the warning even if the stores still hold work.
+    window.removeEventListener("beforeunload", onBeforeUnloadWarn);
     ws.disconnect();
   };
 }
