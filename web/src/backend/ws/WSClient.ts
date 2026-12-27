@@ -11,6 +11,14 @@ type Handler = (msg: WSMessage) => void;
  */
 const OUTBOX_LIMIT = 100;
 
+/**
+ * Session a parked frame acted on.
+ *
+ * @param frame - the parked frame
+ */
+const outboxSessionOf = (frame: WSMessage): string =>
+  String((frame.payload as { sessionID?: unknown })?.sessionID ?? "");
+
 /** The browser's WebSocket link to the server: reconnect loop, typed handlers and an offline outbox. */
 export class WSClient {
   private socket: WebSocket | null = null;
@@ -152,6 +160,19 @@ export class WSClient {
     }
     if (watched) this.confirm(sock, watched, payload as Record<string, unknown>, frame.length);
     return true;
+  }
+
+  /**
+   * Sessions of frames parked in the offline outbox (plan §5.4 tracked
+   * legacy: parked work). A frame without a session payload is reported as "".
+   */
+  public outboxSessionIDs(): string[] {
+    return this.outbox.map(outboxSessionOf);
+  }
+
+  /** Sessions of written frames still awaiting their delivery confirmation. */
+  public inflightSessionIDs(): string[] {
+    return this.delivery.pendingSessionIDs();
   }
 
   /**

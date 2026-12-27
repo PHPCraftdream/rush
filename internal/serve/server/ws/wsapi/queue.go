@@ -90,6 +90,10 @@ type queueSnapshotRequest struct {
 type queueStatusRequest struct {
 	SessionID   string   `json:"sessionID"`
 	ClientOpIDs []string `json:"clientOpIds"`
+	// ReportMissing (optional, default false) asks for a correlated
+	// queue_receipt with outcome "missing" per requested clientOpId that has
+	// no stored op; omitted, absent ids stay silent (plan 3.1).
+	ReportMissing bool `json:"reportMissing,omitempty"`
 }
 
 // queueReceiptPayload is the queue_receipt reply (plan 3.1).
@@ -438,7 +442,9 @@ func handleQueueStatus(ctx context.Context, a *appPkg.App, c *hub.Client, msg wi
 		return
 	}
 	revision := queueRevision(ctx, h, p.SessionID)
+	seen := make(map[string]bool, len(receipts))
 	for _, r := range receipts {
+		seen[r.ClientOpID] = true
 		c.Reply(msg.ID, wire.EventQueueReceipt, queueReceiptPayload{
 			SessionID:     p.SessionID,
 			ClientOpID:    r.ClientOpID,
@@ -447,6 +453,22 @@ func handleQueueStatus(ctx context.Context, a *appPkg.App, c *hub.Client, msg wi
 			QueueRevision: revision,
 			QueueProtocol: queueProtocolV1,
 		}, "")
+	}
+	// Correlated by clientOpId, never by reply order: each requested id that
+	// the store could not resolve reports itself as missing (opt-in).
+	if p.ReportMissing {
+		for _, id := range p.ClientOpIDs {
+			if seen[id] {
+				continue
+			}
+			c.Reply(msg.ID, wire.EventQueueReceipt, queueReceiptPayload{
+				SessionID:     p.SessionID,
+				ClientOpID:    id,
+				Outcome:       "missing",
+				QueueRevision: revision,
+				QueueProtocol: queueProtocolV1,
+			}, "")
+		}
 	}
 }
 

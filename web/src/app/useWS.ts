@@ -52,6 +52,9 @@ import type { IQueueState } from "../state/transcript/QueueCarburetor";
 import { sessionsCarburetor } from "../state/sessions/sessions";
 import { skillsCarburetor } from "../state/config/skills";
 import { wakeCancelCarburetor } from "../state/live/wakeCancel";
+import { serverQueue, queueSignal, type IQueueSignalState } from "../state/queue/live";
+import { legacyGate } from "../state/queue/legacyGate";
+import { feedQueue } from "../backend/ws/queueWire";
 
 /** Sessions list refresh period while the tab is visible. */
 const SESSIONS_POLL_MS = 5000;
@@ -101,6 +104,12 @@ const recentKeyOf = (m: { Provider: string; Model: string }): string => `${m.Pro
  */
 const sendQueuedPayload = (payload: Record<string, unknown>): boolean => ws.sendQueued("send_message", payload);
 
+/** The production seams behind both idle-flush decisions (plan §5.4). */
+const idleFlushDeps = {
+  owns: (id: string) => serverQueue.owns(id),
+  flush: (id: string) => flushQueuedMessagesOnIdle(id, sendQueuedPayload),
+};
+
 /**
  * Registers one frame handler.
  *
@@ -116,10 +125,7 @@ const registerHandler = (entry: readonly [string, (msg: WSMessage) => void]): ((
  */
 const callOff = (off: () => void): void => off();
 
-/**
- * Warns the user on reload/close while work is still queued or parked offline
- * (report P2-1 minimum fallback; the queue/delivery behavior itself is unchanged).
- */
+/** Warns on reload/close while work is queued, in the server queue or parked offline. */
 const onBeforeUnloadWarn = (e: BeforeUnloadEvent): void => {
   // Chromium needs preventDefault plus a returnValue to show the dialog.
   e.preventDefault();
@@ -139,11 +145,11 @@ const hasMessages = (msgs: { readonly length: number }): boolean => msgs.length 
 const hasQueuedWork = (): boolean => Object.values(queueCarburetor.getData().messageQueue).some(hasMessages);
 
 /**
- * Registers the unload warning exactly while queued messages or offline-outbox
- * frames exist; removes it again once both are clear.
+ * Registers the unload warning exactly while queued messages, server-queue
+ * work or offline-outbox frames exist; removes it once all are clear.
  */
 const syncUnloadWarning = (): void => {
-  if (hasQueuedWork() || connectionCarburetor.getData().outboxCount > 0) {
+  if (hasQueuedWork() || serverQueue.hasWork() || connectionCarburetor.getData().outboxCount > 0) {
     window.addEventListener("beforeunload", onBeforeUnloadWarn);
   } else {
     window.removeEventListener("beforeunload", onBeforeUnloadWarn);
@@ -226,6 +232,8 @@ const reconcileBusyAgainstQueue = (): void => {
 /** Reconnect: reconcile busy state, refresh everything the offline gap may have missed. */
 const onConnected = (): void => {
   connectionCarburetor.setConnected(true);
+  // Server-owned queue (plan §5.4): status+snapshot settlement; no-op off-negotiation.
+  serverQueue.connect();
   reconcileBusyAgainstQueue();
   // list_sessions deliberately stays a plain send: parking a poll frame in the
   // outbox would only deliver a stale-watermark request. Its result is checked
@@ -257,6 +265,7 @@ const onConnected = (): void => {
  */
 const onDisconnected = (): void => {
   connectionCarburetor.setConnected(false);
+  serverQueue.disconnect();
   ownSessions.clear();
   checkSession();
   if (keepAliveRuntime.isRunning()) keepAliveRuntime.stop();
@@ -370,7 +379,8 @@ const applyTurnStates = (rows: readonly Session[]): void => {
     if (row.SummarizeQueued !== undefined) busyCarburetor.setSummarizeQueued(row.ID, row.SummarizeQueued);
     if (row.AgentBusy === undefined) continue;
     busyCarburetor.setBusy(row.ID, row.AgentBusy);
-    if (!row.AgentBusy) flushQueuedMessagesOnIdle(row.ID, sendQueuedPayload);
+    // Server-owned sessions never idle-drain the legacy queue (§5.4).
+    legacyGate.onSessionsListRow(row, idleFlushDeps);
   }
 };
 
@@ -607,20 +617,16 @@ const onMcpState = (msg: WSMessage): void => {
 };
 
 /**
- * A session agent started or finished a turn.
- *
- * When the agent finishes, all queued messages are sent as one combined
- * message. Every attachment from every queued message rides on that single
- * flushed send, in queue order, mirroring how the texts are joined with blank lines.
+ * A session agent started or finished a turn; an idle legacy session flushes
+ * its queue as one combined message (texts joined, attachments in order).
  *
  * @param msg - the agent_busy frame
  */
 const onAgentBusy = (msg: WSMessage): void => {
   const p = msg.payload as AgentBusyPayload;
   busyCarburetor.setBusy(p.SessionID, p.Busy);
-  if (!p.Busy) {
-    flushQueuedMessagesOnIdle(p.SessionID, sendQueuedPayload);
-  }
+  if (serverQueue.owns(p.SessionID)) serverQueue.refresh(p.SessionID); // busy flips advance the target token (§2.3a)
+  legacyGate.onAgentBusyFrame(p.SessionID, p.Busy, idleFlushDeps);
 };
 
 /**
@@ -686,6 +692,8 @@ const onBatchWork = (msg: WSMessage): void => {
  * @param msg - the error frame
  */
 const onError = (msg: WSMessage): void => {
+  // Queue probe errors (plan §5.4) never become user-facing failures.
+  if (feedQueue(msg)) return;
   const payload = msg.payload as { sessionID?: string } | undefined;
   ownSessions.refuse(msg.id);
   if (isLiveWorkRequestID(msg.id) || isWakeSchedulesGetRequestID(msg.id)) return;
@@ -716,11 +724,20 @@ const selectActiveSessionID = (state: TReadonly<ISessionsState>): string | null 
  */
 const onActiveSessionChanged = (id: string | null): void => {
   if (id) {
+    // The server queue follows the active session.
+    serverQueue.select(id);
     sendGetSessionLiveWork(id);
     sendGetSessionWakeSchedules(id);
     ws.send("get_session_batch_work", { sessionID: id });
   }
 };
+
+/**
+ * The queue render signal.
+ *
+ * @param state - the queue signal state
+ */
+const selectQueueVersion = (state: TReadonly<IQueueSignalState>): number => state.version;
 
 /** The frame handlers connectWS registers, by frame type. */
 const FRAME_HANDLERS: ReadonlyArray<readonly [string, (msg: WSMessage) => void]> = [
@@ -747,21 +764,16 @@ const FRAME_HANDLERS: ReadonlyArray<readonly [string, (msg: WSMessage) => void]>
 ];
 
 /**
- * Visibility-gated polling.
- *
- * When the tab is hidden the WS pubsub does its thing without any extra
- * requests. When visible: poll sessions_list every 5s, which keeps the sidebar
- * fresh (titles, ownership, message counts) even when another rush process
- * drives a session on the same .rush/; and if the active session is externally
- * owned (another process holds the lock, OwnedExternal: true), poll its
- * messages_list every 1.5s so the conversation streams visibly without going
- * through that other process in-memory pubsub. On visibilitychange both
- * intervals are torn down together, then rebuilt with an immediate fire when
- * the tab comes back.
+ * Visibility-gated polling: sessions_list every 5s while visible (keeps the
+ * sidebar fresh even when another rush process drives a session), plus a 1.5s
+ * messages_list follow for an externally owned active session. Hidden tabs
+ * poll nothing; on visibilitychange intervals are torn down and rebuilt with
+ * an immediate fire.
  */
 class VisibilityPoller {
   private listInterval: number | undefined;
   private messagesInterval: number | undefined;
+  private queueInterval: number | undefined;
 
   /** Clears both intervals. */
   private stopPolling(): void {
@@ -772,6 +784,10 @@ class VisibilityPoller {
     if (this.messagesInterval !== undefined) {
       clearInterval(this.messagesInterval);
       this.messagesInterval = undefined;
+    }
+    if (this.queueInterval !== undefined) {
+      clearInterval(this.queueInterval);
+      this.queueInterval = undefined;
     }
   }
 
@@ -791,6 +807,11 @@ class VisibilityPoller {
     this.pollMessagesIfFollowed();
     this.listInterval = window.setInterval(sendListSessions, SESSIONS_POLL_MS);
     this.messagesInterval = window.setInterval(() => this.pollMessagesIfFollowed(), FOLLOW_MESSAGES_POLL_MS);
+    // Periodic recovery refresh: re-settle the active session's view (§3.1).
+    this.queueInterval = window.setInterval(() => {
+      const id = sessionsCarburetor.getData().activeSessionID;
+      if (id) serverQueue.recover(id);
+    }, SESSIONS_POLL_MS);
   }
 
   /** Starts or stops polling to match the tab visibility. */
@@ -832,10 +853,13 @@ export function connectWS(): () => void {
   window.addEventListener("hashchange", onHashChange);
 
   const offs = [
+    // First "*" listener: the server queue claims its frames first.
+    ws.on("*", feedQueue),
     ...FRAME_HANDLERS.map(registerHandler),
     sessionsCarburetor.watch(selectActiveSessionID, onActiveSessionChanged),
-    // Reload/close warning: re-evaluated on every queue or outbox change.
+    // Reload/close warning: re-evaluated on every queue/server-queue/outbox change.
     queueCarburetor.watch(selectQueueHasWork, syncUnloadWarning),
+    queueSignal.watch(selectQueueVersion, syncUnloadWarning),
     connectionCarburetor.watch(selectOutboxHasWork, syncUnloadWarning),
   ];
   syncUnloadWarning();
@@ -850,6 +874,7 @@ export function connectWS(): () => void {
     offs.forEach(callOff);
     // Unmount clears the warning even if the stores still hold work.
     window.removeEventListener("beforeunload", onBeforeUnloadWarn);
+    serverQueue.disconnect();
     ws.disconnect();
   };
 }

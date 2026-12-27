@@ -39,6 +39,8 @@ export async function setupMockWS(page: Page) {
     MockAppWebSocket.prototype.send = function(data) {
       if (this.readyState !== 1) return;
       try { window.__wsSent.push(JSON.parse(data)); } catch(e) {}
+      // Opt-in v1 queue hook: absent in the default (legacy) mock.
+      try { if (window.__queueV1Hook) window.__queueV1Hook(data); } catch(e) {}
     };
     MockAppWebSocket.prototype.close = function() {
       this.readyState = 3;
