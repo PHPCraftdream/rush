@@ -32,6 +32,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 - Fixed: `lock_wrap` captured output is now bounded, including on a timed-out wait, so a runaway command can no longer flood the result.
 
+- Changed: the CLI tool bridge bounds request bodies before decoding, WebSocket queues are capped, and subprocess output capture is bounded.
+
 - Fixed: oversized MCP tool text and media are saved to artifacts instead of being inlined into the conversation.
 
 - Fixed: git paths with quoted spaces or non-ASCII characters are decoded in `changed_files` and the reviewer diff block, and files the run left untracked now appear in the reviewer diff, still bounded by the path and size caps.

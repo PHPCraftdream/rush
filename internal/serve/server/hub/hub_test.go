@@ -153,3 +153,35 @@ func TestHubReplayOrder(t *testing.T) {
 		require.True(t, bytes.Equal(got[i], m), "entry %d out of order", i)
 	}
 }
+
+// TestOutboundByteBudgetRefusalAndRelease verifies the outbound byte budget:
+// envelopes charging past outboundByteBudget are refused like a full buffer,
+// h.deliver takes the same refusing trySend path, and releaseOutboundBytes
+// (the same helper writePump calls) restores eligibility. One shared 16 MiB
+// slice is charged four times (64 MiB total) instead of allocating ~68 MiB.
+// No writePump runs — the send channel is only ever filled.
+func TestOutboundByteBudgetRefusalAndRelease(t *testing.T) {
+	t.Parallel()
+
+	h := NewHub()
+	c := NewDetachedClient(h, sendBufSize)
+	h.clients[c] = struct{}{} // register directly; Run is not driving the hub
+
+	shared := makeReplayMsg(1, 16<<20)
+	for i := 0; i < 4; i++ { // 4 * 16 MiB = exactly the 64 MiB budget
+		require.True(t, c.trySend(shared), "charge %d within budget", i)
+	}
+
+	// Budget exhausted: refused even though the channel itself has room.
+	require.False(t, c.trySend(shared), "envelope over outbound budget must be refused")
+	// live deliver must go through the same refusing trySend path, not a raw
+	// channel send that would silently bypass the budget.
+	h.deliver(shared)
+	require.Len(t, c.send, 4, "over-budget deliver must not enqueue")
+
+	// Dequeue one envelope and release its charge exactly like writePump does
+	// after a write attempt; a further envelope becomes eligible again.
+	queued := <-c.send
+	c.releaseOutboundBytes(len(queued))
+	require.True(t, c.trySend(shared), "release must restore budget eligibility")
+}

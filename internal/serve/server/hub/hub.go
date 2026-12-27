@@ -177,11 +177,9 @@ func (h *Hub) Run(ctx context.Context) {
 						continue
 					}
 				}
-				select {
-				case c.send <- msg:
-				default:
-					// Client buffer full already (e.g. many sticky types).
-				}
+				// Best effort: trySend drops on a full buffer/closed channel
+				// or an envelope that would exceed outboundByteBudget.
+				_ = c.trySend(msg)
 			}
 			// Then replay buffered events, applying the same per-client filter
 			// as live delivery so retained sensitive state cannot leak.
@@ -199,11 +197,9 @@ func (h *Hub) Run(ctx context.Context) {
 			// Drop the oldest, not the newest; keep 1/8 free for live traffic.
 			room := max(cap(c.send)-len(c.send)-cap(c.send)/8, 0)
 			for _, msg := range replay[max(len(replay)-room, 0):] {
-				select {
-				case c.send <- msg:
-				default:
-					// Client buffer full; never block the hub.
-				}
+				// Best effort: a full buffer or over-budget envelope is dropped;
+				// the kept-count `room` computation above is unchanged.
+				_ = c.trySend(msg)
 			}
 
 		case c := <-h.unregister:
@@ -306,9 +302,7 @@ func (h *Hub) fanOutSticky() {
 					continue
 				}
 			}
-			select {
-			case c.send <- send:
-			default:
+			if !c.trySend(send) {
 				slog.Debug("ws: slow client, dropping sticky message")
 			}
 		}
@@ -361,9 +355,7 @@ func (h *Hub) deliver(msg []byte) {
 				continue
 			}
 		}
-		select {
-		case c.send <- send:
-		default:
+		if !c.trySend(send) {
 			slog.Debug("ws: slow client, dropping message")
 		}
 	}
