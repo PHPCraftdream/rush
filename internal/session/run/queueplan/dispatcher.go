@@ -65,6 +65,8 @@ type Dispatcher struct {
 	eachDB   EachDBFunc
 	owns     OwnsFunc
 	clock    func() time.Time
+
+	lastFence atomic.Int64
 }
 
 // HandlesFunc resolves a session's own writer handle (shared store or
@@ -180,7 +182,7 @@ func (d *Dispatcher) Promote(ctx context.Context, sessionID string) (Promotion, 
 	}
 
 	executionID := executionIDPrefix + uuid.NewString()
-	fence := d.clock().UnixNano()
+	fence := d.nextFence()
 	now := d.clock().Unix()
 
 	// Join the payload text; callData is built BEFORE any write so a
@@ -300,4 +302,16 @@ func distinctPendingWebQueueSessions(ctx context.Context, h *sql.DB) ([]string, 
 		out = append(out, id)
 	}
 	return out, rows.Err()
+}
+
+// nextFence is the clock's reading, forced past the previous fence: a coarse
+// clock (Windows) repeats a reading, and a fence must supersede the last one.
+func (d *Dispatcher) nextFence() int64 {
+	for {
+		last := d.lastFence.Load()
+		next := max(d.clock().UnixNano(), last+1)
+		if d.lastFence.CompareAndSwap(last, next) {
+			return next
+		}
+	}
 }
