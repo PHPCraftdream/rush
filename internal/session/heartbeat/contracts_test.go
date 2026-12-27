@@ -479,3 +479,97 @@ func TestShutdownPublishesWithoutWorker(t *testing.T) {
 		t.Fatal("row still dirty")
 	}
 }
+
+func TestScanForPS_SkipsMalformedThenVisitsValid(t *testing.T) {
+	setup(t)
+	ensureProcessMeta()
+	orig := probeFn
+	probeFn = func(pid int) (bool, string, bool) { return true, "", false }
+	t.Cleanup(func() { probeFn = orig })
+	d := setupDir()
+	if err := os.WriteFile(filepath.Join(d, "a_bad.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.Marshal(fresh(Context{SessionID: "ok"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(d, "b_ok.json"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var visited []Entry
+	skips := 0
+	e := ScanForPS(context.Background(), d, func(en Entry) { visited = append(visited, en) }, func() { skips++ })
+	if e != nil || skips != 1 || len(visited) != 1 || visited[0].File != "b_ok.json" || visited[0].State != "idle" || !visited[0].Alive {
+		t.Fatalf("e=%v skips=%d visited=%+v", e, skips, visited)
+	}
+}
+
+func TestScanForPS_StoppedNotProbed(t *testing.T) {
+	setup(t)
+	ensureProcessMeta()
+	probes := 0
+	orig := probeFn
+	probeFn = func(pid int) (bool, string, bool) { probes++; return true, "", false }
+	t.Cleanup(func() { probeFn = orig })
+	d := setupDir()
+	r := fresh(Context{SessionID: "done"})
+	r.State = "stopped"
+	b, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(d, "stopped.json"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var visited []Entry
+	skips := 0
+	e := ScanForPS(context.Background(), d, func(en Entry) { visited = append(visited, en) }, func() { skips++ })
+	if e != nil || probes != 0 || skips != 0 || len(visited) != 1 {
+		t.Fatalf("e=%v probes=%d skips=%d visited=%+v", e, probes, skips, visited)
+	}
+	if visited[0].Alive || visited[0].State != "stopped" {
+		t.Fatalf("stopped row mutated: %+v", visited[0])
+	}
+}
+
+func TestScanForPS_OversizedSkipped(t *testing.T) {
+	setup(t)
+	orig := probeFn
+	probeFn = func(pid int) (bool, string, bool) { return true, "", false }
+	t.Cleanup(func() { probeFn = orig })
+	d := setupDir()
+	head := []byte(`{"pid":12345}`)
+	b := append(head, []byte(strings.Repeat(" ", psScanByteCap+1-len(head)))...)
+	if err := os.WriteFile(filepath.Join(d, "big.json"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	visited, skips := 0, 0
+	e := ScanForPS(context.Background(), d, func(Entry) { visited++ }, func() { skips++ })
+	if e != nil || visited != 0 || skips != 1 {
+		t.Fatalf("e=%v visited=%d skips=%d", e, visited, skips)
+	}
+}
+
+func TestScanForPS_NonregularSkipped(t *testing.T) {
+	setup(t)
+	orig := probeFn
+	probeFn = func(pid int) (bool, string, bool) { return true, "", false }
+	t.Cleanup(func() { probeFn = orig })
+	d := setupDir()
+	if err := os.WriteFile(filepath.Join(d, "target.dat"), []byte(`{"pid":12345}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(d, "dir.json"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	want := 1
+	if err := os.Symlink(filepath.Join(d, "target.dat"), filepath.Join(d, "link.json")); err == nil {
+		want = 2
+	}
+	visited, skips := 0, 0
+	e := ScanForPS(context.Background(), d, func(Entry) { visited++ }, func() { skips++ })
+	if e != nil || visited != 0 || skips != want {
+		t.Fatalf("e=%v visited=%d skips=%d want=%d", e, visited, skips, want)
+	}
+}

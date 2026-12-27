@@ -46,10 +46,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -568,4 +572,309 @@ func TestPsHelp_ScopeAndCrossStorePointer(t *testing.T) {
 		"the unmeasured causal clause must not be asserted in the help")
 	require.NotContains(t, help, "does not appear",
 		"the help must not claim a causal reason for missing sessions")
+}
+
+func psLiveEntry(session string, pid int) heartbeat.Entry {
+	return heartbeat.Entry{
+		Session:       session,
+		PID:           pid,
+		Alive:         true,
+		State:         "running",
+		LastRequestAt: time.Now().UTC().Format(time.RFC3339),
+	}
+}
+
+func psAwait[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(5 * time.Second):
+		t.Fatalf("deadlock guard fired waiting for %s", what)
+		var zero T
+		return zero
+	}
+}
+
+// psAttemptDone fences on a source's in-flight attempt: nil means it
+// already completed; otherwise block on its done channel (guarded).
+func psAttemptDone(t *testing.T, s *psSource, what string) {
+	t.Helper()
+	s.mu.Lock()
+	a := s.attempt
+	s.mu.Unlock()
+	if a == nil {
+		return
+	}
+	psAwait(t, a.done, what)
+}
+
+func psSmartSlot(t *testing.T, f psFrame) string {
+	t.Helper()
+	m, ok := f.slots.bySlot["smart"]
+	require.True(t, ok, "smart slot must be present")
+	return m.Model
+}
+
+func TestPsLoadFrameFlakySourceThenHealthy(t *testing.T) {
+	var mu sync.Mutex
+	hbAttempts, slAttempts := 0, 0
+	published := make(chan struct{})
+	slReady := make(chan struct{})
+	var releaseOnce sync.Once
+	release := make(chan struct{})
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+
+	hb := newPsSource(func(ctx context.Context, publish func(psSourceOut)) {
+		mu.Lock()
+		hbAttempts++
+		n := hbAttempts
+		mu.Unlock()
+		if n == 1 {
+			publish(psSourceOut{entries: []heartbeat.Entry{psLiveEntry("ps-wedge", 4321)}})
+			close(published)
+			<-release // wedged: ignores ctx, only the gate frees the worker
+		}
+		publish(psSourceOut{entries: []heartbeat.Entry{
+			psLiveEntry("ps-wedge", 4321),
+			psLiveEntry("ps-healthy", 4322),
+		}})
+	})
+	sl := newPsSource(func(ctx context.Context, publish func(psSourceOut)) {
+		mu.Lock()
+		slAttempts++
+		n := slAttempts
+		mu.Unlock()
+		publish(psSourceOut{slots: psSlots{known: true, bySlot: map[string]psSlotModel{
+			"smart": {Provider: "prov", Model: fmt.Sprintf("m-slot-%d", n)},
+		}}})
+		if n == 1 {
+			close(slReady)
+		}
+	})
+
+	f1c := make(chan psFrame, 1)
+	go func() { f1c <- psLoadFrame(context.Background(), hb, sl, true, "") }()
+	psAwait(t, published, "heartbeat prefix")
+	psAwait(t, slReady, "first slots result")
+	psAttemptDone(t, sl, "first slots attempt")
+
+	f1 := psAwait(t, f1c, "wedged frame")
+	require.Len(t, f1.rows, 1, "the wedged attempt must still contribute its prefix")
+	assert.Equal(t, "ps-wedge", f1.rows[0].entry.Session)
+	assert.True(t, f1.slots.known, "slots must be delivered despite the heartbeat wedge")
+	assert.Equal(t, "m-slot-1", psSmartSlot(t, f1))
+	assert.Contains(t, strings.Join(f1.warnings, "\n"), "heartbeat incomplete")
+	var hbSkip bool
+	for _, s := range f1.skips {
+		if s.Source == "heartbeat" && s.Reason != "" {
+			hbSkip = true
+		}
+	}
+	assert.True(t, hbSkip, "the wedged frame must carry a heartbeat skip reason")
+
+	f2 := psLoadFrame(context.Background(), hb, sl, true, "")
+	assert.Empty(t, f2.rows, "a stuck attempt must not serve stale rows")
+	assert.Contains(t, strings.Join(f2.warnings, "\n"), "previous heartbeat scan still running")
+	assert.True(t, f2.slots.known, "slots must stay healthy with the heartbeat omitted")
+	assert.Equal(t, "m-slot-2", psSmartSlot(t, f2), "each frame must get a fresh slots result")
+
+	releaseOnce.Do(func() { close(release) })
+	psAttemptDone(t, hb, "wedged heartbeat attempt")
+
+	f3 := psLoadFrame(context.Background(), hb, sl, true, "")
+	require.Len(t, f3.rows, 2)
+	sessions := []string{f3.rows[0].entry.Session, f3.rows[1].entry.Session}
+	assert.Contains(t, sessions, "ps-wedge")
+	assert.Contains(t, sessions, "ps-healthy")
+	assert.Empty(t, f3.warnings)
+	assert.True(t, f3.slots.known)
+	assert.Equal(t, "m-slot-3", psSmartSlot(t, f3))
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, 2, hbAttempts, "no duplicate heartbeat worker attempts")
+}
+
+func TestPsPartialScanNotDefinitiveNoActive(t *testing.T) {
+	hb := psSourceOut{err: errors.New("heartbeat scan failed"), entries: nil}
+	sl := psSourceOut{slots: psSlots{known: true, bySlot: map[string]psSlotModel{
+		"smart": {Provider: "prov", Model: "m-slot"},
+	}}}
+	frame := psBuildFrame(hb, sl, true, "")
+	text := psFrameFullText(frame)
+	assert.Contains(t, text, "no active rush processes (listing incomplete)",
+		"an empty listing after a scan failure must be marked incomplete")
+	assert.Contains(t, text, "note: heartbeat incomplete")
+	assert.Contains(t, text, "SLOTS: smart=prov/m-slot",
+		"healthy slots must survive an empty heartbeat")
+
+	var buf bytes.Buffer
+	require.NoError(t, psEncodeJSON(&buf, frame.rows, frame.slots, frame.skips))
+	var doc struct {
+		SlotsKnown bool         `json:"slots_known"`
+		Entries    []any        `json:"entries"`
+		Skipped    []psJSONSkip `json:"skipped"`
+	}
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &doc))
+	assert.True(t, doc.SlotsKnown, "known slots must be reported even on scan failure")
+	assert.Empty(t, doc.Entries)
+	require.NotEmpty(t, doc.Skipped,
+		"a scan failure must be reported as a skip, not omitted")
+	var hbSkip *psJSONSkip
+	for i := range doc.Skipped {
+		if doc.Skipped[i].Source == "heartbeat" {
+			require.Nil(t, hbSkip, "heartbeat skip must appear exactly once")
+			hbSkip = &doc.Skipped[i]
+		}
+	}
+	require.NotNil(t, hbSkip, "a heartbeat-source skip must be present")
+	assert.NotEmpty(t, hbSkip.Reason,
+		"the skip must state a reason, not just that something was skipped")
+}
+
+type psGatedWriter struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (g *psGatedWriter) Write(p []byte) (int, error) {
+	g.entered <- struct{}{}
+	<-g.release
+	return len(p), nil
+}
+
+func TestPsWriteOutBlockedWriterProductionTimeout(t *testing.T) {
+	gw := &psGatedWriter{entered: make(chan struct{}, 1), release: make(chan struct{})}
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(gw.release) }) }
+	t.Cleanup(unblock) // the gated writer goroutine must finish even on t.Fatal
+
+	assert.NoError(t, psWriteOut(context.Background(), gw, ""),
+		"empty output must return without touching the writer")
+	select {
+	case <-gw.entered:
+		t.Fatal("empty output must not enter the writer")
+	default:
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- psWriteOut(context.Background(), gw, "frame") }()
+	psAwait(t, gw.entered, "writer entry")
+	err := psAwait(t, done, "psWriteOut result after the production write timeout")
+	require.ErrorContains(t, err, "did not finish within",
+		"a blocked sink must hit the production write timeout, not hang")
+	unblock()
+}
+
+func TestPsLoadFrameBlockedSlotsKeepsRows(t *testing.T) {
+	var releaseOnce sync.Once
+	release := make(chan struct{})
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	hb := newPsSource(func(ctx context.Context, publish func(psSourceOut)) {
+		publish(psSourceOut{entries: []heartbeat.Entry{psLiveEntry("ps-slot-inv", 4331)}})
+	})
+	sl := newPsSource(func(ctx context.Context, publish func(psSourceOut)) {
+		<-release
+		publish(psSourceOut{slots: psSlots{known: true, bySlot: map[string]psSlotModel{
+			"smart": {Provider: "prov", Model: "m-late"},
+		}}})
+	})
+	f1c := make(chan psFrame, 1)
+	go func() { f1c <- psLoadFrame(context.Background(), hb, sl, true, "") }()
+	f := psAwait(t, f1c, "frame with a blocked slot lookup")
+	require.Len(t, f.rows, 1, "healthy heartbeat rows must survive a blocked slot lookup")
+	assert.False(t, f.slots.known, "a blocked slot lookup must degrade to slots unknown")
+	assert.Contains(t, strings.Join(f.warnings, "\n"), "slots unavailable")
+	assert.True(t, slices.ContainsFunc(f.skips, func(s psJSONSkip) bool { return s.Source == "slots" && s.Reason != "" }), "the blocked slot lookup must carry a slots skip reason")
+}
+
+func TestPsRefreshRenderGateFallbackJSONSkip(t *testing.T) {
+	var releaseOnce sync.Once
+	release := make(chan struct{})
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	entered := make(chan struct{})
+	saved := psRenderFunc
+	t.Cleanup(func() { unblock(); psRenderFunc = saved })
+	psRenderFunc = func(f psFrame, asJSON bool) (string, error) {
+		close(entered)
+		<-release
+		return psRenderFrame(f, asJSON)
+	}
+	hb := newPsSource(func(ctx context.Context, publish func(psSourceOut)) {
+		publish(psSourceOut{entries: []heartbeat.Entry{psLiveEntry("ps-render-skip", 4341)}})
+	})
+	sl := newPsSource(func(ctx context.Context, publish func(psSourceOut)) {})
+	var b bytes.Buffer
+	r := newPsRenderer()
+	errc := make(chan error, 1)
+	go func() { errc <- psRefresh(context.Background(), &b, hb, sl, true, "", true, false, r) }()
+	psAwait(t, entered, "gated render entry")
+	require.NoError(t, psAwait(t, errc, "bounded refresh with a gated render"))
+	unblock()
+	r.mu.Lock()
+	pending := r.pending
+	r.mu.Unlock()
+	if pending != nil {
+		psAwait(t, pending, "gated renderer goroutine exit")
+	}
+	var doc struct {
+		Entries []any        `json:"entries"`
+		Skipped []psJSONSkip `json:"skipped"`
+	}
+	require.NoError(t, json.Unmarshal(b.Bytes(), &doc))
+	assert.Empty(t, doc.Entries, "an overridden render must hold back rows")
+	assert.True(t, slices.ContainsFunc(doc.Skipped, func(s psJSONSkip) bool { return s.Source == "render" && s.Reason != "" }), "the fallback JSON must carry a render skip reason")
+}
+
+func TestPsScanSourceRetentionCompactTable(t *testing.T) {
+	psIsolateEnv(t)
+	now := time.Now().UTC().Format(time.RFC3339)
+	soon := time.Now().Add(time.Minute).UTC().Format(time.RFC3339)
+	psEntry := func(t *testing.T, pid int, session, state, beat, model string, alive bool) heartbeat.Entry {
+		var e heartbeat.Entry
+		require.NoError(t, json.Unmarshal([]byte(fmt.Sprintf(
+			`{"pid":%d,"session":"%s","state":"%s","last_beat":"%s","models":{"prov/%[5]s":{"provider":"prov","model":"%[5]s"}}}`,
+			pid, session, state, beat, model)), &e))
+		e.Alive = alive
+		e.State = "running"
+		return e
+	}
+	saved := psScanFunc
+	t.Cleanup(func() { psScanFunc = saved })
+	var entries []heartbeat.Entry
+	psScanFunc = func(ctx context.Context, dir string, visit func(heartbeat.Entry), skip func()) error {
+		for _, e := range entries {
+			visit(e)
+		}
+		return nil
+	}
+	for _, c := range []struct {
+		name     string
+		showAll  bool
+		model    string
+		beat     string
+		alive    bool
+		wantLen  int
+		wantOver int
+	}{
+		{"old-stopped-default", false, "", "2020-01-01T00:00:00Z", false, 1, 0},
+		{"live-filtered", false, "m-wanted", now, true, 1, 0},
+		{"recent-stopped-all", true, "", soon, false, psMaxRows, 1},
+	} {
+		state := "running"
+		if !c.alive {
+			state = "stopped"
+		}
+		entries = nil
+		for i := 0; i < psMaxRows; i++ {
+			entries = append(entries, psEntry(t, 100+i, fmt.Sprintf("s-block-%d", i), state, c.beat, "m-block", c.alive))
+		}
+		entries = append(entries, psEntry(t, 7, "s-wanted", "running", now, "m-wanted", true))
+		var out psSourceOut
+		psScanSource(c.showAll, c.model)(context.Background(), func(o psSourceOut) { out = o })
+		assert.True(t, slices.ContainsFunc(out.entries, func(e heartbeat.Entry) bool { return e.PID == 7 }), c.name+": the fresh wanted row must be retained")
+		assert.Equal(t, c.wantOver, out.rowCapOver, c.name+": cap omission count")
+		assert.Len(t, out.entries, c.wantLen, c.name+": retained row count")
+	}
 }
