@@ -387,19 +387,16 @@ func TestReconcileAbandonedAggregateKeepsDraftAndBlobsForRetry(t *testing.T) {
 }
 
 // TestCrossProcessReconcileDeadlineAndClaim proves the plan-2.3b
-// cross-process contract over ONE database with TWO stores: the listing
-// store never wins against a live sender. Deterministic — the shared
-// clock is advanced, never slept, and no claim transaction is held open
-// across another writer (the durable exclusion is the deadline the claim
-// re-arms, not lock wait ordering).
+// cross-process contract over one database with two connections: a fresh
+// intent is left alone until its deadline, and a claimed one cannot be
+// reconciled because the claim holds the writer through the signal. The
+// clock is advanced, never slept.
 // MUTATION (a): in priority_intent.go ReconcileIntents change
 // `deadline := now - intentReservationGraceSeconds` to
 // `deadline := now` (compiles) — a fresh intent is immediately
 // abandonable, so step (1)'s require.Equal(int64(0), n) fails.
-// MUTATION (b): in priority_intent.go ClaimInterrupt change the claim's
-// `UpdatedAt: now,` to `UpdatedAt: 0,` (compiles) — the claim no longer
-// re-arms the deadline, so step (2)'s reconcile abandons the claimed
-// intent behind the sender's back and require.Equal(int64(0), n) fails.
+// MUTATION (b): committing the claim's transaction before ClaimInterrupt
+// returns lets the other connection write, so step (2)'s require.Error fails.
 func TestCrossProcessReconcileDeadlineAndClaim(t *testing.T) {
 	s, e, _, conn, sessionID, clk := interruptFixture(t)
 	b := interruptFixtureSecondStore(conn, clk)
@@ -418,16 +415,15 @@ func TestCrossProcessReconcileDeadlineAndClaim(t *testing.T) {
 	state, _, _, _, _ := interruptRow(t, conn, itemID)
 	require.Equal(t, StateLeased, state, "a fresh intent is not abandoned")
 
-	// (2) The sender claims (re-arming the durable deadline), time passes
-	// BEYOND the original grace, and the other process still wins nothing.
+	// (2) The sender claims on its own connection; past the original grace
+	// the other one cannot even write while the claim is held.
 	claim, settled, err := b.ClaimInterrupt(t.Context(), other, sessionID, "op-int")
 	require.NoError(t, err)
 	require.NotNil(t, claim, "a fresh accepted intent is claimable")
 	require.Empty(t, settled.Receipt.Outcome, "a claimable intent is not settled")
 	clk.now = clk.now.Add(6 * time.Second)
-	n, err = e.ReconcileIntents(t.Context(), sessionID)
-	require.NoError(t, err)
-	require.Equal(t, int64(0), n)
+	_, err = e.ReconcileIntents(t.Context(), sessionID)
+	require.Error(t, err, "the claim holds the writer")
 	state, _, _, _, _ = interruptRow(t, conn, itemID)
 	require.Equal(t, StateLeased, state, "a claimed intent is not abandoned")
 
