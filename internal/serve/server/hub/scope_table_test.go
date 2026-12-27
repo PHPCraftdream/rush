@@ -159,8 +159,11 @@ func TestQueueAuthorizationMatrix(t *testing.T) {
 			apiauth.Principal{Scopes: []string{"run"}, Permission: "auto", PinnedSession: "s1"},
 			CommandPolicy{AllowAutoApprove: true},
 		)
-		for _, cmd := range append(append([]string(nil), reads...), work...) {
+		for _, cmd := range reads {
 			check(t, c, cmd, 0)
+		}
+		for _, cmd := range work {
+			check(t, c, cmd, http.StatusForbidden)
 		}
 	})
 	t.Run("foreign pin", func(t *testing.T) {
