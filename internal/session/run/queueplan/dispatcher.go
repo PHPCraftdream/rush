@@ -15,16 +15,22 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/db"
 )
 
-// wireEnabled ships OFF for branch 4: no client can opt in until branch 5
-// lands real execution, so nothing is admitted today and nothing is
-// promoted today -- the off state also guarantees no accepted item is left
-// that nothing will ever execute. Branch 5 flips it on.
+// wireEnabled is the explicit wire override for the queue v1 protocol:
+// branch 4 shipped it as the master gate, but branch 5 moved the production
+// gate per app (App.QueueWired — reconcile-before-enabling) and
+// removed it from the dispatcher so an already-admitted backlog keeps
+// draining after opt-in is withdrawn (plan §5.2 rollback). Tests set it
+// directly to exercise the wire against unwired fixture apps.
 var wireEnabled atomic.Bool
 
 // WireEnabled reports whether the queue wire and dispatcher are activated.
 func WireEnabled() bool { return wireEnabled.Load() }
 
 // SetWireEnabled activates or deactivates the queue wire and dispatcher.
+// TEST-ONLY INJECTION: production never calls it — the production gate is
+// per-app (App.QueueWired, wsapi/queue.go); the global
+// exists so standalone wire tests can enable the protocol against fixture
+// apps without setting the opt-in env.
 func SetWireEnabled(on bool) { wireEnabled.Store(on) }
 
 // webExecutions records promoted web executions for the coordinator's
@@ -57,6 +63,7 @@ type Dispatcher struct {
 	handles  HandlesFunc
 	callData CallDataFunc
 	eachDB   EachDBFunc
+	owns     OwnsFunc
 	clock    func() time.Time
 }
 
@@ -73,10 +80,29 @@ type CallDataFunc func(executionID, sessionID, joined string) (string, error)
 // writer, one at a time.
 type EachDBFunc func(ctx context.Context, f func(h *sql.DB) error) error
 
+// OwnsFunc is the workspace-ownership predicate scoping dispatch (plan
+// 2.2/4.6): a session is dispatchable only by the process that owns its
+// workspace — in production coresession.Owns over the app's workspace root
+// and home flag. A failed session read reports false. App-owned: passed via
+// WithOwns; no package-level state.
+type OwnsFunc func(ctx context.Context, sessionID string) bool
+
+// DispatcherOption customizes a Dispatcher (variadic, so existing
+// positional call sites stay valid).
+type DispatcherOption func(*Dispatcher)
+
+// WithOwns sets the workspace-ownership predicate (plan 2.2/4.6). Nil (the
+// default) promotes every candidate; production wiring always sets it.
+func WithOwns(owns OwnsFunc) DispatcherOption { return func(d *Dispatcher) { d.owns = owns } }
+
 // NewDispatcher builds a Dispatcher. Nil callData falls back to the plain
 // joined text; nil clock falls back to time.Now.
-func NewDispatcher(store *Store, handles HandlesFunc, callData CallDataFunc, eachDB EachDBFunc) *Dispatcher {
-	return &Dispatcher{store: store, handles: handles, callData: callData, eachDB: eachDB, clock: time.Now}
+func NewDispatcher(store *Store, handles HandlesFunc, callData CallDataFunc, eachDB EachDBFunc, opts ...DispatcherOption) *Dispatcher {
+	d := &Dispatcher{store: store, handles: handles, callData: callData, eachDB: eachDB, clock: time.Now}
+	for _, opt := range opts {
+		opt(d)
+	}
+	return d
 }
 
 // Promotion is one committed Phase P freeze.
@@ -97,11 +123,10 @@ type Promotion struct {
 // whole transaction and returns the refusal; the next scan recomputes the
 // prefix from committed state.
 func (d *Dispatcher) Promote(ctx context.Context, sessionID string) (Promotion, bool, error) {
-	// Belt-and-braces: the hook gates too, but Promote itself must stay
-	// inert while the wire is off.
-	if !WireEnabled() {
-		return Promotion{}, false, nil
-	}
+	// No wire-flag gate here by design (plan 5.2 release/rollback: rollback
+	// disables NEW admission only; already-accepted items still drain to
+	// completion through the dispatcher). Admission itself stays gated by
+	// the wsapi queue handlers (queueplan.WireEnabled).
 	h, release, err := d.handles(ctx, sessionID)
 	if err != nil {
 		return Promotion{}, false, fmt.Errorf("queue dispatch handles: %w", err)
@@ -198,9 +223,10 @@ func (d *Dispatcher) Promote(ctx context.Context, sessionID string) (Promotion, 
 		ids = append(ids, item.ID)
 	}
 
-	// The legacy pump already scans every pending session_run_queue row,
-	// which is exactly why the whole dispatcher is flag-gated off until
-	// branch 5's execution layer owns web rows.
+	// The legacy pump already scans every pending session_run_queue row;
+	// admission (the wire gate) is what keeps rows out of web tables while
+	// the queue is not opted in (branch 5 per-app gate, plan §5.2 rollback:
+	// already-admitted work keeps draining after opt-in is withdrawn).
 	if _, err := q.EnqueueRunQueueEntry(ctx, db.EnqueueRunQueueEntryParams{
 		ID:        executionID,
 		SessionID: sessionID,
@@ -232,9 +258,6 @@ func (d *Dispatcher) Promote(ctx context.Context, sessionID string) (Promotion, 
 // shared store and every readable tree, promoting each session's ready
 // prefix. Failures are logged and skipped, never fatal.
 func (d *Dispatcher) PumpScanHook(ctx context.Context) {
-	if !WireEnabled() {
-		return
-	}
 	if d.handles == nil || d.eachDB == nil {
 		slog.Debug("Web queue dispatcher is not wired")
 		return
@@ -246,6 +269,11 @@ func (d *Dispatcher) PumpScanHook(ctx context.Context) {
 			return nil
 		}
 		for _, id := range sessions {
+			if d.owns != nil && !d.owns(ctx, id) {
+				// Workspace scope (plan 2.2/4.6): only the process that owns
+				// the session's workspace promotes its prefix.
+				continue
+			}
 			if _, _, err := d.Promote(ctx, id); err != nil {
 				slog.Warn("Web queue promotion failed", "session_id", id, "error", err)
 			}

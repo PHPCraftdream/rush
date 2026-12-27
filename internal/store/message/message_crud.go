@@ -230,8 +230,12 @@ func (s *service) createWith(ctx context.Context, q db.Querier, sessionID string
 	if params.BackgroundJobNotice {
 		backgroundJobNotice = 1
 	}
+	providedID := uuid.New().String()
+	if params.ProvidedID != "" {
+		providedID = params.ProvidedID
+	}
 	dbMessage, err := q.CreateMessage(ctx, db.CreateMessageParams{
-		ID:                  uuid.New().String(),
+		ID:                  providedID,
 		SessionID:           sessionID,
 		Role:                string(params.Role),
 		Parts:               string(partsJSON),
