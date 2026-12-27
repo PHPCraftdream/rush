@@ -607,13 +607,12 @@ func handleQueueSend(ctx context.Context, a *appPkg.App, c *hub.Client, msg wire
 	if queueGate(ctx, a, c, msg, p.SessionID, true) {
 		return
 	}
-	if p.Mode != "idle" && p.Mode != "interrupt" {
-		// capActive covers interrupt (branch 6); inject is branch 7 and is
-		// refused exactly as plan 2.1 requires.
+	if p.Mode != "idle" && p.Mode != "interrupt" && p.Mode != "inject" {
+		// capActive covers interrupt (branch 6) and inject (branch 7).
 		c.Reply(msg.ID, wire.EventError, map[string]string{"sessionID": p.SessionID}, "queue send: mode "+p.Mode+" requires active-control capability (not negotiated)")
 		return
 	}
-	// A missing interrupt targetToken is the STORE's typed invalid refusal
+	// A missing active-mode targetToken is the STORE's typed invalid refusal
 	// (invalid{target_token_required}) via the receipt spine below — never
 	// a bare EventError here.
 	h, release, err := queueHandles(ctx, a, p.SessionID, false)
@@ -624,6 +623,10 @@ func handleQueueSend(ctx context.Context, a *appPkg.App, c *hub.Client, msg wire
 	defer release()
 	if p.Mode == "interrupt" {
 		queueSendInterrupt(ctx, a, c, msg, p, h)
+		return
+	}
+	if p.Mode == "inject" {
+		queueSendInject(ctx, a, c, msg, p, h)
 		return
 	}
 	res, err := queueStore().Send(ctx, h, queueplan.Send{
@@ -702,6 +705,62 @@ func queueSendInterrupt(ctx context.Context, a *appPkg.App, c *hub.Client, msg w
 	// release restores pending work the periodic scan already covers.
 	res, err = claim.Expire(ctx)
 	queueMutateResult(ctx, c, msg, p.SessionID, p.ClientOpID, h, res, err)
+}
+
+// queueSendInject is the plan-2.3b inject spine (branch 7), with NO local
+// gate and NO signal: (1) the store commits the intent — the opaque token
+// marker, the retained draft payload and the Phase P-shaped item-ref
+// reservation — in one transaction with NO transcript row (a missing
+// target token is the store's typed invalid refusal); (2) the session's
+// PrepareStep drain is armed idempotently — the REAL consumer consumes the
+// intent transactionally, fenced by the exact generation token, and the
+// agent layer splices the row through the carried-splice machinery; (3) a
+// token that is deterministically stale NOW (the exact reconstruction of
+// the bridge) releases the intent immediately: refs restored to pending,
+// draft retained in the canceled history, receipt
+// expired{generation_gone}. No kick: nothing dispatchable was added —
+// the reserved refs leave pending and the release restores them.
+func queueSendInject(ctx context.Context, a *appPkg.App, c *hub.Client, msg wire.WSMessage, p queueSendRequest, h *sql.DB) {
+	bridge := a.QueueActiveBridge()
+	if bridge == nil {
+		c.Reply(msg.ID, wire.EventError, map[string]string{"sessionID": p.SessionID}, "queue send: active control unavailable")
+		return
+	}
+	res, err := queueStore().Inject(ctx, h, queueplan.Send{
+		SessionID:   p.SessionID,
+		ClientOpID:  p.ClientOpID,
+		Mode:        p.Mode,
+		TargetToken: p.TargetToken,
+		Refs:        queueSendRefs(p),
+		Draft:       queueSendDraft(p),
+	})
+	if err != nil {
+		queueMutateResult(ctx, c, msg, p.SessionID, p.ClientOpID, h, res, err)
+		return
+	}
+	if !res.Fresh {
+		// Replay: the receipt is the settled answer — never re-arm.
+		queueMutateResult(ctx, c, msg, p.SessionID, p.ClientOpID, h, res, nil)
+		return
+	}
+	// Arm the consumer BEFORE the validation answer leaves: an accepted
+	// intent must be consumable by the live turn's next PrepareStep even
+	// if this connection never snapshots again.
+	bridge.InstallInjectDrain(p.SessionID)
+	outcome, xerr := bridge.InjectIfCurrent(p.SessionID, p.TargetToken)
+	if xerr != nil {
+		c.Reply(msg.ID, wire.EventError, map[string]string{"sessionID": p.SessionID}, xerr.Error())
+		return
+	}
+	if outcome == queuewire.InterruptStale {
+		// Deterministically stale before any consume: typed expired — the
+		// reservation is released (release-restore), the draft stays
+		// recoverable, no transcript row (plan 2.3b step 3).
+		res, err = queueStore().ExpireInject(ctx, h, p.SessionID, p.ClientOpID)
+		queueMutateResult(ctx, c, msg, p.SessionID, p.ClientOpID, h, res, err)
+		return
+	}
+	queueMutateResult(ctx, c, msg, p.SessionID, p.ClientOpID, h, res, nil)
 }
 
 // queueSendRefs maps the wire item refs onto the store request.

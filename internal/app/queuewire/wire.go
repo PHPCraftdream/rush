@@ -85,6 +85,8 @@ type Wired struct {
 	// (branch-6 bridge; derived from the app's lazy coordinator read).
 	agentFor func(sessionID string) agentcall.SessionAgent
 	kick     func()
+	// dataDir locates the session locks the inject reconciliation reads.
+	dataDir func() string
 	// reconciled turns true only after the plan-3.2 startup pass has run;
 	// the scan hook refuses to promote before it (reconcile precedes any
 	// runtime promotion). gateOpen carries its result.
@@ -118,6 +120,7 @@ func Wire(p Params) *Wired {
 	store := queueplan.NewStore(queueplan.DefaultQuota())
 	instance := "pump-" + uuid.NewString()
 	w.tokens = queueplan.NewTokenRegistry(instance)
+	w.dataDir = p.DataDir
 	w.agentFor = agentForFromCoordinator(p.Coord)
 	w.executor = queueplan.NewExecutor(store, p.Handles, p.Messages, p.DataDir,
 		queueplan.WithPumpInstance(instance))
@@ -268,6 +271,14 @@ func (w *Wired) ScanHook(ctx context.Context) {
 		} else if n > 0 {
 			slog.Info("Web queue interrupt intents reconciled", "session_id", sess.ID, "uncertain", n)
 		}
+		// Branch 7 (plan 2.3b step 3/4): an intent whose generation ended is
+		// released, or settled uncertain once consumed.
+		if n, ierr := w.executor.ReconcileInjects(ctx, sess.ID, w.injectLive(sess.ID)); ierr != nil {
+			slog.Warn("Web queue inject reconcile failed", "session_id", sess.ID, "error", ierr)
+			continue
+		} else if n > 0 {
+			slog.Info("Web queue inject intents reconciled", "session_id", sess.ID, "expired", n)
+		}
 		if _, _, err := w.dispatcher.Promote(ctx, sess.ID); err != nil {
 			slog.Warn("Web queue promotion failed", "session_id", sess.ID, "error", err)
 		}
@@ -333,6 +344,16 @@ func (w *Wired) reconcile(ctx context.Context) bool {
 			continue
 		} else if n > 0 {
 			slog.Info("Web queue interrupt intents reconciled", "session_id", sess.ID, "uncertain", n)
+		}
+		// Branch 7: the startup pass owns the inject release reconciliation
+		// too — an unverified inject backlog keeps the gate closed (the
+		// plan-3.2 reconcile-before-enabling rule).
+		if n, ierr := w.executor.ReconcileInjects(ctx, sess.ID, w.injectLive(sess.ID)); ierr != nil {
+			slog.Warn("Web queue inject reconcile failed", "session_id", sess.ID, "error", ierr)
+			ok = false
+			continue
+		} else if n > 0 {
+			slog.Info("Web queue inject intents reconciled", "session_id", sess.ID, "expired", n)
 		}
 		if rec.Unfrozen+rec.Settled+rec.Uncertain > 0 {
 			slog.Info("Web queue startup reconciliation", "session_id", sess.ID,

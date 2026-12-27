@@ -25,12 +25,7 @@ package queueplan
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
-	"strconv"
-	"strings"
-
-	"github.com/google/uuid"
 
 	"github.com/PHPCraftdream/rush/internal/store/db"
 )
@@ -63,213 +58,30 @@ const intentReservationGraceSeconds = int64(30)
 // them).
 const interruptIntentFence = int64(0)
 
-// interruptReserveInsert writes the nonrunnable intent row. Raw SQL
+// intentReserveInsert writes the nonrunnable intent row (shared with the
+// branch-7 inject intent, inject.go: same hold shape, different payload
+// marker). Raw SQL
 // mirrors web_queue.sql's InsertWebQueueItem with the hold state born
 // leased and no execution identity (pattern precedent: the pump-row
 // delete in execution.go Reconcile).
-const interruptReserveInsert = `INSERT INTO web_queue_items (
+const intentReserveInsert = `INSERT INTO web_queue_items (
     id, session_id, client_op_id, seq, state, payload_json, op_digest,
     created_at, updated_at
 ) VALUES (?, ?, ?, ?, 'leased', ?, ?, ?, ?)
 ON CONFLICT (session_id, client_op_id) DO NOTHING;`
 
 // Interrupt records the durable priority intent for queue_send
-// {mode: interrupt} (plan 2.3b step 1). The caller claims (ClaimInterrupt)
-// and signals only when the returned Result.Fresh is true — a replay
-// settles from the durable receipt and must never re-signal.
+// {mode: interrupt} (plan 2.3b step 1) over the shared active-mode send
+// mirror (inject.go injectSendMirror): validation, digest, receipt-spine
+// replay, ref classification, caps, the aggregate intent row and the
+// Phase P-shaped ref reservation. The caller claims (ClaimInterrupt) and
+// signals only when the returned Result.Fresh is true — a replay settles
+// from the durable receipt and must never re-signal.
 func (s *Store) Interrupt(ctx context.Context, h *sql.DB, op Send) (Result, error) {
-	if op.SessionID == "" {
-		return Result{}, errors.New("queue send: empty session id")
-	}
-	if op.ClientOpID == "" {
-		return Result{}, errors.New("queue send: empty client op id")
-	}
-	if op.TargetToken == "" {
-		return Result{}, refuse(RefusalInvalid, ReasonTokenRequired, "", 0)
-	}
-	if len(op.Refs) == 0 && op.Draft.Content == "" && len(op.Draft.Attachments) == 0 {
-		return Result{}, refuse(RefusalInvalid, ReasonEmptySend, "", 0)
-	}
-	atts, err := verifyAttachments(op.Draft.Attachments)
-	if err != nil {
-		return Result{}, err
-	}
-	digestFields := []string{op.Mode, op.TargetToken}
-	for _, ref := range op.Refs {
-		digestFields = append(digestFields, ref.ItemID, strconv.FormatInt(ref.ExpectRevision, 10))
-	}
-	digestFields = append(digestFields, op.Draft.Content)
-	digestFields = append(digestFields, attachmentDigestFields(atts)...)
-	digest := digestOp(OpSend, digestFields...)
-
-	tx, q, row, replay, err := s.beginMutate(ctx, h, op.SessionID, op.ClientOpID)
-	if err != nil {
-		return Result{}, err
-	}
-	if replay {
-		if row.OpDigest != digest {
-			return settleReplay(tx, Result{}, refuse(RefusalOpMismatch, ReasonDigestMismatch, row.ItemID, 0))
-		}
-		res, err := s.settle(ctx, q, row)
-		return settleReplay(tx, res, err)
-	}
-	fail := func(err error) (Result, error) {
-		_ = tx.Rollback() //nolint:errcheck
-		return Result{}, err
-	}
-
-	// Classify every ref before any write (plan 3.3): only pending rows
-	// reserve; leased/executing are the typed frozen reject.
-	for _, ref := range op.Refs {
-		itemRow, err := q.GetWebQueueItem(ctx, db.GetWebQueueItemParams{SessionID: op.SessionID, ID: ref.ItemID})
-		if isNoRows(err) {
-			return fail(refuse(RefusalNotFound, "", ref.ItemID, 0))
-		}
-		if err != nil {
-			return fail(err)
-		}
-		if err := classifyFoldRef(itemRow, ref.ExpectRevision); err != nil {
-			return fail(err)
-		}
-	}
-
-	// Lifetime cap on accepted mutations (plan 1.1).
-	receipts, err := q.CountWebQueueMutationReceipts(ctx, op.SessionID)
-	if err != nil {
-		return fail(err)
-	}
-	if receipts >= s.quota.LifetimeMutations {
-		return fail(refuse(RefusalQuota, ReasonLifetimeCap, "", 0))
-	}
-	// Pending budget through reserve → expire → confirm (plan 4.1): the
-	// reserved refs leave pending (their slots free) and the intent adds
-	// exactly one future pending row — counted once, never twice.
-	pending, err := q.CountWebQueuePendingItems(ctx, op.SessionID)
-	if err != nil {
-		return fail(err)
-	}
-	if projected := pending - int64(len(op.Refs)) + 1; projected > s.quota.PendingItems {
-		return fail(refuse(RefusalQuota, ReasonPendingCap, "", 0))
-	}
-
-	// The intent row IS the aggregate payload: refs first, draft last
-	// (plan 4.4), plus the opaque token marker (never a Call pointer).
-	contents := []string{}
-	descriptors := []AttachmentDescriptor{}
-	for _, ref := range op.Refs {
-		itemRow, err := q.GetWebQueueItem(ctx, db.GetWebQueueItemParams{SessionID: op.SessionID, ID: ref.ItemID})
-		if err != nil {
-			return fail(err)
-		}
-		payload, err := unmarshalPayload(itemRow.PayloadJson)
-		if err != nil {
-			return fail(err)
-		}
-		contents = append(contents, payload.Content)
-		descriptors = append(descriptors, payload.Attachments...)
-	}
-	// Blob staging enforces the sha reference (not_staged / sha_mismatch)
-	// and the session staging budget (plan 4.1/4.2); commits land on the
-	// intent item inside the same transaction.
-	for _, att := range atts {
-		d, err := s.stageBlobInTx(ctx, q, op.SessionID, att)
-		if err != nil {
-			return fail(err)
-		}
-		descriptors = append(descriptors, d)
-	}
-	if len(descriptors) > s.quota.MaxAttachments {
-		return fail(refuse(RefusalQuota, ReasonAttachmentCap, "", 0))
-	}
-	if op.Draft.Content != "" {
-		contents = append(contents, op.Draft.Content)
-	}
-	payloadJSON, err := marshalPayload(Payload{
-		Content:     strings.Join(contents, "\n\n"),
-		Attachments: descriptors,
-		Interrupt:   &InterruptIntent{TargetToken: op.TargetToken},
+	return s.injectSendMirror(ctx, h, op, func(p Payload) Payload {
+		p.Interrupt = &InterruptIntent{TargetToken: op.TargetToken}
+		return p
 	})
-	if err != nil {
-		return fail(err)
-	}
-	seq, err := q.NextWebQueueItemSeq(ctx, op.SessionID)
-	if err != nil {
-		return fail(err)
-	}
-	id := "wq_" + uuid.NewString()
-	now := s.now()
-	inserted, err := tx.ExecContext(ctx, interruptReserveInsert,
-		id, op.SessionID, op.ClientOpID, seq, payloadJSON, digest, now, now,
-	)
-	if err != nil {
-		return fail(err)
-	}
-	if n, err := inserted.RowsAffected(); err == nil && n == 0 {
-		// Defensive duplicate op id: re-read and settle (the receipt spine
-		// above already resolved replays, so this is unreachable today).
-		dup, err := resolveReceipt(ctx, q, op.SessionID, op.ClientOpID)
-		if err != nil {
-			return fail(fmt.Errorf("replay after insert conflict: %w", err))
-		}
-		dupRes, err := s.settle(ctx, q, dup)
-		return settleReplay(tx, dupRes, err)
-	}
-	for _, att := range atts {
-		if _, err := q.CommitWebQueueBlob(ctx, db.CommitWebQueueBlobParams{
-			CommittedItemID: sql.NullString{String: id, Valid: true},
-			SessionID:       op.SessionID,
-			Sha256:          att.SHA256,
-		}); err != nil {
-			return fail(err)
-		}
-	}
-	// Reserve the refs: the SAME pending -> leased freeze CAS as Phase P
-	// (plan 2.3b step 1), reservation identity = the intent id.
-	for _, ref := range op.Refs {
-		n, err := q.PromoteWebQueueItemCAS(ctx, db.PromoteWebQueueItemCASParams{
-			ExecutionID:  sql.NullString{String: id, Valid: true},
-			AttemptFence: sql.NullInt64{Int64: interruptIntentFence, Valid: true},
-			UpdatedAt:    now,
-			SessionID:    op.SessionID,
-			ID:           ref.ItemID,
-			Revision:     ref.ExpectRevision,
-		})
-		if err != nil {
-			return fail(err)
-		}
-		if n == 0 {
-			itemRow, err := q.GetWebQueueItem(ctx, db.GetWebQueueItemParams{SessionID: op.SessionID, ID: ref.ItemID})
-			if isNoRows(err) {
-				return fail(refuse(RefusalNotFound, "", ref.ItemID, 0))
-			}
-			if err != nil {
-				return fail(err)
-			}
-			if err := classifyFoldRef(itemRow, ref.ExpectRevision); err != nil {
-				return fail(err)
-			}
-			return fail(errors.New("queue interrupt: reservation CAS lost without state change"))
-		}
-	}
-	if err := q.InsertWebQueueOpReceipt(ctx, db.InsertWebQueueOpReceiptParams{
-		SessionID:  op.SessionID,
-		ClientOpID: op.ClientOpID,
-		ItemID:     id,
-		Outcome:    string(OutcomeAccepted),
-		OpDigest:   digest,
-		SettledAt:  now,
-	}); err != nil {
-		return fail(err)
-	}
-	res, err := s.readResult(ctx, q, op.SessionID, id, op.ClientOpID, OutcomeAccepted, digest, now)
-	if err != nil {
-		return fail(err)
-	}
-	res.Fresh = true
-	if err := tx.Commit(); err != nil {
-		return Result{}, fmt.Errorf("commit: %w", err)
-	}
-	return res, nil
 }
 
 // InterruptClaim is the held settlement transaction of one CLAIMED intent

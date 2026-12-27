@@ -3,6 +3,8 @@ package mailbox
 import (
 	"context"
 	"errors"
+	"log/slog"
+	"strings"
 	"sync"
 
 	"charm.land/fantasy"
@@ -167,6 +169,11 @@ type Mailbox struct {
 	// ActiveConsentRequest is the actual in-flight turn stream, not a selected
 	// model slot. Read and replace it only under Mu.
 	ActiveConsentRequest *ConsentRequest
+
+	// webDrain consumes the web queue's accepted injects for a preparing
+	// step; webSent holds their delivery confirmations until it was sent.
+	webDrain WebInjectDrain
+	webSent  []webInject
 
 	// CurrentCall is the immutable call being executed by the active
 	// generation. It is retained only for in-process control paths that must
@@ -365,6 +372,7 @@ func (mb *Mailbox) BeginGeneration(cancel context.CancelFunc) (genID uint64) {
 	defer mb.Mu.Unlock()
 	mb.Current.ID++
 	mb.ActiveConsentRequest = nil
+	mb.webSent = nil
 	mb.Current.Cancel = cancel
 	// Generation advance (plan 2.3a invalidation): the previously issued
 	// token for the old generation id goes stale the instant this fires.
@@ -581,4 +589,82 @@ func (mb *Mailbox) CancelRevokedStream(ctx context.Context) {
 	if ctx.Err() == nil && mb.ActiveConsentRequest == req && mb.Current.ID == req.Generation && mb.Current.Cancel != nil {
 		req.Cancel()
 	}
+}
+
+// WebInjectDrain returns the web queue's inject rows for the step being
+// prepared, with one delivery confirmation per row.
+type WebInjectDrain func(ctx context.Context, sessionID string, genID uint64) ([]message.Message, []func() error)
+
+type webInject struct {
+	text    string
+	confirm func() error
+}
+
+// SetWebInjectDrain arms the inject drain (web queue plan 2.3b).
+func (mb *Mailbox) SetWebInjectDrain(drain WebInjectDrain) {
+	mb.Mu.Lock()
+	defer mb.Mu.Unlock()
+	mb.webDrain = drain
+}
+
+// DrainWebInjects returns the rows to splice into the step being prepared and
+// holds their confirmations until that step was sent.
+func (mb *Mailbox) DrainWebInjects(ctx context.Context, sessionID string, genID uint64) []message.Message {
+	mb.Mu.Lock()
+	drain := mb.webDrain
+	mb.Mu.Unlock()
+	if drain == nil {
+		return nil
+	}
+	msgs, confirms := drain(ctx, sessionID, genID) // outside Mu: it writes the store.
+	mb.Mu.Lock()
+	defer mb.Mu.Unlock()
+	for i, msg := range msgs {
+		if i < len(confirms) {
+			mb.webSent = append(mb.webSent, webInject{text: msg.Content().Text, confirm: confirms[i]})
+		}
+	}
+	return msgs
+}
+
+// KeepSentWebInjects forgets the confirmations of rows the window trim removed
+// from the prompt: an unsent inject is never reported delivered.
+func (mb *Mailbox) KeepSentWebInjects(prompt []fantasy.Message) {
+	mb.Mu.Lock()
+	defer mb.Mu.Unlock()
+	kept := mb.webSent[:0]
+	for _, inject := range mb.webSent {
+		if promptHasUserText(prompt, inject.text) {
+			kept = append(kept, inject)
+		}
+	}
+	mb.webSent = kept
+}
+
+// ConfirmWebInjects runs the held confirmations; call it only after the step
+// that carried them was answered. A failure is logged, never a turn error.
+func (mb *Mailbox) ConfirmWebInjects() {
+	mb.Mu.Lock()
+	sent := mb.webSent
+	mb.webSent = nil
+	mb.Mu.Unlock()
+	for _, inject := range sent {
+		if err := inject.confirm(); err != nil {
+			slog.Warn("Web queue inject confirmation failed", "error", err)
+		}
+	}
+}
+
+func promptHasUserText(prompt []fantasy.Message, text string) bool {
+	for _, msg := range prompt {
+		if msg.Role != fantasy.MessageRoleUser {
+			continue
+		}
+		for _, part := range msg.Content {
+			if body, ok := fantasy.AsMessagePart[fantasy.TextPart](part); ok && strings.Contains(body.Text, text) {
+				return true
+			}
+		}
+	}
+	return false
 }
