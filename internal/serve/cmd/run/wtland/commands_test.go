@@ -72,13 +72,13 @@ func TestPushHappyPathRecordsArgvAndAudit(t *testing.T) {
 	lines := wlReadLog(t, gitLog)
 	var pushLines []string
 	for _, line := range lines {
-		if strings.Contains(line, "push.followTags=false push") {
+		if strings.Contains(line, "push.followTags=false --no-pager -c core.fsmonitor=false push") {
 			pushLines = append(pushLines, line)
 		}
 	}
 	require.Len(t, pushLines, 1)
 	require.Equal(t,
-		"-c push.followTags=false push origin "+
+		"-c push.followTags=false --no-pager -c core.fsmonitor=false push origin "+
 			"refs/heads/numeric-fk-1:refs/heads/numeric-fk-1",
 		pushLines[0])
 	for _, line := range lines {
@@ -125,7 +125,7 @@ func TestPushSetUpstreamJSON(t *testing.T) {
 
 	var upstreamLines []string
 	for _, line := range wlReadLog(t, gitLog) {
-		if strings.Contains(line, "push.followTags=false push") {
+		if strings.Contains(line, "push.followTags=false --no-pager -c core.fsmonitor=false push") {
 			upstreamLines = append(upstreamLines, line)
 		}
 	}

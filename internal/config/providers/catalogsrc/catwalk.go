@@ -54,6 +54,21 @@ func providerCacheOnly() bool {
 	return b
 }
 
+// providerNetworkUpdate reports whether the downloaded provider catalog
+// (Catwalk + Hyper) may hit the network at all. OFF by default: without
+// it the syncers serve the embedded release catalog (or the on-disk
+// cache when one exists from a prior opt-in run). Opt-in via
+// RUSH_PROVIDER_NETWORK_UPDATE=1 in the real process environment; the
+// config's disable_provider_auto_update stays a hard off that wins.
+func providerNetworkUpdate() bool {
+	v := os.Getenv("RUSH_PROVIDER_NETWORK_UPDATE")
+	if v == "" {
+		return false
+	}
+	b, _ := strconv.ParseBool(v)
+	return b
+}
+
 type catwalkClient interface {
 	GetProviders(context.Context, string) ([]catwalk.Provider, error)
 }
@@ -83,26 +98,19 @@ func (s *catwalkSync) Get(ctx context.Context) ([]catwalk.Provider, error) {
 
 	var throwErr error
 	s.once.Do(func() {
-		if !s.autoupdate {
-			slog.Info("Using embedded Catwalk providers")
-			s.result = embedded.GetAll()
-			return
-		}
-
 		cached, etag, cachedErr := s.cache.Get()
 		if len(cached) == 0 || cachedErr != nil {
 			// if cached file is empty, default to embedded providers
 			cached = embedded.GetAll()
 		}
 
-		// Fork patch (orchestrator UX): cache-only mode short-circuits
-		// here: serve whatever the on-disk cache had (or embedded
-		// fallback populated above) without ever calling the network
-		// client or rewriting the cache. Driven by RUSH_PROVIDER_CACHE_ONLY,
-		// set by `rush models list` so a read-only listing has no
-		// network/disk side effects.
-		if providerCacheOnly() {
-			slog.Debug("Catwalk providers cache-only mode, skipping fetch", "cached", len(cached))
+		// Offline mode: without network update (RUSH_PROVIDER_NETWORK_UPDATE
+		// unset or RUSH_DISABLE_PROVIDER_AUTO_UPDATE set) or in cache-only
+		// mode (RUSH_PROVIDER_CACHE_ONLY), serve the on-disk cache when one
+		// exists — including one filled by `rush update-providers` — and
+		// never call the network client or rewrite the cache.
+		if !s.autoupdate || providerCacheOnly() {
+			slog.Debug("Catwalk providers offline mode, skipping fetch", "cached", len(cached))
 			s.result = cached
 			return
 		}

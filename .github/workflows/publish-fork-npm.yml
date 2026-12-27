@@ -8,11 +8,12 @@
 # A REAL (non-dry-run) publish can ONLY happen as the direct result of an
 # `npm-v*` tag push — this is a hard invariant, not a default.
 # `workflow_dispatch` is for exercising the pipeline only (web build,
-# cross-compile, package assembly, `npm publish --dry-run`); it can NEVER
-# perform a real publish, regardless of any input, because DRY_RUN below is
-# derived solely from `github.event_name` and ignores anything a manual run
-# could set. There is intentionally no way to flip this from the Actions UI.
-# If you need a real publish, push a tag — that is the only path.
+# cross-compile, package assembly, tarball packing, `npm publish --dry-run`);
+# it can NEVER perform a real publish, regardless of any input, because
+# DRY_RUN below is derived solely from `github.event_name` and ignores
+# anything a manual run could set. There is intentionally no way to flip
+# this from the Actions UI. If you need a real publish, push a tag — that is
+# the only path.
 #
 # Tag prefix note: this repo shares its full tag history with upstream
 # charmbracelet/crush (180+ existing `vX.Y.Z` tags). A bare `v*.*.*` trigger
@@ -43,6 +44,7 @@ permissions:
 
 jobs:
   publish:
+    name: Build npm packages
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -91,6 +93,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          cache: false
 
       - name: Enable pnpm via corepack
         run: corepack enable
@@ -99,13 +102,7 @@ jobs:
         with:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
-          # No `cache: pnpm` here on purpose: this runs at most a few times
-          # a month (tag-triggered releases only), so the cache-hit savings
-          # are negligible, and it was the source of a spurious post-job
-          # failure — setup-node's cache-save step errored with "Path
-          # Validation Error: Path(s) specified ... do(es) not exist" AFTER
-          # the real work (npm publish) had already succeeded, turning a
-          # green release into a red one for no functional reason.
+          package-manager-cache: false
 
       # Pinned to the version the commit records; fails on drift, writes nothing.
       - name: Check model shortcodes against the recorded catalog
@@ -224,9 +221,9 @@ jobs:
         # no-ops (without error) if the var path is wrong, so a renamed import
         # path or version.Version symbol would otherwise publish binaries that
         # report "devel"/"devel-<commit>" instead of the release tag. Fail here,
-        # before `npm publish` ever runs. The linux/x64 package is runnable on
-        # this Actions runner; the same source and LDFLAGS are used for every
-        # cross-compiled package.
+        # before any tarball is packed, let alone published. The linux/x64
+        # package is runnable on this Actions runner; the same source and
+        # LDFLAGS are used for every cross-compiled package.
         # `rush --version` marks injected release versions explicitly, then
         # prints the version without its Go `v` prefix. The marker prevents a
         # matching development fallback from satisfying this guard.
@@ -274,12 +271,62 @@ jobs:
           fi
           echo "Binary version verified: ${EXPECTED}"
 
-      - name: Publish to npm
-        # Runs only if the "Verify" step above passed (sequential steps in one
-        # job: a failed step halts the job before this one).
+      - name: Pack the six fixed tarballs with checksums
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir release
+          for pkg in rush-linux-x64 rush-linux-arm64 rush-darwin-x64 rush-darwin-arm64 rush-win32-x64 rush; do
+            npm pack --ignore-scripts --pack-destination release "./staging/$pkg"
+            mv "release/phpcraftdream-${pkg}-${VERSION}.tgz" "release/$pkg.tgz"
+          done
+          (cd release && sha256sum *.tgz > SHA256SUMS)
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: npm-tarballs
+          path: release
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-npm:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      SCOPE: "@phpcraftdream"
+      VERSION: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+      PACKAGES: "rush-linux-x64 rush-linux-arm64 rush-darwin-x64 rush-darwin-arm64 rush-win32-x64 rush"
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: npm-tarballs
+          path: dist
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+          package-manager-cache: false
+
+      - name: Verify artifact integrity
+        run: |
+          set -euo pipefail
+          shopt -s nullglob dotglob
+          files=(dist/*)
+          [[ ${#files[@]} -eq 7 ]] || { echo '::error::Unexpected npm artifact contents'; exit 1; }
+          (cd dist && sha256sum *.tgz | cmp - SHA256SUMS)
+          for pkg in $PACKAGES; do
+            tar -xOzf "dist/$pkg.tgz" package/package.json | jq -es --arg name "$SCOPE/$pkg" --arg version "${VERSION#npm-v}" \
+              'length == 1 and (.[0] | .name == $name and .version == $version and (has("scripts") | not) and (has("publishConfig") | not))' \
+              || { echo "::error::package.json validation failed for $pkg.tgz" >&2; exit 1; }
+          done
+
+      - name: Publish to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ github.event_name == 'push' && secrets.NPM_TOKEN || '' }}
           # Hard invariant: a real publish can only happen when this run IS
           # the tag push itself. `workflow_dispatch` (or any other trigger)
           # is always forced into --dry-run — there is deliberately no input
@@ -287,6 +334,7 @@ jobs:
           DRY_RUN: ${{ github.event_name != 'push' }}
         run: |
           set -euo pipefail
+          VERSION="${VERSION#npm-v}"
           # A prerelease is anything after the first hyphen, including numeric
           # identifiers (for example 1.2.3-1). Numeric-only identifiers use
           # the generic prerelease channel, never latest.
@@ -311,10 +359,8 @@ jobs:
             exit 1
           fi
           # Platform packages first, meta package last (so optional deps exist).
-          # Lookup each package immediately before publishing: a previous
-          # partial run may already have published any subset of these.
-          for d in staging/rush-* staging/rush; do
-            PACKAGE_NAME="$(node -e 'console.log(require("./" + process.argv[1] + "/package.json").name)' "$d")"
+          for pkg in $PACKAGES; do
+            PACKAGE_NAME="$SCOPE/$pkg"
             PACKAGE="${PACKAGE_NAME}@${VERSION}"
             if npm view "$PACKAGE" version --json > "$RUNNER_TEMP/npm-view.out" 2> "$RUNNER_TEMP/npm-view.err"; then
               if [ "${DRY_RUN}" = "true" ]; then
@@ -332,6 +378,6 @@ jobs:
                 exit 1
               fi
             fi
-            echo "→ npm publish $d"
-            npm publish "./$d" $FLAGS
+            echo "→ npm publish dist/$pkg.tgz"
+            npm publish "./dist/$pkg.tgz" --ignore-scripts $FLAGS
           done

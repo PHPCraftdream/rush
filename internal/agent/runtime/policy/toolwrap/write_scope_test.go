@@ -10,7 +10,9 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
+	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
+	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/writescope"
 	"github.com/stretchr/testify/require"
 )
@@ -148,6 +150,89 @@ func prepTarget(t *testing.T, root, rel string, preExisting bool) string {
 		require.NoError(t, os.WriteFile(path, []byte("known"), 0o644))
 	}
 	return path
+}
+
+func TestProtectedPathsBlockWritesAndAllowSibling(t *testing.T) {
+	root := t.TempDir()
+	cfg := &config.Config{Options: &config.Options{
+		ContextPaths:       []string{"context-note.md", "private-context"},
+		GlobalContextPaths: []string{filepath.Join(root, "global-note.md")},
+		SkillsPaths:        []string{"custom-skills"},
+	}}
+	svc := permission.NewPermissionService(t.Context(), root, true, nil, nil)
+	authorizer := RestrictedRunAuthorizer(svc)
+	protected := ProtectedPaths(cfg, nil)
+	require.NotEmpty(t, protected)
+
+	for _, target := range []string{
+		"context-note.md",
+		filepath.Join("private-context", "note.md"),
+		filepath.Join(root, "global-note.md"),
+		filepath.Join("custom-skills", "example", "helper.txt"),
+	} {
+		inner, called := newRecordingWriteTool(t, tools.WriteToolName)
+		inner.root = root
+		decorated := DecoratePolicyTools([]fantasy.AgentTool{inner}, authorizer, nil, false, protected...)
+		resp, err := decorated[0].Run(t.Context(), fantasy.ToolCall{ID: "protected", Name: tools.WriteToolName, Input: writeInput(t, tools.WriteToolName, target)})
+		require.NoError(t, err)
+		require.True(t, resp.IsError, target)
+		require.False(t, *called, target)
+	}
+
+	inner, called := newRecordingWriteTool(t, tools.WriteToolName)
+	inner.root = root
+	decorated := DecoratePolicyTools([]fantasy.AgentTool{inner}, authorizer, nil, false, protected...)
+	resp, err := decorated[0].Run(t.Context(), fantasy.ToolCall{ID: "ordinary", Name: tools.WriteToolName, Input: writeInput(t, tools.WriteToolName, "ordinary.txt")})
+	require.NoError(t, err)
+	require.False(t, resp.IsError)
+	require.True(t, *called)
+}
+
+func TestVirtualDiskFSWriteUsesVirtualScopeAndSkipsConfigGuard(t *testing.T) {
+	root := t.TempDir()
+	scope, err := writescope.Compile(root, []string{"**"}, []string{"allowed/secret.txt"})
+	require.NoError(t, err)
+	checks := 0
+	service := permission.NewPermissionService(t.Context(), root, false, nil, nil, permission.WithConfigFiles(func(string) bool {
+		checks++
+		return false
+	}))
+	inner, called := newRecordingWriteTool(t, tools.FSWriteToolName)
+	inner.root = root
+	wrapped := &writeScopeTool{inner: inner, guard: service.(permission.ConfigWriteGuard), protectedPaths: []string{"configured.txt"}}
+	provider := struct{ tools.DiskProvider }{DiskProvider: tools.OSDisk()}
+	ctx := agentcall.WithCallOptions(t.Context(), &agentcall.CallOptions{WriteScope: scope, DiskProvider: provider})
+
+	resp, err := wrapped.Run(ctx, fantasy.ToolCall{ID: "virtual-allowed", Name: tools.FSWriteToolName, Input: writeInput(t, tools.FSWriteToolName, "ordinary.txt")})
+	require.NoError(t, err)
+	require.False(t, resp.IsError)
+	require.True(t, *called)
+	require.Zero(t, checks, "virtual disk writes must not call the real config-file callback")
+
+	called = new(bool)
+	inner.called = called
+	resp, err = wrapped.Run(ctx, fantasy.ToolCall{ID: "virtual-denied", Name: tools.FSWriteToolName, Input: writeInput(t, tools.FSWriteToolName, "allowed/secret.txt")})
+	require.NoError(t, err)
+	require.True(t, resp.IsError)
+	require.False(t, *called, "configured virtual path must be blocked")
+	require.Zero(t, checks)
+
+	called = new(bool)
+	inner.called = called
+	resp, err = wrapped.Run(ctx, fantasy.ToolCall{ID: "configured-denied", Name: tools.FSWriteToolName, Input: writeInput(t, tools.FSWriteToolName, "configured.txt")})
+	require.NoError(t, err)
+	require.True(t, resp.IsError)
+	require.False(t, *called, "configured path must be blocked")
+	require.Zero(t, checks)
+
+	legacy, legacyCalled := newRecordingWriteTool(t, tools.WriteToolName)
+	legacy.root = root
+	legacyWrapped := &writeScopeTool{inner: legacy, guard: service.(permission.ConfigWriteGuard)}
+	legacyCtx := agentcall.WithCallOptions(t.Context(), &agentcall.CallOptions{DiskProvider: provider})
+	_, err = legacyWrapped.Run(legacyCtx, fantasy.ToolCall{ID: "legacy", Name: tools.WriteToolName, Input: writeInput(t, tools.WriteToolName, "ordinary.txt")})
+	require.NoError(t, err)
+	require.True(t, *legacyCalled)
+	require.Equal(t, 1, checks, "legacy writes must retain config-file callback")
 }
 
 func TestWriteScopeRefusesOutOfScope(t *testing.T) {

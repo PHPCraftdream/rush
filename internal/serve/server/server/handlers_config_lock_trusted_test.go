@@ -113,7 +113,13 @@ func TestLockedConfigHandlersTrustedUIClientApplies(t *testing.T) {
 	}
 	checkSkillsWire := func(t *testing.T, payload gjson.Result, paths []string) {
 		t.Helper()
-		expected := append(slices.Clone(paths), projectSkillsPaths...)
+		// A reload adds a project dir only when the saved list lacks it.
+		expected := slices.Clone(paths)
+		for _, dir := range projectSkillsPaths {
+			if !slices.Contains(expected, dir) {
+				expected = append(expected, dir)
+			}
+		}
 		want, err := json.Marshal(expected)
 		require.NoError(t, err)
 		require.JSONEq(t, string(want), payload.Get("skillsPaths").Raw)

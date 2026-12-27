@@ -82,7 +82,7 @@ export class LiveWorkPanel extends AntiHookComponent<ILiveWorkPanelProps, ILiveW
           questionCount={questionCount}
           scheduleCount={schedules.length}
         />
-        {effectiveTab === "tasks" && <TodoList sessionID={sessionID} todos={todos} />}
+        {effectiveTab === "tasks" && <TodoList key={sessionID} sessionID={sessionID} todos={todos} />}
         {effectiveTab === "batches" && <BatchTree sessionID={sessionID} />}
         {effectiveTab === "schedules" && (
           <WakeScheduleList

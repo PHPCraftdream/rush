@@ -346,7 +346,7 @@ func (s *permissionService) Request(ctx context.Context, opts CreatePermissionRe
 
 	dir := opts.Path
 	// Stat of a network path would open it before the question.
-	if !fsext.IsNetworkPath(opts.Path) {
+	if !opts.VirtualPath && !fsext.IsNetworkPath(opts.Path) {
 		if info, err := os.Stat(opts.Path); err == nil && !info.IsDir() {
 			dir = filepath.Dir(opts.Path)
 		}
@@ -389,6 +389,10 @@ func (s *permissionService) Request(ctx context.Context, opts CreatePermissionRe
 		}
 	}
 
+	return s.prompt(ctx, permission)
+}
+
+func (s *permissionService) prompt(ctx context.Context, permission PermissionRequest) (bool, error) {
 	// activeRequests lets GrantPersistent reconstruct the full record from
 	// an ID-only response (see GrantPersistent). Keyed by permission ID
 	// (rather than a single shared slot) since, with requestMu gone,

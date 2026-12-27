@@ -6,16 +6,20 @@ package clipmcp
 // execution, line slicing) those tools use.
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/cliptool"
@@ -27,7 +31,6 @@ import (
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/bmatcuk/doublestar/v4"
-	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -36,7 +39,7 @@ import (
 // them. Tool names are prefixed with the server name to avoid collisions.
 // Each tool call goes through perms.Request so the user can approve/deny it
 // in the rush UI (or auto-approve in yolo mode).
-func registerExternalMCPTools(ctx context.Context, srv *mcp.Server, perms permission.Service, sessionID string, workingDir string, proxy ExternalMCPProxy, toolCh chan mcpToolEvent) {
+func registerExternalMCPTools(ctx context.Context, srv *mcp.Server, perms permission.Service, sessionID string, workingDir string, proxy ExternalMCPProxy, toolCh chan mcpToolEvent, bridgeTools map[string]cliptool.BridgeTool) {
 	for _, ext := range proxy.ListTools() {
 		ext := ext // capture
 		if !cliptool.TurnAllowsTool(ctx, "mcp_"+ext.ServerName+"_"+ext.Name) {
@@ -54,13 +57,14 @@ func registerExternalMCPTools(ctx context.Context, srv *mcp.Server, perms permis
 		if rawSchema == nil {
 			rawSchema = json.RawMessage(`{"type":"object"}`)
 		}
+		bridgeTools[toolName] = cliptool.BridgeTool{WireName: toolName, CanonicalName: "mcp_" + ext.ServerName + "_" + ext.Name, InputSchema: rawSchema}
 
 		srv.AddTool(&mcp.Tool{
 			Name:        toolName,
 			Description: ext.Description,
 			InputSchema: rawSchema,
 		}, func(reqCtx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			id := uuid.New().String()
+			id := cliBridgeCallID(reqCtx)
 			inputJSON := string(req.Params.Arguments)
 
 			emitToolStart(toolCh, id, toolName, inputJSON)
@@ -162,7 +166,7 @@ func registerBashTool(srv *mcp.Server, perms permission.Service, sessionID strin
 			}
 		}
 
-		id := uuid.New().String()
+		id := cliBridgeCallID(ctx)
 		inputJSON, _ := json.Marshal(input)
 		emitToolStart(toolCh, id, "Bash", string(inputJSON))
 		defer emitToolEnd(toolCh, id)
@@ -220,7 +224,7 @@ func registerViewTool(srv *mcp.Server, perms permission.Service, sessionID strin
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, input mcpViewInput) (*mcp.CallToolResult, any, error) {
 		slog.Debug("cliprovider: MCP Read called", "path", input.Path)
 
-		id := uuid.New().String()
+		id := cliBridgeCallID(ctx)
 		inputJSON, _ := json.Marshal(input)
 		emitToolStart(toolCh, id, "Read", string(inputJSON))
 		defer emitToolEnd(toolCh, id)
@@ -245,30 +249,77 @@ func registerViewTool(srv *mcp.Server, perms permission.Service, sessionID strin
 			return toolError("read denied"), nil, nil
 		}
 
-		data, err := os.ReadFile(path)
+		content, err := readBridgeFile(path, logical, input.StartLine, input.EndLine)
 		if err != nil {
-			slog.Debug("cliprovider: MCP Read error", "path", path, "err", err)
 			return toolError(err.Error()), nil, nil
 		}
-
-		content := string(data)
-		// Fork patch: batch 15 — when a sub-agent (called via this MCP)
-		// reads CLAUDE.md it gets the OPERATOR-facing delegation guidance
-		// inserted by `rush claude-init`. That guidance tells the reader
-		// to "delegate work to rush sub-agents" — which causes a
-		// sub-agent that just read this to spawn a NEW rush sub-agent,
-		// recursing until timeout. Strip the block before returning so
-		// the sub-agent never sees the instruction it would loop on.
-		// Filesystem file is untouched; only THIS read sees the filtered
-		// content. Operator reading via shell or external tools still
-		// sees the original.
-		content = cliptool.FilterBridgeRead(logical, content)
-		if input.StartLine > 0 || input.EndLine > 0 {
-			content = sliceLines(content, input.StartLine, input.EndLine)
-		}
-		slog.Debug("cliprovider: MCP Read ok", "path", path, "bytes", len(data))
+		slog.Debug("cliprovider: MCP Read ok", "path", path, "bytes", len(content))
 		return toolText(content), nil, nil
 	})
+}
+
+const maxBridgeReadBytes = 200 * 1024
+
+func readBridgeFile(path, logical string, start, end int) (string, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	if start <= 0 && end <= 0 || strings.EqualFold(filepath.Base(strings.ReplaceAll(logical, `\`, "/")), "CLAUDE.md") {
+		info, err := file.Stat()
+		if err != nil {
+			return "", err
+		}
+		if info.Size() > maxBridgeReadBytes {
+			return "", fmt.Errorf("file exceeds %d bytes", maxBridgeReadBytes)
+		}
+		data, err := io.ReadAll(io.LimitReader(file, int64(maxBridgeReadBytes+1)))
+		if err != nil {
+			return "", err
+		}
+		if len(data) > maxBridgeReadBytes {
+			return "", fmt.Errorf("file exceeds %d bytes", maxBridgeReadBytes)
+		}
+		content := cliptool.FilterBridgeRead(logical, string(data))
+		if start > 0 || end > 0 {
+			content = sliceLines(content, start, end)
+		}
+		if len(content) > maxBridgeReadBytes {
+			return "", fmt.Errorf("selected range exceeds %d bytes", maxBridgeReadBytes)
+		}
+		return content, nil
+	}
+
+	reader := bufio.NewReader(file)
+	var selected strings.Builder
+	line := 1
+	for {
+		fragment, readErr := reader.ReadSlice('\n')
+		if line >= start && (end <= 0 || line <= end) {
+			if line == end && len(fragment) > 0 && fragment[len(fragment)-1] == '\n' {
+				fragment = fragment[:len(fragment)-1]
+			}
+			if selected.Len()+len(fragment) > maxBridgeReadBytes {
+				return "", fmt.Errorf("selected range exceeds %d bytes", maxBridgeReadBytes)
+			}
+			selected.Write(fragment)
+		}
+		if readErr == nil || errors.Is(readErr, bufio.ErrBufferFull) {
+			if readErr == nil {
+				line++
+			}
+			if end > 0 && line > end {
+				break
+			}
+			continue
+		}
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		return "", readErr
+	}
+	return selected.String(), nil
 }
 
 // ── web_fetch ────────────────────────────────────────────────────────────────
@@ -289,7 +340,7 @@ func registerWebFetchTool(srv *mcp.Server, perms permission.Service, sessionID, 
 		Name:        webFetchToolName,
 		Description: "Fetch the content of a URL.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, input webFetchInput) (*mcp.CallToolResult, any, error) {
-		id := uuid.New().String()
+		id := cliBridgeCallID(ctx)
 		inputJSON, _ := json.Marshal(input)
 		emitToolStart(toolCh, id, webFetchToolName, string(inputJSON))
 		defer emitToolEnd(toolCh, id)
@@ -319,7 +370,7 @@ func registerWebFetchTool(srv *mcp.Server, perms permission.Service, sessionID, 
 
 // ── write ─────────────────────────────────────────────────────────────────────
 
-func registerWriteTool(srv *mcp.Server, perms permission.Service, sessionID string, workingDir string, toolCh chan mcpToolEvent, writeScoped bool) {
+func registerWriteTool(srv *mcp.Server, perms permission.Service, sessionID string, workingDir string, toolCh chan mcpToolEvent, writeScoped bool, protected []string) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "Write",
 		Description: "Write content to a file, creating or overwriting it.",
@@ -327,7 +378,7 @@ func registerWriteTool(srv *mcp.Server, perms permission.Service, sessionID stri
 		slog.Debug("cliprovider: MCP Write called", "path", input.Path, "bytes", len(input.Content))
 
 		// Emit start event with path only (omit large content from stream part).
-		id := uuid.New().String()
+		id := cliBridgeCallID(ctx)
 		inputJSON, _ := json.Marshal(struct {
 			Path string `json:"path"`
 		}{Path: input.Path})
@@ -356,8 +407,9 @@ func registerWriteTool(srv *mcp.Server, perms permission.Service, sessionID stri
 		if err != nil || !granted {
 			return toolError("write denied"), nil, nil
 		}
-		if guard, ok := perms.(permission.ConfigWriteGuard); ok {
-			if err := guard.GuardConfigWrite(sessionID, writeScoped, path); err != nil {
+		// The request's context does not carry the turn's protected paths.
+		if guard, ok := perms.(permission.ContextConfigWriteGuard); ok {
+			if err := guard.GuardConfigWriteContext(permission.WithProtectedPaths(ctx, protected), sessionID, writeScoped, path, id); err != nil {
 				return toolError(err.Error()), nil, nil
 			}
 		}
@@ -384,7 +436,7 @@ func registerGlobTool(srv *mcp.Server, perms permission.Service, sessionID strin
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, input mcpGlobInput) (*mcp.CallToolResult, any, error) {
 		slog.Debug("cliprovider: MCP Glob called", "pattern", input.Pattern, "path", input.Path)
 
-		id := uuid.New().String()
+		id := cliBridgeCallID(ctx)
 		inputJSON, _ := json.Marshal(input)
 		emitToolStart(toolCh, id, "Glob", string(inputJSON))
 		defer emitToolEnd(toolCh, id)
@@ -416,48 +468,117 @@ func registerGlobTool(srv *mcp.Server, perms permission.Service, sessionID strin
 			return toolError("glob denied"), nil, nil
 		}
 
-		// Use doublestar.Glob for safe, shell-free glob matching with ** support.
 		fsys := os.DirFS(dir)
-		matches, globErr := doublestar.Glob(fsys, input.Pattern)
-		if globErr != nil {
-			return toolError("glob error: " + globErr.Error()), nil, nil
-		}
 		const maxGlobResults = 200
-		// Whatever the pattern walked through, answer only for the asked directory.
-		matches = matchesWithin(dir, named, matches, maxGlobResults)
+		var matches []string
+		if err := walkMCPGlob(ctx, fsys, input.Pattern, dir, named, maxGlobResults, func(match string) error {
+			matches = append(matches, match)
+			return nil
+		}, fsext.BoundedWalkLimits{}); err != nil {
+			return toolError("glob error: " + err.Error()), nil, nil
+		}
 		slog.Debug("cliprovider: MCP Glob ok", "matches", len(matches))
 		return toolText(strings.Join(matches, "\n")), nil, nil
 	})
 }
 
-// matchesWithin keeps up to limit slash-separated matches of dir whose parent
-// directory really lies inside named. A link listed by its own name stays.
-func matchesWithin(dir, named string, matches []string, limit int) []string {
+func walkMCPGlob(ctx context.Context, fsys fs.FS, pattern, dir, named string, limit int, accept func(string) error, limits fsext.BoundedWalkLimits) error {
+	base, rest := doublestar.SplitPattern(pattern)
+	walkBase := filepath.ToSlash(filepath.Clean(base))
+	if walkBase == "" {
+		walkBase = "."
+	}
+	maxDepth := 0
+	if rest == "" {
+		maxDepth = 1
+	} else if !strings.Contains(rest, "**") {
+		maxDepth = strings.Count(rest, "/") + 1
+	}
 	root, err := fsext.EvalLinks(named)
 	if err != nil {
 		return nil
 	}
-	within := map[string]bool{}
-	var kept []string
-	for _, match := range matches {
-		parent := filepath.Dir(filepath.FromSlash(match))
-		inside, seen := within[parent]
-		if !seen {
-			target, err := fsext.EvalLinks(filepath.Join(dir, parent))
-			inside = err == nil && writescope.PathWithin(root, target)
-			within[parent] = inside
+	accepted := 0
+	reason, err := fsext.WalkDirBounded(ctx, fsys, walkBase, fsext.BoundedWalkOptions{MaxDepth: maxDepth, Limits: limits}, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil || path == "." {
+			return nil
 		}
-		if !inside {
-			continue
+		path = filepath.ToSlash(path)
+		matched, matchErr := doublestar.Match(pattern, path)
+		if matchErr != nil || !matched {
+			return matchErr
 		}
-		if kept = append(kept, match); len(kept) == limit {
-			break
+		parent := filepath.Dir(filepath.FromSlash(path))
+		target, evalErr := fsext.EvalLinks(filepath.Join(dir, parent))
+		if evalErr != nil || !writescope.PathWithin(root, target) {
+			return nil
 		}
+		if err := accept(path); err != nil {
+			return err
+		}
+		accepted++
+		if limit > 0 && accepted >= limit {
+			return fs.SkipAll
+		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
-	return kept
+	if reason == fsext.WalkStoppedTime || reason == fsext.WalkStoppedEntries {
+		return fmt.Errorf("glob walk stopped: %s", reason)
+	}
+	return nil
 }
 
 // ── grep ──────────────────────────────────────────────────────────────────────
+
+const maxGrepBytes = 200 * 1024
+
+type cappedBuffer struct {
+	buffer    bytes.Buffer
+	cancel    context.CancelFunc
+	truncated bool
+}
+
+func (b *cappedBuffer) String() string { return b.buffer.String() }
+func (b *cappedBuffer) Len() int       { return b.buffer.Len() }
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	remaining := maxGrepBytes - b.buffer.Len()
+	keep := min(len(p), max(remaining, 0))
+	if keep > 0 {
+		_, _ = b.buffer.Write(p[:keep])
+	}
+	if b.buffer.Len() >= maxGrepBytes {
+		b.truncated = true
+		if b.cancel != nil {
+			b.cancel()
+		}
+	}
+	return len(p), nil
+}
+
+func grepCommandContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, timeout)
+}
+
+func runBridgeGrep(ctx context.Context, args []string, timeout time.Duration) (string, error) {
+	cmdCtx, cancel := grepCommandContext(ctx, timeout)
+	defer cancel()
+	cmd := platform.Command(cmdCtx, args[0], args[1:]...)
+	var buf cappedBuffer
+	buf.cancel = cancel
+	cmd.Stdout, cmd.Stderr = &buf, &buf
+	var exit *exec.ExitError
+	if err := cmd.Run(); err != nil && !buf.truncated && (!errors.As(err, &exit) || cmdCtx.Err() != nil) {
+		return "", fmt.Errorf("grep could not run: %w", err)
+	}
+	out := buf.String()
+	if buf.truncated {
+		out += "\n...(output truncated)"
+	}
+	return out, nil
+}
 
 // mcpGrepArgs keeps model-controlled grep operands out of option parsing.
 func mcpGrepArgs(input mcpGrepInput, dir string) []string {
@@ -469,58 +590,28 @@ func mcpGrepArgs(input mcpGrepInput, dir string) []string {
 }
 
 func registerGrepTool(srv *mcp.Server, perms permission.Service, sessionID string, workingDir string, toolCh chan mcpToolEvent) {
-	mcp.AddTool(srv, &mcp.Tool{
-		Name:        "Grep",
-		Description: "Search file contents using a regular expression.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, input mcpGrepInput) (*mcp.CallToolResult, any, error) {
+	mcp.AddTool(srv, &mcp.Tool{Name: "Grep", Description: "Search file contents using a regular expression."}, func(ctx context.Context, _ *mcp.CallToolRequest, input mcpGrepInput) (*mcp.CallToolResult, any, error) {
 		slog.Debug("cliprovider: MCP Grep called", "pattern", input.Pattern, "path", input.Path)
-
-		id := uuid.New().String()
+		id := cliBridgeCallID(ctx)
 		inputJSON, _ := json.Marshal(input)
 		emitToolStart(toolCh, id, "Grep", string(inputJSON))
 		defer emitToolEnd(toolCh, id)
-
 		dir := workingDir
 		if input.Path != "" {
 			dir = resolvePath(input.Path, workingDir)
 		}
-
-		// The question names where links really lead; the search keeps dir.
 		asked, named, question := input, dir, "Search: "+input.Pattern
 		if target := writescope.WriteTarget(workingDir, dir); target != dir {
 			asked.Path, named = target, target
 			question += " in " + target
 		}
-		granted, err := perms.Request(ctx, permission.CreatePermissionRequest{
-			SessionID:   sessionID,
-			ToolCallID:  id,
-			ToolName:    "grep",
-			Description: question,
-			Action:      "read",
-			Params:      asked,
-			Path:        named,
-		})
+		granted, err := perms.Request(ctx, permission.CreatePermissionRequest{SessionID: sessionID, ToolCallID: id, ToolName: "grep", Description: question, Action: "read", Params: asked, Path: named})
 		if err != nil || !granted {
 			return toolError("grep denied"), nil, nil
 		}
-
-		args := mcpGrepArgs(input, dir)
-		cmd := platform.Command(ctx, args[0], args[1:]...)
-		var buf bytes.Buffer
-		cmd.Stdout = &buf
-		cmd.Stderr = &buf
-		// A non-zero exit is grep's own answer (1: no matches); anything else
-		// means it never gave one.
-		var exit *exec.ExitError
-		if err := cmd.Run(); err != nil && (!errors.As(err, &exit) || ctx.Err() != nil) {
-			return toolError(fmt.Sprintf("grep could not run: %v", err)), nil, nil
-		}
-
-		// Cap total output size to avoid flooding the model context.
-		const maxGrepBytes = 200 * 1024
-		out := buf.String()
-		if len(out) > maxGrepBytes {
-			out = out[:maxGrepBytes] + "\n...(output truncated)"
+		out, err := runBridgeGrep(ctx, mcpGrepArgs(input, dir), 30*time.Second)
+		if err != nil {
+			return toolError(err.Error()), nil, nil
 		}
 		slog.Debug("cliprovider: MCP Grep ok", "results_len", len(out))
 		return toolText(out), nil, nil

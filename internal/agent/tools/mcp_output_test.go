@@ -185,12 +185,18 @@ func TestMCPOutputActualToolAdmissionDurableReplayAndPermissionFloors(t *testing
 	tool := published[0]
 	require.Equal(t, "mcp_output_source", tool.Name())
 	var ref string
-	for _, sourceError := range []bool{false, true} {
-		callID, input := "success-call", `{"error":false}`
-		if sourceError {
-			callID, input = "error-call", `{"error":true}`
+	for _, callID := range []string{"success-call", "media-call", "error-call"} {
+		sourceError := callID == "error-call"
+		input := `{"error":true}`
+		if callID == "success-call" {
+			input = `{"error":false}`
 		}
-		response, err := tool.Run(ctx, fantasy.ToolCall{ID: callID, Name: tool.Name(), Input: input})
+		callCtx := ctx
+		if callID == "media-call" {
+			input = `{"media":true}`
+			callCtx = context.WithValue(ctx, SupportsImagesContextKey, true)
+		}
+		response, err := tool.Run(callCtx, fantasy.ToolCall{ID: callID, Name: tool.Name(), Input: input})
 		traceResponse(callID, response.Content)
 		require.NoError(t, err, "MCP source Run response content: %q", response.Content)
 		require.Equal(t, sourceError, response.IsError, "unexpected MCP source Run status; response content: %q", response.Content)
@@ -225,17 +231,13 @@ func TestMCPOutputActualToolAdmissionDurableReplayAndPermissionFloors(t *testing
 			uri = metadata.URI
 		}
 		require.Equal(t, full, replay.String())
+		if callID == "media-call" {
+			require.Equal(t, []byte{255, 1}, response.Data, "media Run payload mismatch; response content: %q", response.Content)
+		}
 	}
-	mediaCtx := context.WithValue(ctx, SupportsImagesContextKey, true)
-	media, err := tool.Run(mediaCtx, fantasy.ToolCall{ID: "media-call", Name: tool.Name(), Input: `{"media":true}`})
-	traceResponse("media-call", media.Content)
-	require.NoError(t, err, "MCP media Run response content: %q", media.Content)
-	require.False(t, media.IsError, "unexpected MCP media Run status; response content: %q", media.Content)
-	require.Equal(t, full, media.Content, "media Run text mismatch; response content: %q", media.Content)
-	require.Equal(t, []byte{255, 1}, media.Data, "media Run payload mismatch; response content: %q", media.Content)
 	var artifacts int
 	require.NoError(t, conn.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM mcp_outputs`).Scan(&artifacts))
-	require.Equal(t, 2, artifacts)
+	require.Equal(t, 3, artifacts)
 	refuseTransaction := func(context.Context, string, func(*sql.Tx) error) error { return errors.New("finalized") }
 	access.Store = mcpoutput.NewMCPOutputStore(refuseTransaction, refuseTransaction)
 	failure, err := tool.Run(ctx, fantasy.ToolCall{ID: "retention-failed", Name: tool.Name(), Input: `{}`})

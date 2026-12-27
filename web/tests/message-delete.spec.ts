@@ -140,6 +140,10 @@ test("clicking Delete in confirm dialog sends delete_message", async ({ page }) 
   const cmd = await waitForWSSend(page, "delete_message");
   expect((cmd.payload as { messageID: string }).messageID).toBe("d-del1");
   expect((cmd.payload as { sessionID: string }).sessionID).toBe("del-sess");
+  expect(cmd.id).toBeTruthy();
+  await expect(page.getByTestId("confirm-dialog")).toBeVisible();
+  await sendMockWSMessage(page, { type: "response", id: cmd.id, payload: { status: "ok" } });
+  await expect(page.getByTestId("confirm-dialog")).not.toBeVisible();
 });
 
 // ── message_deleted event ───────────────────────────────────────────────

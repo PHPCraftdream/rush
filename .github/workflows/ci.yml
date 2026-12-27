@@ -314,6 +314,9 @@ jobs:
       - run: git config --global core.autocrlf input
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false}
+      - name: release input regression tests (Windows; Linux discovers them in checks)
+        if: runner.os == 'Windows'
+        run: python -I -X utf8 -m unittest discover -s .github/scripts -p 'test*release*.py'
       - name: self-test run_capped wrapper
         if: runner.os == 'Windows'
         run: powershell -NoProfile -ExecutionPolicy Bypass -File .githooks/run_capped.ps1 -SelfTest

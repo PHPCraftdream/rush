@@ -1,3 +1,5 @@
+import { isSafeMarkdownUrl } from "./isSafeMarkdownUrl";
+
 /** Props react-markdown passes to an image. */
 interface IMdImageProps {
   src?: string | Blob;
@@ -11,7 +13,7 @@ interface IMdImageProps {
 export function MdImage({ src, alt }: IMdImageProps) {
   const url = typeof src === "string" ? src : "";
   const label = alt ? `Image: ${alt}` : "Image";
-  if (!url) return <span>[{label}]</span>;
+  if (!url || !isSafeMarkdownUrl(url)) return <span>[{label}]</span>;
   return (
     <a href={url} target="_blank" rel="noopener noreferrer" className="break-all">
       [{label}] {url}

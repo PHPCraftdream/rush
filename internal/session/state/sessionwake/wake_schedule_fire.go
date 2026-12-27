@@ -55,7 +55,8 @@ func nextLoopRun(sched int64, everyMs int64, now time.Time) time.Time {
 // FireOccurrence fires the occurrence held by leaseOwner for the schedule
 // id at time now: once -> done; loop -> occurrence+1 and next_run_at moved
 // to the next schedule boundary (finishing instead when max_runs is
-// reached or the next boundary would cross until_at). The state change and
+// reached, the next boundary would cross until_at, or now is already past
+// until_at — the expiry finish is silent, with no wake notice). The state change and
 // the durable wake notice (session_notices, kind wake_fired, wake=1) are
 // one transaction, so a fire either fully happened or did not. A stale or
 // expired lease returns Fired=false and changes nothing.
@@ -110,6 +111,20 @@ func (s *WakeScheduleStore) fire(ctx context.Context, id, leaseOwner string, now
 			return WakeFire{}, err
 		}
 	case WakeKindLoop:
+		// Expired loop: now is past until_at, so the occurrence is not
+		// fired — finish silently with Fired=false (no scheduler dispatch)
+		// and no notice; FinishLoopWakeSchedule leaves the count untouched.
+		if row.UntilAt.Valid && now.Unix() > row.UntilAt.Int64 {
+			if _, err := q.FinishLoopWakeSchedule(ctx, db.FinishLoopWakeScheduleParams{
+				UpdatedAt: ts, ID: id, LeaseOwner: row.LeaseOwner,
+			}); err != nil {
+				return WakeFire{}, fmt.Errorf("wake schedule: finish loop: %w", err)
+			}
+			if err := tx.Commit(); err != nil {
+				return WakeFire{}, fmt.Errorf("wake schedule: fire commit: %w", err)
+			}
+			return WakeFire{Done: true}, nil
+		}
 		next := nextLoopRun(row.NextRunAt, row.EveryMs, now)
 		finished := (row.MaxRuns.Valid && fireNo >= row.MaxRuns.Int64) ||
 			(row.UntilAt.Valid && next.Unix() > row.UntilAt.Int64)

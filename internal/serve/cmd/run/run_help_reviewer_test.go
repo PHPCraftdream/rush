@@ -86,6 +86,36 @@ func TestRunHelp_DocumentsRateLimitedExit(t *testing.T) {
 	require.Contains(t, long, "bounded spread")
 }
 
+func TestRunHelp_DocumentsRunOutcomeContract(t *testing.T) {
+	_, outcomes, found := strings.Cut(NewRunCmd().Long, "== Exit codes ==")
+	require.True(t, found, "help must contain the Exit codes section")
+	_, row, found := strings.Cut(outcomes, "\n  1    run error")
+	require.True(t, found)
+	row, _, found = strings.Cut(row, "\n  3    ")
+	require.True(t, found)
+	require.Contains(t, oneLine(row), "awaiting_answer, peak_hours, queued, stalled, canceled, and max_tokens exit 1.")
+}
+
+func TestRunHelp_DocumentsStdinPipeContract(t *testing.T) {
+	long := oneLine(NewRunCmd().Long)
+	require.Contains(t, long, "no bytes for 3 seconds")
+	require.Contains(t, long, "positional args or --prompt-file provide a prompt")
+	require.Contains(t, long, "ignore the pipe")
+	require.Contains(t, long, "warn on stderr and in the JSON envelope warnings")
+	require.Contains(t, long, "without a prompt, exit 1")
+	require.Contains(t, long, "After the first byte, read through EOF")
+	require.Contains(t, long, "bounded by --timeout or the default total run cap")
+}
+
+func TestRunHelp_DocumentsJSONEnvelopeFields(t *testing.T) {
+	long := oneLine(NewRunCmd().Long)
+	for _, field := range []string{"duration_ms", "error", "warnings", "stripped_bytes", "retry_after_seconds"} {
+		require.Contains(t, long, field)
+	}
+	require.Contains(t, long, "loop-detector warning")
+	require.Contains(t, long, "task may be unfinished")
+}
+
 // TestRunHelp_MentionsIncompleteStreamExitReason pins the help prose for the
 // incomplete-stream exit: an operator reading `rush run --help` must learn
 // that a provider stream closing without a finish reason is retried within

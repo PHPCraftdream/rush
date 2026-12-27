@@ -1,13 +1,16 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"iter"
 	"log/slog"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -26,10 +29,9 @@ type Tool = mcp.Tool
 // ToolResult represents the result of running an MCP tool.
 type ToolResult = textadmission.ToolResult
 
-// TextAdmission streams decoded text into the caller's pre-persistence owner.
-// This bounds additional renderer capture, NOT the SDK's already allocated
-// CallToolResult or transport JSON. It runs only for entirely text results;
-// media and structured content retain their existing conversion semantics.
+// TextAdmission streams decoded text into the caller's pre-persistence owner,
+// bounding additional renderer capture (not the SDK's allocated result or
+// transport JSON); media and structured content use the companion streaming.
 type TextAdmission = textadmission.TextAdmission
 
 // WithTextAdmission attaches text admission to ctx.
@@ -118,14 +120,26 @@ func runTool(ctx context.Context, o *Owner, cfg *config.ConfigStore, name, toolN
 		result.StructuredContent = nil
 	}
 
+	// Spill oversized media to temp files, replacing each with a text pointer.
+	if err := spillOversizedMedia(result); err != nil {
+		return ToolResult{}, err
+	}
+
 	if admitted, handled, err := textadmission.AdmitToolText(ctx, result); handled {
 		return admitted, err
 	}
 	if len(result.Content) == 0 {
 		return ToolResult{Type: "text", Content: "", IsError: result.IsError}, nil
 	}
+	return convertToolResult(ctx, result)
+}
 
+// convertToolResult converts a non-empty CallToolResult into a ToolResult.
+// The textual companion streams through admission when present; otherwise
+// oversized text is spilled to a temp file with a pointer, not joined.
+func convertToolResult(ctx context.Context, result *mcp.CallToolResult) (ToolResult, error) {
 	var textParts []string
+	var filtered []mcp.Content
 	var imageData []byte
 	var imageMimeType string
 	var audioData []byte
@@ -135,6 +149,7 @@ func runTool(ctx context.Context, o *Owner, cfg *config.ConfigStore, name, toolN
 		switch content := v.(type) {
 		case *mcp.TextContent:
 			textParts = append(textParts, content.Text)
+			filtered = append(filtered, content)
 		case *mcp.ImageContent:
 			if imageData == nil {
 				imageData = content.Data
@@ -146,11 +161,49 @@ func runTool(ctx context.Context, o *Owner, cfg *config.ConfigStore, name, toolN
 				audioMimeType = content.MIMEType
 			}
 		default:
-			textParts = append(textParts, fmt.Sprintf("%v", v))
+			text := fmt.Sprintf("%v", v)
+			textParts = append(textParts, text)
+			filtered = append(filtered, &mcp.TextContent{Text: text})
 		}
 	}
 
-	textContent := strings.Join(textParts, "\n")
+	var structuredText string
+	if result.StructuredContent != nil {
+		data, err := json.Marshal(result.StructuredContent)
+		if err != nil {
+			return ToolResult{}, fmt.Errorf("encoding structured content: %w", err)
+		}
+		structuredText = string(data)
+	}
+
+	companion := &mcp.CallToolResult{IsError: result.IsError, Content: filtered}
+	if structuredText != "" {
+		companion.Content = append(slices.Clone(filtered), &mcp.TextContent{Text: structuredText})
+	}
+
+	var textContent string
+	if admitted, handled, err := textadmission.AdmitToolText(ctx, companion); handled {
+		if err != nil {
+			return ToolResult{}, err
+		}
+		textContent = admitted.Content
+	} else {
+		parts := textParts
+		if structuredText != "" {
+			parts = append(slices.Clone(textParts), structuredText)
+		}
+		total := -1
+		for _, part := range parts {
+			total += len(part) + 1
+		}
+		if total > oversizedTextLimit {
+			if textContent, err = spillOversizedText(parts); err != nil {
+				return ToolResult{}, err
+			}
+		} else {
+			textContent = strings.Join(parts, "\n")
+		}
+	}
 
 	// We need to make sure the data is base64
 	// when using something like docker + playwright the data was not returned correctly.
@@ -756,4 +809,71 @@ func (o *Owner) reconnect(ctx context.Context, cfg *config.ConfigStore, name str
 		slog.Warn("MCP reconnect failed", "name", name, "error", err)
 	}
 	return err == nil
+}
+
+const oversizedMediaLimit = 200 * 1024
+
+const oversizedTextLimit = 30000
+
+func spillOversizedMedia(result *mcp.CallToolResult) error {
+	for i, v := range result.Content {
+		var data []byte
+		var mime, kind string
+		switch content := v.(type) {
+		case *mcp.ImageContent:
+			data, mime, kind = ensureRawBytes(content.Data), content.MIMEType, "image"
+		case *mcp.AudioContent:
+			data, mime, kind = ensureRawBytes(content.Data), content.MIMEType, "audio"
+		default:
+			continue
+		}
+		if len(data) <= oversizedMediaLimit {
+			continue
+		}
+		path, _, err := writeTempFile("mcp-media-*.bin", bytes.NewReader(data))
+		if err != nil {
+			return fmt.Errorf("saving oversized %s: %w", kind, err)
+		}
+		result.Content[i] = &mcp.TextContent{
+			Text: fmt.Sprintf("[%s saved to file: %s (type: %s, %d bytes)]", kind, path, mime, len(data)),
+		}
+	}
+	return nil
+}
+
+func spillOversizedText(parts []string) (string, error) {
+	readers := make([]io.Reader, 0, 2*len(parts)-1)
+	for i, part := range parts {
+		if i > 0 {
+			readers = append(readers, strings.NewReader("\n"))
+		}
+		readers = append(readers, strings.NewReader(part))
+	}
+	path, total, err := writeTempFile("mcp-output-*.txt", io.MultiReader(readers...))
+	if err != nil {
+		return "", fmt.Errorf("saving oversized output: %w", err)
+	}
+	return fmt.Sprintf("[output saved to file: %s (%d bytes)]", path, total), nil
+}
+
+func writeTempFile(pattern string, src io.Reader) (string, int64, error) {
+	f, err := os.CreateTemp("", pattern)
+	if err != nil {
+		return "", 0, err
+	}
+	path, total := f.Name(), int64(0)
+	fail := func(err error) (string, int64, error) {
+		f.Close()
+		os.Remove(path)
+		return "", 0, err
+	}
+	n, err := io.Copy(f, src)
+	total += n
+	if err != nil {
+		return fail(err)
+	}
+	if err := f.Close(); err != nil {
+		return fail(err)
+	}
+	return path, total, nil
 }
