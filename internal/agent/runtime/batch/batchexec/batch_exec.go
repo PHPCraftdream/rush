@@ -152,7 +152,7 @@ func (e *Executor) Start(ctx context.Context, l jobbatch.Launch, report func(job
 	return router.Start(ctx, l, report)
 }
 
-func prepareLeaf(ctx context.Context, env LeafEnv, raw json.RawMessage) (LeafPayload, func(), error) {
+func prepareLeaf(ctx context.Context, env LeafEnv, l jobbatch.Launch, raw json.RawMessage) (LeafPayload, func(), error) {
 	var p LeafPayload
 	if err := json.Unmarshal(raw, &p); err != nil || p.Tool == "" || p.SessionID == "" {
 		return p, nil, batchdispatch.NewStartError(batchdispatch.CodeBadPayload, errors.New("payload needs tool, session_id and input"))
@@ -210,7 +210,11 @@ func prepareLeaf(ctx context.Context, env LeafEnv, raw json.RawMessage) (LeafPay
 	// Execution owner (R12-H2 §1.2): acquired BEFORE resolving leaves or
 	// starting any side effect. One key per accepted execution — instance
 	// is a fresh unique id, the key names the construction the execution
-	// needs and retains the binding. It is released ONLY by the
+	// needs, retains the binding and carries the launch's owning root plus the
+	// payload's validated owning session (OwnerPayloads proved it equals the
+	// submit/add owner), so finalization holds attribute per session even
+	// when the launch starts before lease registration. It is
+	// released ONLY by the
 	// interface-preserving physical-Dispose wrapper (batch_exec_binding.go),
 	// after provider operations/readers and the child-driver exit drain;
 	// never on Stop acknowledgement. A disposal timeout/error retains the
@@ -229,7 +233,7 @@ func prepareLeaf(ctx context.Context, env LeafEnv, raw json.RawMessage) (LeafPay
 				}
 			}
 		}
-		execKey := ExecutionOwnerKey{Instance: uuid.NewString(), BindingID: bindingID, RegistryID: p.RegistryID}
+		execKey := ExecutionOwnerKey{Instance: uuid.NewString(), BindingID: bindingID, RegistryID: p.RegistryID, Root: batchmeta.OutputRoot(l.ID), Session: p.SessionID}
 		if err := env.Ports.AcquireExecutionOwner(env.DiskBindings, execKey); err != nil {
 			return p, nil, batchdispatch.NewStartError(batchdispatch.CodeNoBinding, err)
 		}
