@@ -621,3 +621,51 @@ func TestConsentConcurrentGrantsAndRevokesBumpEpochOnceEach(t *testing.T) {
 	require.Equal(t, uint64(7), epochs[key], "the final revoke bumps the epoch to 7")
 	require.Len(t, p.pending(t), len(pending))
 }
+
+// A present but empty or whitespace-only config file must load exactly like
+// an empty one: the blank bytes must never reach the hook-consent tag
+// decoder or the JSON merge, while the raw fingerprint and document
+// registration keep recording the file. Regression coverage for the blank
+// guards ahead of the consent tagger in the candidate assembly: the
+// discovery path (tagHookConsentDocuments via the decoded-document
+// normalization in loadConfigCandidateStableForWorkingDir) and the
+// workspace path (mergeWorkspace's tag of the workspace document).
+func TestBlankConfigFilesLoadLikeEmptyFiles(t *testing.T) {
+	for _, tc := range []struct {
+		site, name, blank string
+	}{
+		{"discovery", "empty", ""},
+		{"discovery", "whitespace", " \n\t "},
+		{"workspace", "empty", ""},
+		{"workspace", "whitespace", " \n\t "},
+	} {
+		t.Run(tc.site+"/"+tc.name, func(t *testing.T) {
+			p := newConsentProject(t)
+			blankPath := filepath.Join(p.root, "rush.json")
+			otherPath := filepath.Join(p.dataDir, "rush.json")
+			if tc.site == "workspace" {
+				blankPath, otherPath = otherPath, blankPath
+			}
+			// The offline custom provider lives in the GLOBAL config, not in
+			// a project/workspace document: a strict consent screen withholds
+			// a project provider's base_url unless approved, which would
+			// defeat the load-succeeds assertion.
+			writeConsentJSON(t, filepath.Join(filepath.Dir(p.root), "global-data", "rush.json"), map[string]any{
+				"options":   map[string]any{"disable_default_providers": true},
+				"providers": map[string]any{"custom": map[string]any{"api_key": "key", "base_url": "https://example.invalid/v1", "models": []any{map[string]any{"id": "model"}}}},
+			})
+			require.NoError(t, os.MkdirAll(filepath.Dir(blankPath), 0o700))
+			require.NoError(t, os.MkdirAll(filepath.Dir(otherPath), 0o700))
+			require.NoError(t, os.WriteFile(blankPath, []byte(tc.blank), 0o600))
+			writeConsentJSON(t, otherPath, map[string]any{})
+
+			store, err := config.Load(p.root, p.dataDir, false)
+			require.NoError(t, err, "a present blank config file must load like an empty one")
+			_, err = config.PendingProjectCommands(p.root, p.dataDir)
+			require.NoError(t, err, "the consent preflight must accept it as well")
+			provider, ok := store.Config().Providers.Get("custom")
+			require.True(t, ok, "the offline custom provider from the global config must be configured")
+			require.Equal(t, "https://example.invalid/v1", provider.BaseURL)
+		})
+	}
+}

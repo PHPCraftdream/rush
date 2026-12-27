@@ -644,6 +644,9 @@ func (s *ConfigStore) keepLockedPolicy(cfg, prev *Config, allowCarry bool) (carr
 	if !allowCarry {
 		return nil, ErrConsentEpochChanged
 	}
+	// The carried hook entries keep their own pinned consent admission funcs
+	// (HookConfig.consentAdmission travels with the value), so provenance
+	// carries with the carry automatically.
 	cfg.Hooks = prev.Hooks
 	cfg.Permissions = prev.Permissions
 	if cfg.Options != nil && prev.Options != nil {

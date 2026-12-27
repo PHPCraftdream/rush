@@ -556,7 +556,11 @@ func (p *Component) BuildPolicyTools(ctx context.Context, cfg *config.Config, ag
 		}
 	}
 
-	// Build hook runner if PreToolUse hooks are configured.
+	// Build hook runner if PreToolUse hooks are configured. Each entry
+	// carries its own pinned use-time consent admission (plan A.2-5 hooks,
+	// attached by the config store after the workspace merge): the runner
+	// re-reads it fresh at every actual firing, independent of reload;
+	// global entries carry no admission and stay exempt.
 	var hookRunner *hooks.Runner
 	if preToolHooks := cfg.Hooks[hooks.EventPreToolUse]; len(preToolHooks) > 0 {
 		hookRunner = hooks.NewRunner(preToolHooks, p.host.ConfigStore().WorkingDir(), p.host.ConfigStore().WorkingDir())
