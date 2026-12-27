@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Fixed: the CLI tool bridge accepts requests up to its 16 MiB cap; the MCP library cut them at 4 MiB.
+
 - Fixed: Rush retains a short size-and-checksum summary of local CLI tool arguments and results larger than 256 KiB instead of keeping the full values for loop detection. Size alone never stops or retries the turn.
 
 - Changed: reading a config file now closes it as soon as its bytes are read, so it stays open far shorter on a busy machine.
