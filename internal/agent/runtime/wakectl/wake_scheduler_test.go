@@ -661,14 +661,15 @@ func TestTreeClaimBackoffRecovery(t *testing.T) {
 	release()
 
 	fx.store.Routed(tree)
-	_, err = fx.store.CreateSchedule(fx.ctx, fx.createOnce("owner", time.Minute), fx.now())
+	fireDueParams := fx.createOnce("owner", time.Minute)
+	fireDue, err := fx.store.CreateSchedule(fx.ctx, fireDueParams, fx.now())
 	require.NoError(t, err)
 	p := fx.createOnce("healthy", 70*time.Second)
 	until := fx.now().Add(80 * time.Second)
 	p.Kind, p.Every, p.Until = sessionwake.WakeKindLoop, 300*time.Second, &until
 	_, err = fx.store.CreateSchedule(fx.ctx, p, fx.now())
 	require.NoError(t, err)
-	fx.start("worker")
+	scheduler := fx.start("worker")
 	fx.fire(time.Minute)
 
 	// The healthy loop fires first (due at 70s, past the 60s mark): the
@@ -688,6 +689,30 @@ func TestTreeClaimBackoffRecovery(t *testing.T) {
 	require.Equal(t, 1, strings.Count(logBuf.String(), "wake scheduler: claim due failed"),
 		"two refused ticks must log the claim failure exactly once")
 
+	// While the originally sampled IDs are all still active, an added
+	// sibling must NOT retire the backoff: only a changed set can.
+	sibling, err := fx.store.CreateSchedule(fx.ctx, fx.createOnce("owner", 45*time.Second), fx.now())
+	require.NoError(t, err)
+	require.Equal(t, wakeSchedulerMaxWait, fx.reschedule(scheduler),
+		"a sibling schedule alongside the original work keeps the backoff")
+	_, err = fx.store.CancelScheduleReport(fx.ctx, "owner", sibling.ID, fx.now())
+	require.NoError(t, err)
+
+	// Recreate work BEFORE the next scan: the changed active set must
+	// retire the failed claim's backoff without any observed empty scan,
+	// and the following independent failure must log a fresh line.
+	cancelled, err := fx.store.CancelScheduleReport(fx.ctx, "owner", fireDue.ID, fx.now())
+	require.NoError(t, err)
+	require.True(t, cancelled)
+	_, err = fx.store.CreateSchedule(fx.ctx, fx.createOnce("owner", 10*time.Second), fx.now())
+	require.NoError(t, err)
+	// The recreated schedule reuses the cap timer armed before the
+	// cancel/recreate, so it must fire with no reschedule at all.
+	fx.fire(wakeSchedulerMaxWait)
+	require.Equal(t, wakeSchedulerMaxWait, <-fx.armed)
+	require.Equal(t, 2, strings.Count(logBuf.String(), "wake scheduler: claim due failed"),
+		"an independent failure after recreate must log again")
+
 	// Recover: drop the refusal, then the next capped tick claims and fires.
 	conns, release, err = tree.Lease(fx.ctx, "owner")
 	require.NoError(t, err)
@@ -704,9 +729,7 @@ func TestTreeClaimBackoffRecovery(t *testing.T) {
 		t.Fatal("the recovered claim never fired the occurrence")
 	}
 
-	// Fail again: re-create the refusal trigger and a fresh owner schedule;
-	// the latch was cleared by the successful claim, so the new failure logs
-	// a second line.
+	// The empty scan retires retry for the tree; a fresh claim failure logs again.
 	conns, release, err = tree.Lease(fx.ctx, "owner")
 	require.NoError(t, err)
 	_, err = conns.Write.ExecContext(fx.ctx, `CREATE TRIGGER fail_claim
@@ -719,6 +742,6 @@ func TestTreeClaimBackoffRecovery(t *testing.T) {
 	require.NoError(t, err)
 	fx.fire(time.Minute)
 	require.Equal(t, wakeSchedulerMaxWait, <-fx.armed)
-	require.Equal(t, 2, strings.Count(logBuf.String(), "wake scheduler: claim due failed"),
+	require.Equal(t, 3, strings.Count(logBuf.String(), "wake scheduler: claim due failed"),
 		"a fresh failure after recovery must log again")
 }

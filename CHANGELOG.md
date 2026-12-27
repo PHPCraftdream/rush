@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Fixed: canceling a tree's last wake schedule retires its pending retry, so a later failure is logged as a new failure instead of being silently coalesced.
+
 - Web: Warn before reloading or closing a tab with queued messages or offline sends.
 
 - Security: write scopes for a per-call virtual disk are compiled without touching the host file system, and the host git-tree guard is skipped for such runs.

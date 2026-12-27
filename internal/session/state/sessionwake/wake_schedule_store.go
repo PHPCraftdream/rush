@@ -18,6 +18,7 @@ import (
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/google/uuid"
 )
 
@@ -300,8 +301,16 @@ func (s *WakeScheduleStore) cancelAll(ctx context.Context, owner string, now tim
 }
 
 // ClaimRetries is scheduler-local per-tree retry state: tree id -> the
-// earliest time that tree may be visited again. Never stored in the DB.
-type ClaimRetries map[string]time.Time
+// earliest time that tree may be visited again, plus the set of active
+// schedule IDs sampled just before the attempted claim (nil when that
+// inventory read failed). Never stored in the DB.
+type treeRetry struct {
+	next time.Time
+	ids  map[string]struct{}
+}
+
+// ClaimRetries is scheduler-local per-tree retry state, keyed by tree id.
+type ClaimRetries map[string]treeRetry
 
 // ClaimDue atomically leases up to limit due active schedules to leaseOwner
 // until now+leaseTTL and returns the claimed rows. The read, the per-row
@@ -325,12 +334,20 @@ func (s *WakeScheduleStore) ClaimDueWithRetry(ctx context.Context, leaseOwner st
 		return nil, err
 	}
 	s.eachTree(ctx, func(ctx context.Context, t *WakeScheduleStore) error {
-		if len(claimed) >= limit || now.Before(retries[t.treeID]) {
+		if len(claimed) >= limit || now.Before(retries[t.treeID].next) {
 			return nil
+		}
+		var ids map[string]struct{}
+		if retries != nil {
+			// Sample the active IDs BEFORE the attempted claim: the retry is
+			// later retired only when none of them are still active.
+			ids, _ = t.activeIDs(ctx)
 		}
 		part, treeErr := t.claimDue(ctx, leaseOwner, now, limit-len(claimed), leaseTTL)
 		if treeErr != nil && retries != nil {
-			retries[t.treeID] = now.Add(delay)
+			// The deadline is set even when the ID inventory read failed
+			// (ids nil), so a broken read can never busy-loop the scanner.
+			retries[t.treeID] = treeRetry{next: now.Add(delay), ids: ids}
 		} else {
 			delete(retries, t.treeID)
 		}
@@ -435,11 +452,48 @@ func (s *WakeScheduleStore) NextDueWithRetry(ctx context.Context, retries ClaimR
 	if err != nil {
 		return nil, err
 	}
+	if s.route != nil && len(retries) != 0 {
+		trees, err := s.route.tree.WorkTrees(ctx, treestore.WorkWake)
+		if err == nil {
+			active := make(map[string]struct{}, len(trees))
+			for _, treeID := range trees {
+				active[treeID] = struct{}{}
+			}
+			for treeID := range retries {
+				if _, ok := active[treeID]; !ok {
+					delete(retries, treeID)
+				}
+			}
+		}
+	}
 	s.eachTree(ctx, func(ctx context.Context, t *WakeScheduleStore) error {
 		due, err := t.nextDue(ctx)
+		if gate, ok := retries[t.treeID]; ok && err == nil && retries != nil {
+			// Retire the retry when the tree is empty, or a successful read
+			// finds none of the originally sampled IDs active (a changed set
+			// after cancel-last + recreate). A read error keeps the record.
+			if due == nil {
+				delete(retries, t.treeID)
+			} else if gate.ids != nil {
+				// A nil ids (inventory read failed at claim time) keeps
+				// the record: the set is unknown, not known-empty.
+				if cur, perr := t.activeIDs(ctx); perr == nil {
+					left := false
+					for id := range cur {
+						if _, hit := gate.ids[id]; hit {
+							left = true
+							break
+						}
+					}
+					if !left {
+						delete(retries, t.treeID)
+					}
+				}
+			}
+		}
 		if due != nil && retries != nil {
-			if at, ok := retries[t.treeID]; ok && due.Before(at) {
-				clamped := at
+			if at, ok := retries[t.treeID]; ok && due.Before(at.next) {
+				clamped := at.next
 				due = &clamped
 			}
 		}
@@ -449,6 +503,30 @@ func (s *WakeScheduleStore) NextDueWithRetry(ctx context.Context, retries ClaimR
 		return err
 	})
 	return next, nil
+}
+
+// activeIDs lists the IDs of a tree's active schedules, nil on any read
+// error (including an iteration failure) so callers never mistake a
+// partial read for a known-empty set.
+func (s *WakeScheduleStore) activeIDs(ctx context.Context) (map[string]struct{}, error) {
+	rows, err := s.sqlDB.QueryContext(ctx,
+		`SELECT id FROM wake_schedules WHERE state = 'active'`)
+	if err != nil {
+		return nil, fmt.Errorf("wake schedule: list active ids: %w", err)
+	}
+	defer rows.Close()
+	ids := map[string]struct{}{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("wake schedule: scan active id: %w", err)
+		}
+		ids[id] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("wake schedule: iterate active ids: %w", err)
+	}
+	return ids, nil
 }
 
 func (s *WakeScheduleStore) nextDue(ctx context.Context) (*time.Time, error) {
