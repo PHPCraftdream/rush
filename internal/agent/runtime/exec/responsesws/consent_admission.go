@@ -64,6 +64,9 @@ type admissionRequestModel struct {
 	admit func(context.Context) error
 }
 
+// PinnedConsentAdmission returns the same captured gate used at dispatch.
+func (m *admissionRequestModel) PinnedConsentAdmission() func(context.Context) error { return m.admit }
+
 func (m *admissionRequestModel) Generate(ctx context.Context, call fantasy.Call) (*fantasy.Response, error) {
 	if err := m.admit(ctx); err != nil {
 		return nil, err

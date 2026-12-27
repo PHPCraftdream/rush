@@ -2004,8 +2004,16 @@ rush trust --revoke               # take the consent back
 ```
 
 `rush trust --revoke` drops every approval of the current project (and of its
-linked worktrees), not of other projects. A rush process that is already running
-keeps what it loaded; restart it.
+linked worktrees), not of other projects. A rush process that is already
+running re-checks consent for project-derived provider dispatches, hook
+firing, WebSocket dials and writes, MCP launches, and CLI model starts. A
+denied check blocks that operation, even when it reuses a model built before
+the revoke. Separately, an advisory watcher polls for changes. When it observes
+a revoke, it cancels affected in-flight turns, evicts affected cached model
+pairs, and retires affected running project MCP sessions. There is no
+guaranteed time to detect the revoke or finish cleanup. Global-only turns,
+model pairs, and MCP sessions are not targeted. Work already performed cannot
+be undone. Startup prompts and refusals are unchanged.
 
 While settings are locked (see [Protecting settings](#protecting-settings)),
 allowing needs the settings password: `rush trust --password <password>`, with

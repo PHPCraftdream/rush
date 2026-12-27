@@ -214,6 +214,7 @@ type App struct {
 	globalCtx          context.Context
 	cleanupFuncs       []func(context.Context) error
 	mcpOwner           *mcp.Owner
+	consentWatch       *config.ConsentWatcher
 	agentNotifications *pubsub.Broker[notify.Notification]
 	events             *pubsub.Broker[any]
 
@@ -273,6 +274,7 @@ type newOptions struct {
 	batchExactQuestions bool
 	batchParkResume     appbatch.ParkResumeInstall
 	awaitDriver         bool
+	consentTicks        <-chan time.Time
 }
 
 // SkipAgentSetup builds the App without recoverInterruptedTurns,
@@ -612,9 +614,9 @@ func New(ctx context.Context, conn *sql.DB, store *config.ConfigStore, opts ...O
 		return app, nil
 	}
 
-	// TODO: remove the concept of agent config, most likely.
 	if !cfg.IsConfigured() {
 		slog.Warn("No agent configuration found")
+		app.startConsentWatcher(store, o.consentTicks)
 		return app, nil
 	}
 	if err := app.InitCoderAgent(ctx); err != nil {
@@ -702,7 +704,7 @@ func New(ctx context.Context, conn *sql.DB, store *config.ConfigStore, opts ...O
 		app.RunQueuePump.Start()
 		slog.Info("app: started run queue pump", "data_dir", dataDir)
 	}
-
+	app.startConsentWatcher(store, o.consentTicks)
 	return app, nil
 }
 

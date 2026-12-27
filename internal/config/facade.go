@@ -859,3 +859,15 @@ func CommitOutcomeFromError(err error) (*CommitOutcome, bool) {
 func SetBeforeConfigCommitForTest(hook func()) func() {
 	return cfgcommit.SetBeforeConfigCommitForTest(hook)
 }
+
+// ConsentWatcher re-exported from cfgstore: the App-owned project consent
+// watcher (StartConsentWatcher arms it; Stop joins it).
+type ConsentWatcher = cfgstore.ConsentWatcher
+
+// StartConsentWatcher re-exported from cfgstore.
+func StartConsentWatcher(store *ConfigStore, interval time.Duration, onRevoke func()) *ConsentWatcher {
+	return cfgstore.StartConsentWatcher(store, interval, onRevoke)
+}
+
+// ConsentWatchInterval re-exported from cfgstore.
+const ConsentWatchInterval = cfgstore.ConsentWatchInterval
