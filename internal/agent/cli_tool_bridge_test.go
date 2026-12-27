@@ -3,12 +3,14 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,6 +32,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/require"
@@ -515,4 +518,253 @@ func TestCLIRunSumIsNotTakenAsContextSize(t *testing.T) {
 	ran, err := os.ReadFile(launches)
 	require.NoError(t, err)
 	require.Equal(t, "launch\n", string(ran))
+}
+
+// cliTurnQuestionScriptedModel is the ONLY fake in the real CLI turn: model
+// BEHAVIOR. Provider() is the REAL local-cli provider id, so the production
+// prepareStep keys sessionprompt.RewriteChildQuestionForLocalCLI's target
+// family on it — the test never sets the family itself. Round 1 signals the
+// test that the turn's first prompt is prepared, blocks until the test has
+// published the child question through the REAL publisher mid-stream
+// (strictly after the first prompt was prepared), then calls the gated view
+// leaf. Round 2 records the ACTUAL next request Prompt — the model-visible
+// history the REAL PrepareStep notice pull produced — and ends the turn.
+// Tool-less requests are title generation's side-channel: bare stop.
+type cliTurnQuestionScriptedModel struct {
+	steps             atomic.Int32
+	readyOnce         sync.Once
+	firstPromptReady  chan struct{}
+	questionPublished chan struct{}
+	mu                sync.Mutex
+	nextRequest       fantasy.Prompt
+	seenOnce          sync.Once
+	nextRequestSeen   chan struct{}
+}
+
+func newCLITurnQuestionScriptedModel() *cliTurnQuestionScriptedModel {
+	return &cliTurnQuestionScriptedModel{
+		firstPromptReady:  make(chan struct{}),
+		questionPublished: make(chan struct{}),
+		nextRequestSeen:   make(chan struct{}),
+	}
+}
+
+func (m *cliTurnQuestionScriptedModel) Provider() string { return cliprovider.ProviderID }
+func (m *cliTurnQuestionScriptedModel) Model() string    { return "local-cli-held-question" }
+
+func (m *cliTurnQuestionScriptedModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.StreamResponse, error) {
+	if len(call.Tools) == 0 {
+		return questionStopStream(), nil
+	}
+	if m.steps.Add(1) == 1 {
+		m.readyOnce.Do(func() { close(m.firstPromptReady) })
+		select {
+		case <-m.questionPublished:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(15 * time.Second):
+			return nil, errors.New("the test question was never published after the first prompt")
+		}
+		return func(yield func(fantasy.StreamPart) bool) {
+			if !yield(fantasy.StreamPart{
+				Type: fantasy.StreamPartTypeToolCall, ID: "call-cli-held-question",
+				ToolCallName: "view", ToolCallInput: `{"p":1}`,
+			}) {
+				return
+			}
+			yield(fantasy.StreamPart{
+				Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonToolCalls,
+				Usage: fantasy.Usage{InputTokens: 1, OutputTokens: 1},
+			})
+		}, nil
+	}
+	m.mu.Lock()
+	m.nextRequest = call.Prompt
+	m.mu.Unlock()
+	m.seenOnce.Do(func() { close(m.nextRequestSeen) })
+	return questionStopStream(), nil
+}
+
+func (m *cliTurnQuestionScriptedModel) Generate(ctx context.Context, call fantasy.Call) (*fantasy.Response, error) {
+	stream, err := m.Stream(ctx, call)
+	if err != nil {
+		return nil, err
+	}
+	resp := &fantasy.Response{}
+	for part := range stream {
+		if part.Type == fantasy.StreamPartTypeFinish {
+			resp.FinishReason = part.FinishReason
+		}
+	}
+	return resp, nil
+}
+
+func (m *cliTurnQuestionScriptedModel) GenerateObject(context.Context, fantasy.ObjectCall) (*fantasy.ObjectResponse, error) {
+	return nil, errors.New("cli turn question model: objects not implemented")
+}
+
+func (m *cliTurnQuestionScriptedModel) StreamObject(context.Context, fantasy.ObjectCall) (fantasy.ObjectStreamResponse, error) {
+	return nil, errors.New("cli turn question model: object streams not implemented")
+}
+
+// promptNoticeText returns the text of the model-visible prompt part that
+// carries the child question ("" when none).
+func promptNoticeText(prompt fantasy.Prompt) (string, fantasy.MessageRole) {
+	for _, msg := range prompt {
+		for _, part := range msg.Content {
+			if tp, ok := fantasy.AsMessagePart[fantasy.TextPart](part); ok && strings.Contains(tp.Text, "SUB-AGENT QUESTION") {
+				return tp.Text, msg.Role
+			}
+		}
+	}
+	return "", ""
+}
+
+// TestHeldQuestionDeliveredMidTurnInRealCLITurnPrompt is the END-TO-END
+// mid-turn question delivery regression: a REAL sessionAgent CLI turn over
+// the REAL notice store/publisher receives a child batch question published
+// AFTER its first prompt was prepared, and the model's ACTUAL next request
+// Prompt — inspected through the scripted model's recorded Call, the only
+// fake besides the gated leaf — carries the real question, the durable
+// batch identity, and the relay/end-your-turn instruction, with every
+// generated inject/resume instruction rewritten away. No fabricated await,
+// no hand-set rewrite target, no replaced registry.
+//
+// Mutation caught: dropping `sessionprompt.RewriteChildQuestionForLocalCLI`
+// from the step-boundary splice in agent_turn_step.go leaves the generated
+// "Answer with inject_agent" guidance and the NoInjectAgentNext resume note
+// in the CLI model's prompt; dropping the pull or the splice itself delivers
+// no question at all. Both fail this test's contains/NotContains pair on the
+// recorded round-2 Prompt.
+func TestHeldQuestionDeliveredMidTurnInRealCLITurnPrompt(t *testing.T) {
+	leaf := newGatedLeaf("view")
+	env := newCutoverEnv(t, jobbatch.Limits{MaxConcurrent: 8, MaxDepth: 8, MaxNodes: 64}, leaf)
+	releaseAllAt(t, leaf)
+	tl := newQuestionTestTimeline(t)
+	coord := newCutoverCoordinator(t, env)
+	cutoverBindFacts(t, coord, env)
+	// One live detached root: the child question belongs to REAL batch work.
+	env.invokeDetached("held-cli-question", "view", leaf)
+	leaf.waitStarted(t, "held-cli-question")
+	root := env.rootID("held-cli-question")
+	var nodeID string
+	var token int64
+	require.NoError(t, env.conn.QueryRowContext(env.ctx,
+		`SELECT node_id, token FROM batch_nodes WHERE root_id = ?1 AND node_id != root_id AND state IN ('pending','starting','running','cancelling') ORDER BY ordinal LIMIT 1`,
+		root).Scan(&nodeID, &token))
+
+	model := newCLITurnQuestionScriptedModel()
+	smart := Model{Model: model, CatwalkCfg: catwalk.Model{ContextWindow: 200000, DefaultMaxTokens: 10000}}
+	turnAgent := NewSessionAgent(SessionAgentOptions{
+		SmartModel: smart, FastModel: smart,
+		IsYolo: true, Sessions: coresession.NewService(db.New(env.conn), env.conn),
+		Messages: env.messages, Tools: []fantasy.AgentTool{leaf},
+		DisableAutoSummarize: true, Coord: coordinatorPortFrom(coord),
+	}).(*sessionAgent)
+	turnCtx, turnCancel := context.WithCancel(env.ctx)
+	t.Cleanup(func() {
+		turnCancel()
+		// Release the scripted tool gate before waiting so an assertion
+		// failure during publish cannot leave the leaf blocked forever.
+		// Harmless if the model never executed the tool.
+		leaf.letGo("call-cli-held-question")
+		turnAgent.runWg.Wait()
+	})
+	runDone := make(chan error, 1)
+	go func() {
+		_, err := turnAgent.Run(turnCtx, SessionAgentCall{SessionID: env.sessionID, Prompt: "keep working while the batch runs", AutoResumed: true})
+		runDone <- err
+	}()
+
+	// Strictly after the first prompt is prepared: round 1's Stream only
+	// runs once PrepareStep has finished.
+	select {
+	case <-model.firstPromptReady:
+	case <-turnCtx.Done():
+		t.Fatal("the turn context cancelled before its first stream")
+	case err := <-runDone:
+		t.Fatalf("the turn ended before its first stream: %v", err)
+	case <-time.After(15 * time.Second):
+		t.Fatal("the first prompt was never prepared")
+	}
+	const child = "held-cli-question-child"
+	const question = "which option?"
+	// REAL publisher, REAL session_notices row — mid-stream, after the
+	// first prompt was prepared.
+	require.NoError(t, (batchCoordinatorQuestionPublisher{store: env.store}).PublishChildQuestion(env.ctx, childagent.QuestionNotice{
+		Owner: env.sessionID, ChildSessionID: child, NodeID: nodeID,
+		Token: uint64(token), Depth: 1, Sequence: 1, Question: question,
+	}))
+	tl.addf("real publisher wrote the child question mid-stream")
+	// Unblock the blocked round-1 Stream (it waits on questionPublished),
+	// then release the gated leaf so the turn reaches step 2's PrepareStep,
+	// whose REAL notice pull delivers the question.
+	close(model.questionPublished)
+	leaf.letGo("call-cli-held-question")
+
+	var runErr error
+	select {
+	case <-model.nextRequestSeen:
+		// Wait out the turn with a bound; the successful runDone race is
+		// resolved below either way — the nonnil recorded prompt is the
+		// oracle, never an unbounded receive.
+		select {
+		case runErr = <-runDone:
+		case <-time.After(15 * time.Second):
+			runErr = nil // turn may legitimately still be finishing; oracle below decides
+		}
+	case err := <-runDone:
+		if err == nil {
+			// The turn may legitimately finish right after recording the
+			// second request (race with nextRequestSeen); the recorded
+			// prompt nonnil check below is the oracle, not this channel.
+			select {
+			case <-model.nextRequestSeen:
+			case <-time.After(15 * time.Second):
+				t.Fatal("the turn ended without a second model request")
+			}
+		}
+		runErr = err
+	case <-turnCtx.Done():
+		t.Fatal("the turn context cancelled before its second request")
+	case <-time.After(15 * time.Second):
+		t.Fatal("the model never saw a second request")
+	}
+	require.NoError(t, runErr, "the real CLI turn completes")
+
+	model.mu.Lock()
+	prompt := model.nextRequest
+	model.mu.Unlock()
+	require.NotNil(t, prompt, "the second request recorded an actual prompt")
+	noticeText, noticeRole := promptNoticeText(prompt)
+	require.NotEmpty(t, noticeText, "the model-visible next prompt carries the pulled child question")
+	require.Equal(t, fantasy.MessageRoleUser, noticeRole, "the question arrives as a user-role message")
+	require.Contains(t, noticeText, "SUB-AGENT QUESTION: "+question, "the actual question text is visible to the model")
+	require.Contains(t, noticeText, nodeID, "the durable batch identity rides with the question")
+	require.Contains(t, noticeText, "Tell the person what the sub-agent asked and end your turn.",
+		"the CLI rewrite replaced the generated guidance with the relay/end-turn instruction")
+	require.NotContains(t, noticeText, "Answer with inject_agent", "no generated inject instruction reaches the CLI model")
+	require.NotContains(t, noticeText, childagent.NoInjectAgentNext, "no generated resume note reaches the CLI model")
+	require.NotContains(t, noticeText, "resume_session_id", "no generated resume instruction reaches the CLI model")
+
+	// Subsequent-step persistence: the pull consumed the notice (done) and
+	// the persisted history row is the NATIVE text — the CLI rewrite is
+	// projection-only, never a mutation of the stored message.
+	var delivery string
+	require.NoError(t, env.conn.QueryRowContext(env.ctx,
+		`SELECT delivery FROM session_notices WHERE owner=? AND kind=?`, env.sessionID, session.NoticeKindChildQuestion).Scan(&delivery))
+	require.Equal(t, "done", delivery, "the step-boundary pull consumed the notice")
+	msgs, err := env.messages.List(env.ctx, env.sessionID)
+	require.NoError(t, err)
+	var persisted *message.Message
+	for i := range msgs {
+		if msgs[i].NoticeKind == session.NoticeKindChildQuestion {
+			persisted = &msgs[i]
+		}
+	}
+	require.NotNil(t, persisted, "the pulled question persisted into history")
+	require.Contains(t, persisted.Content().Text, "SUB-AGENT QUESTION: "+question)
+	require.True(t, strings.HasSuffix(persisted.Content().Text, childagent.NoInjectAgentNext),
+		"the persisted row keeps the native wording: %q", persisted.Content().Text)
+	tl.addf("real turn delivered the question at the step boundary with the CLI relay wording")
 }

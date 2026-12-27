@@ -63,7 +63,7 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 - Config: under a settings lock a direct edit of `options.network` no longer applies on reload; `"debug": false` in the workspace settings no longer overrides `--debug`, and project skill paths are no longer listed twice.
 
-- CLI models: a CLI model that orchestrates is told that it cannot answer a held sub-agent question, instead of being advised to call `inject_agent`, which its tool bridge does not serve.
+- CLI models: held sub-agent question notices tell CLI models to relay the question to the person and end their turn; models with the answer tool retain existing guidance.
 
 - Security: npm releases now require completed CI checks, build without shared caches, verify pnpm integrity and publish in a separate job.
 
