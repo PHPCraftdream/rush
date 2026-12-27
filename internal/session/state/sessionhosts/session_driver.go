@@ -86,6 +86,29 @@ func hostLivenessDetailFor(dataDir, hostID string) (HostLockStatus, error) {
 	return status, nil
 }
 
+// AssertNoLiveSessionDriverInTx refuses with *ErrSessionDrivenElsewhere unless
+// sessionID has no driver marker or its host is provably dead. A marker of this
+// process refuses too: its local driver is running the session. q must belong to
+// the caller's BEGIN IMMEDIATE transaction, which serializes the check with a
+// claim. dataDir is the resolved data directory; "" skips the check.
+func AssertNoLiveSessionDriverInTx(ctx context.Context, q *db.Queries, dataDir, sessionID string) error {
+	if dataDir == "" {
+		return nil
+	}
+	row, err := q.GetSessionDriver(ctx, sessionID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("session driver: read: %w", err)
+	}
+	status, probeErr := hostLivenessDetailFor(dataDir, row.HostID)
+	if status != HostStatusDead {
+		return &ErrSessionDrivenElsewhere{SessionID: sessionID, HostID: row.HostID, PID: row.Pid, Status: status, ProbeErr: probeErr}
+	}
+	return nil
+}
+
 // ClaimSessionDriverReady reports whether ClaimSessionDriver would win
 // sessionID's marker without writing: an absent marker, this store's own
 // marker, or a provably dead host's marker is claimable; a live or unknown

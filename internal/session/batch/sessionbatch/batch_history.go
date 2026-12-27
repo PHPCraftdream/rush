@@ -285,16 +285,16 @@ type BatchRerunVoidedNode struct {
 // concurrent rerun): the reconcile changed nothing.
 var ErrRerunTargetGone = errors.New("rerun: target message no longer exists")
 
-// RerunTruncateParams names what a reconcile deletes: the target user message
-// plus the tail of messages after it, all owned by Owner.
+// RerunTruncateParams names what a reconcile deletes: target user message plus tail, owned by Owner.
 type RerunTruncateParams struct {
 	Owner    string
 	TargetID string
 	TailIDs  []string
+	// DriverDataDir is web rerun only: the resolved data directory the WS probe used; nonempty arms the in-tx no-live-driver guard, "" (direct callers) skips it.
+	DriverDataDir string
 }
 
-// rerunChunk is the IN (...) chunk size for the post-delete reconciliation
-// passes (re-declared here after the legacy async_job_rerun.go was removed).
+// rerunChunk is the IN (...) chunk size for the rerun reconciliation passes.
 const rerunChunk = 500
 
 // chunkStrings splits ids into consecutive chunks of at most n entries.
@@ -315,8 +315,8 @@ func nullStrings(ids []string) []sql.NullString {
 	return out
 }
 
-// BatchRerunTruncation is the committed outcome: the message rows actually
-// deleted (target included) and the voided root incarnations.
+// BatchRerunTruncation is the committed outcome: the deleted message rows (target
+// included) and the voided root incarnations.
 type BatchRerunTruncation struct {
 	Deleted []message.Message
 	Voided  []BatchRerunVoidedNode
@@ -326,9 +326,9 @@ func batchRerunVoidedNode(n db.BatchNode) BatchRerunVoidedNode {
 	return BatchRerunVoidedNode{RootID: n.RootID, NodeID: n.NodeID, ToolCallID: n.ToolCallID.String, State: n.State, ChildSessionID: n.ChildSessionID.String, HostID: n.HostID}
 }
 
-// BatchRerunReconcile runs the batch rerun truncation transaction; see the
-// file doc. DeletedEvents publish only after commit. ErrRerunTargetGone rolls
-// everything back.
+// BatchRerunReconcile runs the batch rerun truncation transaction; see the file
+// doc. DeletedEvents publish only after commit; ErrRerunTargetGone and
+// ErrSessionDrivenElsewhere (DriverDataDir guard) roll everything back.
 func (s *BatchStore) BatchRerunReconcile(ctx context.Context, messages message.Service, p RerunTruncateParams) (BatchRerunTruncation, error) {
 	if p.Owner == "" || p.TargetID == "" {
 		return BatchRerunTruncation{}, errors.New("batch rerun: owner and target are required")
@@ -339,6 +339,9 @@ func (s *BatchStore) BatchRerunReconcile(ctx context.Context, messages message.S
 	}
 	defer func() { _ = tx.Rollback() }() // no-op once committed
 	q := db.New(tx)
+	if err := sessionhosts.AssertNoLiveSessionDriverInTx(ctx, q, p.DriverDataDir, p.Owner); err != nil {
+		return BatchRerunTruncation{}, fmt.Errorf("batch rerun: %w", err)
+	}
 	now := time.Now().Unix()
 
 	ids := make([]string, 0, len(p.TailIDs)+1)
