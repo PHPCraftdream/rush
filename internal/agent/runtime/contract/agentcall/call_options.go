@@ -239,7 +239,7 @@ type CallOptions struct {
 
 	// AutomaticReviewerPass is internal transient metadata: only the
 	// automatic reviewer follow-up's call sets it, never a direct
-	// `--role reviewer` invocation. In-process only, never serialized.
+	// `--role reviewer` invocation. It is persisted through CallOptionsSpec.
 	AutomaticReviewerPass bool `json:"-"`
 }
 
