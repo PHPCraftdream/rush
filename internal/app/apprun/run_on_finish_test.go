@@ -79,3 +79,31 @@ func TestRunOnFinishHook_BackgroundChildHoldingOutputDoesNotBlock(t *testing.T) 
 		return err == nil
 	}, 30*time.Second, 200*time.Millisecond)
 }
+
+// TestRunOnFinishHook_CaptureBounded exercises the production capture
+// (runHookCapture, the same path RunOnFinishHook uses) with output over the
+// cap: the retained prefix is exactly onFinishCaptureCap bytes and the rest
+// is reported as dropped. Mutation caught (one line, capture.go):
+// `keep := len(p)` would report dropped == 0 and fail the dropped check.
+func TestRunOnFinishHook_CaptureBounded(t *testing.T) {
+	prev := onFinishCaptureCap
+	onFinishCaptureCap = 8
+	t.Cleanup(func() { onFinishCaptureCap = prev })
+
+	// Fixed payload: 200 'A' bytes plus one EOL (\n, or \r\n on Windows).
+	line := make([]byte, 200)
+	for i := range line {
+		line[i] = 'A'
+	}
+	text := string(line)
+	eol := "\n"
+	if runtime.GOOS == "windows" {
+		eol = "\r\n"
+	}
+
+	res := runHookCapture("echo "+text, "s", "stop", 0, 0, 0)
+	require.NoError(t, res.err)
+	require.Len(t, res.output, 8, "retained prefix must be capped at onFinishCaptureCap bytes")
+	require.Equal(t, "AAAAAAAA", string(res.output), "prefix must be the first captured bytes")
+	require.Equal(t, int64(len(text)+len(eol)-8), res.dropped, "dropped must count exactly the bytes past the cap")
+}

@@ -429,6 +429,43 @@ func TestSessionsVerifyFixTurnBudgetExhausted(t *testing.T) {
 	require.Contains(t, out, "round 2")
 }
 
+// The fix-turn combined writer must stay bounded: only the last
+// fixTailMaxBytes bytes survive, so a chatty `rush run` child cannot grow
+// memory without limit. Windows/Linux deterministic: pure in-memory writes.
+func TestTailBufKeepsOnlyLastBytes(t *testing.T) {
+	t.Parallel()
+	var tb tailBuf
+	first := strings.Repeat("a", fixTailMaxBytes)
+	_, err := tb.Write([]byte(first + "tail-marker\n"))
+	require.NoError(t, err)
+	got := tb.Bytes()
+	require.LessOrEqual(t, len(got), fixTailMaxBytes, "buffer must stay bounded")
+	require.True(t, bytes.HasSuffix(got, []byte("tail-marker\n")), "final bytes must be kept")
+	require.False(t, bytes.Contains(got, []byte(first)), "early output must be dropped")
+
+	for i := 0; i < 10; i++ {
+		_, err = tb.Write([]byte(strings.Repeat("b", fixTailMaxBytes)))
+		require.NoError(t, err)
+	}
+	require.LessOrEqual(t, len(tb.Bytes()), fixTailMaxBytes, "buffer must stay bounded across writes")
+}
+
+// A first Write larger than the window must pretrim before buffering: the
+// retained slice's capacity stays within 2*fixTailMaxBytes (Go append never
+// allocates a new array while copying into b[:0] with spare capacity; the
+// fresh array holds at most the trimmed window), so a multi-MB child write
+// never allocates proportional transient memory.
+func TestTailBufLargeFirstWriteKeepsCapBounded(t *testing.T) {
+	t.Parallel()
+	var tb tailBuf
+	_, err := tb.Write([]byte(strings.Repeat("z", 4*fixTailMaxBytes) + "end-marker\n"))
+	require.NoError(t, err)
+	got := tb.Bytes()
+	require.LessOrEqual(t, len(got), fixTailMaxBytes, "buffer must stay bounded")
+	require.True(t, bytes.HasSuffix(got, []byte("end-marker\n")), "final bytes must be kept")
+	require.LessOrEqual(t, cap(tb.b), 2*fixTailMaxBytes, "retained allocation must be bounded (the Bytes copy hides the strategy)")
+}
+
 func TestBuildFixTurnArgs(t *testing.T) {
 	require.Equal(t, []string{"run", "--role", "smart", "--session", "sid", "--cwd", "/wt", "--data-dir", "/dd", "--json", "fix it"},
 		buildFixTurnArgs("sid", "/wt", "/dd", "fix it"))

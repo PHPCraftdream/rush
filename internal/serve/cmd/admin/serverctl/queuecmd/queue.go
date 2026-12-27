@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -774,7 +775,8 @@ func runQueueTaskOutcome(ctx context.Context, cwd, dataDir string, task queue.Ta
 	}
 
 	if execErr != nil {
-		if exitErr, isExitErr := execErr.(*exec.ExitError); isExitErr {
+		var exitErr *exec.ExitError
+		if errors.As(execErr, &exitErr) {
 			if exitReason == "" {
 				exitReason = fmt.Sprintf("exit %d", exitErr.ExitCode())
 			}

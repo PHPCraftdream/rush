@@ -108,6 +108,78 @@ type procHandle struct {
 	cleanup   func()
 }
 
+// maxStderrCaptureBytes caps the pipe branch's cmd.Stderr diagnostic capture
+// (provider_stream.go's stderrBuf): a runaway CLI's stderr would otherwise
+// grow an unbounded bytes.Buffer for the whole stream.
+// conservative budget — far above any useful error tail, far below a leak.
+// stderrMarkerReserve is Bytes' worst-case truncation-marker prefix, so the
+// marker+tail snapshot still fits the same budget.
+const (
+	maxStderrCaptureBytes = 256 * 1024
+	stderrMarkerReserve   = 64
+)
+
+// stderrCapture is a simple bounded writer standing in for cmd.Stderr. Write
+// always reports len(p) with a nil error (no short writes, so os/exec's copy
+// loop never misbehaves); the buffer keeps the most recent max bytes,
+// trimming the front in place before appending — never buffering past the
+// budget — so resident memory stays within it for any input.
+type stderrCapture struct {
+	mu   sync.Mutex
+	buf  []byte
+	drop int64 // bytes trimmed off the front
+}
+
+func newStderrCapture() stderrCapture {
+	return stderrCapture{buf: make([]byte, 0, maxStderrCaptureBytes)}
+}
+
+func (c *stderrCapture) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := len(p)
+	if c.drop == 0 && n <= maxStderrCaptureBytes-len(c.buf) {
+		// Fast path: whole chunk fits without ever dropping.
+		c.buf = append(c.buf, p...)
+		return n, nil
+	}
+	limit := maxStderrCaptureBytes - stderrMarkerReserve
+	if n >= limit {
+		// Only the newest limit fits; nothing buffered is older.
+		c.drop += int64(len(c.buf)) + int64(n-limit)
+		c.buf = append(c.buf[:0], p[n-limit:]...)
+		return n, nil
+	}
+	// Trim the existing front before appending so append stays within the
+	// existing allocation and never grows past the budget.
+	if excess := len(c.buf) + n - limit; excess > 0 {
+		c.drop += int64(excess)
+		copy(c.buf, c.buf[excess:])
+		c.buf = c.buf[:len(c.buf)-excess]
+	}
+	c.buf = append(c.buf, p...)
+	return n, nil
+}
+
+// Bytes returns the bounded snapshot (bytes.Buffer parity for
+// procHandle.stderrRaw), prefixed with a truncation marker when dropped;
+// marker + tail together never exceed the budget.
+func (c *stderrCapture) Bytes() []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.drop == 0 {
+		out := make([]byte, len(c.buf))
+		copy(out, c.buf)
+		return out
+	}
+	marker := fmt.Sprintf("[%d bytes of stderr truncated]\n", c.drop)
+	out := make([]byte, 0, len(marker)+len(c.buf))
+	out = append(out, marker...)
+	return append(out, c.buf...)
+}
+
+func (c *stderrCapture) String() string { return string(c.Bytes()) }
+
 type scanResult struct {
 	raw  []byte
 	done bool

@@ -37,6 +37,67 @@ func TestStreamOutputRetentionIsBounded(t *testing.T) {
 	}
 }
 
+// Regression for P3-6: the pipe branch's cmd.Stderr was a plain bytes.Buffer,
+// so a runaway CLI's stderr grew the resident capture without bound for the
+// whole stream. stderrCapture must cap it while keeping recent diagnostics.
+//
+// Mutation that makes this test fail: in stderrCapture.Write, delete the
+// front-trim (the `if excess := ...` block) — the buffer then grows without
+// bound and the length assertion below fires.
+func TestStderrCaptureIsBounded(t *testing.T) {
+	c := newStderrCapture()
+	tail := "final error line\n"
+	chunk := []byte(strings.Repeat("x", 4096))
+	for i := 0; i < 200; i++ { // ~800 KiB written against a 256 KiB budget
+		n, err := c.Write(chunk)
+		if err != nil || n != len(chunk) {
+			t.Fatalf("short write after %d chunks: n=%d err=%v", i, n, err)
+		}
+	}
+	if n, err := c.Write([]byte(tail)); err != nil || n != len(tail) {
+		t.Fatalf("short tail write: n=%d err=%v", n, err)
+	}
+
+	got := c.Bytes()
+	if len(got) > maxStderrCaptureBytes {
+		t.Fatalf("capture exceeded budget: %d > %d bytes", len(got), maxStderrCaptureBytes)
+	}
+	if !strings.Contains(string(got), tail) {
+		t.Fatal("most recent stderr line was dropped by truncation")
+	}
+	if !strings.Contains(string(got), "bytes of stderr truncated") {
+		t.Fatalf("truncation marker missing: %q", string(got[:min(100, len(got))]))
+	}
+
+	// A max-1 write after dropping must stay within the budget (boundary).
+	if n, err := c.Write([]byte(strings.Repeat("y", maxStderrCaptureBytes-1))); err != nil || n != maxStderrCaptureBytes-1 {
+		t.Fatalf("short max-1 write: n=%d err=%v", n, err)
+	}
+	if got := c.Bytes(); len(got) > maxStderrCaptureBytes {
+		t.Fatalf("capture exceeded budget after max-1 write: %d > %d bytes", len(got), maxStderrCaptureBytes)
+	}
+}
+
+// A single write larger than the whole budget lands in the replace branch;
+// marker + newest tail must still fit the budget.
+func TestStderrCaptureLargeFirstWrite(t *testing.T) {
+	c := newStderrCapture()
+	tail := "final error line\n"
+	if n, err := c.Write([]byte(strings.Repeat("x", maxStderrCaptureBytes) + tail)); err != nil || n != maxStderrCaptureBytes+len(tail) {
+		t.Fatalf("short large write: n=%d err=%v", n, err)
+	}
+	got := c.Bytes()
+	if len(got) > maxStderrCaptureBytes {
+		t.Fatalf("capture exceeded budget: %d > %d bytes", len(got), maxStderrCaptureBytes)
+	}
+	if !strings.Contains(string(got), tail) {
+		t.Fatal("tail of a large first write was dropped")
+	}
+	if !strings.Contains(string(got), "bytes of stderr truncated") {
+		t.Fatalf("truncation marker missing after large first write: %q", string(got[:min(100, len(got))]))
+	}
+}
+
 func TestRetainedStreamLifetime(t *testing.T) {
 	for _, pty := range []bool{false, true} {
 		t.Run(fmt.Sprintf("pty=%v", pty), func(t *testing.T) {
