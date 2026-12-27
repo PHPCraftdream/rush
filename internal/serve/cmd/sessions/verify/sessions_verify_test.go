@@ -434,9 +434,9 @@ func TestSessionsVerifyFixTurnBudgetExhausted(t *testing.T) {
 // memory without limit. Windows/Linux deterministic: pure in-memory writes.
 func TestTailBufKeepsOnlyLastBytes(t *testing.T) {
 	t.Parallel()
-	var tb tailBuf
+	cmd, tb := fixTurnCommand(t.Context(), os.Args[0], t.TempDir(), nil)
 	first := strings.Repeat("a", fixTailMaxBytes)
-	_, err := tb.Write([]byte(first + "tail-marker\n"))
+	_, err := cmd.Stdout.Write([]byte(first + "tail-marker\n"))
 	require.NoError(t, err)
 	got := tb.Bytes()
 	require.LessOrEqual(t, len(got), fixTailMaxBytes, "buffer must stay bounded")
@@ -444,7 +444,7 @@ func TestTailBufKeepsOnlyLastBytes(t *testing.T) {
 	require.False(t, bytes.Contains(got, []byte(first)), "early output must be dropped")
 
 	for i := 0; i < 10; i++ {
-		_, err = tb.Write([]byte(strings.Repeat("b", fixTailMaxBytes)))
+		_, err = cmd.Stdout.Write([]byte(strings.Repeat("b", fixTailMaxBytes)))
 		require.NoError(t, err)
 	}
 	require.LessOrEqual(t, len(tb.Bytes()), fixTailMaxBytes, "buffer must stay bounded across writes")
@@ -457,8 +457,8 @@ func TestTailBufKeepsOnlyLastBytes(t *testing.T) {
 // never allocates proportional transient memory.
 func TestTailBufLargeFirstWriteKeepsCapBounded(t *testing.T) {
 	t.Parallel()
-	var tb tailBuf
-	_, err := tb.Write([]byte(strings.Repeat("z", 4*fixTailMaxBytes) + "end-marker\n"))
+	cmd, tb := fixTurnCommand(t.Context(), os.Args[0], t.TempDir(), nil)
+	_, err := cmd.Stderr.Write([]byte(strings.Repeat("z", 4*fixTailMaxBytes) + "end-marker\n"))
 	require.NoError(t, err)
 	got := tb.Bytes()
 	require.LessOrEqual(t, len(got), fixTailMaxBytes, "buffer must stay bounded")

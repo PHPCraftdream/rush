@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -131,6 +132,45 @@ func TestQueueRunCmdRun_ForwardsDataDirToSpawnedChild(t *testing.T) {
 	require.True(t, found, "spawned child argv must include --data-dir: %v", capturedArgs)
 
 	waitForSQLiteHandleRelease(t, explicitDataDir)
+}
+
+// TestQueueListJSONPromptPreviewTruncation is the regression test for the
+// prompt preview projection: `queue list --json` must return the task's
+// prompt cut to its first 200 bytes with PromptTruncated set, exactly what
+// q.ListPreview projects. Mutating the list RunE to the full List (which
+// returns the whole prompt, never truncated) flips both assertions.
+func TestQueueListJSONPromptPreviewTruncation(t *testing.T) {
+	env := newQueueTestEnv(t)
+	longPrompt := strings.Repeat("x", 201) + "-tail"
+	addPrompt(t, env, longPrompt, nil)
+	tasks := listJSON(t, env)
+	require.Len(t, tasks, 1)
+	assert.Equal(t, strings.Repeat("x", 200), tasks[0].Prompt,
+		"queue list --json must preview-truncate the prompt to its first 200 bytes")
+	assert.True(t, tasks[0].PromptTruncated,
+		"PromptTruncated must be set for a prompt longer than 200 bytes")
+}
+
+// TestQueueListJSONRowCapNotice: with more matching rows than the preview
+// cap, `queue list --json` returns exactly the capped slice and emits a
+// "note: preview listing; more matching tasks exist" notice on stderr.
+func TestQueueListJSONRowCapNotice(t *testing.T) {
+	env := newQueueTestEnv(t)
+	for range 101 {
+		addPrompt(t, env, "queued", nil)
+	}
+	path := filepath.Join(t.TempDir(), "stderr")
+	capture, err := os.Create(path)
+	require.NoError(t, err)
+	previous := os.Stderr
+	t.Cleanup(func() { os.Stderr = previous; _ = capture.Close() })
+	os.Stderr = capture
+	tasks := listJSON(t, env)
+	os.Stderr = previous
+	require.Len(t, tasks, 100)
+	logs, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Contains(t, string(logs), "note: preview listing; more matching tasks exist (narrow with --status)")
 }
 
 // Tests for `rush queue add --fetch` persistence and forwarding: the
