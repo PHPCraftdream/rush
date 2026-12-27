@@ -495,7 +495,6 @@ func TestQuotaAndDeleteCredit(t *testing.T) {
 	require.Equal(t, int64(10), receiptCount(t, a, sessionID))
 }
 
-// mutation: in ops.go Edit's `n == 0` branch replace the classifyEdit failure return `return fail(err)` with `return Result{}, nil` -- the loser would answer as if accepted and the exactly-one-winner assertion fails.
 func TestRemoveFailedAndUncertain(t *testing.T) {
 	// mutation: in web_queue.sql drop 'uncertain' from UpdateWebQueueItemRemoveCAS's state list and re-run sqlc generate.
 	for _, state := range []string{"failed", "uncertain"} {
@@ -537,6 +536,7 @@ func TestEditRemoveRace(t *testing.T) {
 	require.Equal(t, int64(2), receiptCount(t, a, sessionID))
 }
 
+// mutation: in ops.go Edit's `n == 0` branch replace the classifyEdit failure return `return fail(err)` with `return Result{}, nil` -- the loser would answer as if accepted and the exactly-one-winner assertion fails.
 func TestConflictReceiptUnpersisted(t *testing.T) {
 	s, a, b, sessionID := newQueueFixture(t, DefaultQuota())
 	ctx := t.Context()
