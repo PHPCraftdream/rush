@@ -21,6 +21,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/kit/sys/env"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/proctrack"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/shell"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -83,6 +84,20 @@ func CreateTransport(ctx context.Context, m config.MCPConfig, resolver config.Va
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// MCP launch gate: every value expansion of this definition's fields is
+	// admitted per command substitution (launchGateResolver), every HTTP
+	// request of an http/sse transport is admitted per attempt (the round
+	// tripper below), and the stdio process start is admitted immediately
+	// before client.Connect in the session layer. The gate is the config's
+	// own AuthorizeLaunch — consulted fresh, never cached, never package
+	// state. A nil launch admission makes every gate a no-op.
+	var gate func(ctx context.Context) error
+	if m.LaunchAdmission() != nil {
+		gate = m.AuthorizeLaunch
+		if resolver != nil {
+			resolver = launchGateResolver{VariableResolver: resolver, gate: gate}
+		}
+	}
 	switch m.Type {
 	case config.MCPStdio:
 		command, err := config.ResolveValueContext(ctx, resolver, m.Command)
@@ -139,6 +154,7 @@ func CreateTransport(ctx context.Context, m config.MCPConfig, resolver config.Va
 				headers:   headers,
 				ctx:       ctx,
 				transport: transport,
+				gate:      gate,
 			},
 			CheckRedirect: checkMCPRedirect,
 		}
@@ -167,6 +183,7 @@ func CreateTransport(ctx context.Context, m config.MCPConfig, resolver config.Va
 				headers:   headers,
 				ctx:       ctx,
 				transport: transport,
+				gate:      gate,
 			},
 			CheckRedirect: checkMCPRedirect,
 		}
@@ -211,6 +228,59 @@ type headerRoundTripper struct {
 	headers   map[string]string
 	ctx       context.Context
 	transport *http.Transport
+	// gate admits every actual HTTP request — the initial handshake and
+	// every SSE reopen alike — fresh at use time. nil means ungated.
+	gate func(ctx context.Context) error
+
+	// Per-attempt denial state, owned by this transport: the MCP SDK can
+	// flatten a per-request error into a generic connect failure, so the
+	// concrete typed denial (ErrMCPLaunchDenied-wrapped) is kept here and
+	// remains retrievable via LaunchDenial for exactly this attempt.
+	denyMu       sync.Mutex
+	launchDenial error
+}
+
+// LaunchDenial reports the last concrete launch-admission denial recorded
+// by transport's HTTP round tripper, or nil. It is per-transport state: a
+// fresh CreateTransport attempt starts clean and re-authorizes fresh.
+func LaunchDenial(transport mcp.Transport) error {
+	var rt *headerRoundTripper
+	switch t := transport.(type) {
+	case *mcp.StreamableClientTransport:
+		if t.HTTPClient != nil {
+			rt, _ = t.HTTPClient.Transport.(*headerRoundTripper)
+		}
+	case *mcp.SSEClientTransport:
+		if t.HTTPClient != nil {
+			rt, _ = t.HTTPClient.Transport.(*headerRoundTripper)
+		}
+	}
+	if rt == nil {
+		return nil
+	}
+	rt.denyMu.Lock()
+	defer rt.denyMu.Unlock()
+	return rt.launchDenial
+}
+
+// launchGateResolver carries the MCP launch admission into every value
+// expansion: each $(...) inside command/args/env/url/headers runs through
+// shell.ExpandValue with the gate bound to its context, admitted per
+// substitution. Attempt-local state only — no package or sibling scope.
+type launchGateResolver struct {
+	config.VariableResolver
+	gate func(ctx context.Context) error
+}
+
+func (r launchGateResolver) ResolveValueContext(ctx context.Context, value string) (string, error) {
+	if shell.HasCommandSubstitution(value) {
+		// The gate is consulted fresh here too — the production shell context
+		// may not yet carry the gate, and a second fresh check is harmless.
+		if err := r.gate(ctx); err != nil {
+			return "", err
+		}
+	}
+	return config.ResolveValueContext(shell.WithLaunchGate(ctx, r.gate), r.VariableResolver, value)
 }
 
 func cloneHTTPTransport() (*http.Transport, error) {
@@ -268,6 +338,14 @@ func (b *ownerResponseBody) Close() error {
 func (rt *headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	if rt.transport == nil {
 		return nil, errors.New("mcp http transport is not initialized")
+	}
+	if rt.gate != nil {
+		if err := rt.gate(req.Context()); err != nil {
+			rt.denyMu.Lock()
+			rt.launchDenial = err
+			rt.denyMu.Unlock()
+			return nil, err
+		}
 	}
 	for k, v := range rt.headers {
 		req.Header.Set(k, v)

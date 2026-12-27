@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Fixed: project MCP launches recheck project consent at launch time against the captured config, including mutations that would reveal a hidden `.mcp.json`, so a consent rejection takes effect before any substitutions or launch without waiting for a reload; global MCP servers are unaffected. Existing sessions are not killed.
+
 - Fixed: project PreToolUse hooks recheck project consent at fire time against the captured config, so a consent rejection takes effect without waiting for a reload; global hooks are unaffected.
 
 - Fixed: approved project provider shells and ordinary provider requests recheck project consent against the captured config, so a consent rejection takes effect without waiting for a reload.

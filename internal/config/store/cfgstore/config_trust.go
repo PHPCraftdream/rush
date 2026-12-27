@@ -20,6 +20,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/config/domains/datadir"
 	"github.com/PHPCraftdream/rush/internal/config/io/docread"
+	cfgmodel "github.com/PHPCraftdream/rush/internal/config/model"
 	"github.com/PHPCraftdream/rush/internal/config/providers/provresolve"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filepathext"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
@@ -591,9 +592,32 @@ func (s *ConfigStore) trusted(key string) bool {
 
 // ScreenProjectDocuments returns docs as a reload would apply them.
 func (p mcpPort) ScreenProjectDocuments(docs []docread.StableConfigDocument) []docread.StableConfigDocument {
-	hold := p.store.newReloadHold(p.store.loadSnapshot())
+	snap := p.store.loadSnapshot()
+	hold := p.store.newReloadHold(snap)
+	// Bind the hold to the snapshot's captured durable grants without a live
+	// reread, so bootstrap start-up admissions (substAllowed) cannot restore a
+	// grant the consent record revoked after a reload. A strict store built by
+	// Load with no consent artefact at all screens against empty grants; a
+	// direct test store without trust sets keeps the plain hold.
+	if p.store.strict && p.store.substAllowed != nil {
+		if snap.consent != nil {
+			hold.approved = snap.consent.grants
+		} else {
+			hold.approved = map[string]struct{}{}
+		}
+	}
 	hold.quiet = true
 	return hold.documents(docs)
+}
+
+// MCPLaunchAdmission returns the consent admission that governs MCP launches:
+// nil for non-strict stores and for global files, the captured consent
+// artefact otherwise.
+func (p mcpPort) MCPLaunchAdmission(path string) cfgmodel.MCPLaunchAdmission {
+	if !p.store.strict || p.store.globalConfigFile(path) {
+		return nil
+	}
+	return p.store.loadSnapshot().consent
 }
 
 // ApproveMCPEntry admits the entry an operator's own write put into document.
