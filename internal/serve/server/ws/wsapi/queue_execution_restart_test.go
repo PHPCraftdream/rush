@@ -587,8 +587,10 @@ func TestQueueWebExecutionSubprocessKillPreMarkerRetries(t *testing.T) {
 	cmd := startQueueKillHelper(t, "pre", dataDir, srv.URL)
 	writer, err := db.Connect(t.Context(), dataDir)
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Release(dataDir) })
 	reader, err := db.ConnectRead(t.Context(), dataDir)
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Release(dataDir) })
 
 	// Wait for the helper's enqueue to commit (pending row), then gate the
 	// leased window under the shared writer lock.
@@ -671,6 +673,7 @@ func TestQueueWebExecutionSubprocessKillPostMarkerSettlesUncertain(t *testing.T)
 	cmd := startQueueKillHelper(t, "post", dataDir, srv.URL)
 	reader, err := db.ConnectRead(t.Context(), dataDir)
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Release(dataDir) })
 
 	// Gate: the turn request arrived (=> the marker committed; the request
 	// is strictly after BeginExecution) and the durable row reads
