@@ -1,14 +1,17 @@
 package agent
 
 import (
+	"context"
 	"sync"
 	"testing"
 	"time"
 
+	"charm.land/fantasy"
 	mailboxpkg "github.com/PHPCraftdream/rush/internal/agent/runtime/exec/mailbox"
 
 	"github.com/PHPCraftdream/rush/internal/kit/sync/csync"
 	"github.com/PHPCraftdream/rush/internal/store/message"
+
 	"github.com/stretchr/testify/require"
 )
 
@@ -196,4 +199,57 @@ func TestInjectIfBusy_AtomicWithOwnerRelease(t *testing.T) {
 			"the non-atomic old code would have left a stranded entry here")
 	require.Empty(t, mb.Injects,
 		"no stranded entry when the session is idle — the message lives only in the DB")
+}
+
+// ---- branch 7: the web-queue inject drain seam (plan 2.3b) ------------------
+
+// drainWebInjects installs drain through the real agent method and runs the
+// mailbox drain PrepareStep makes.
+func drainWebInjects(drain mailboxpkg.WebInjectDrain, genID uint64) []message.Message {
+	const sessionID = "inject-test-session"
+	a := &sessionAgent{mailboxes: csync.NewMap[string, *mailboxpkg.Mailbox]()}
+	a.InstallWebInjectDrain(sessionID, drain)
+	return a.getMailbox(sessionID).DrainWebInjects(context.Background(), sessionID, genID)
+}
+
+// MUTATION: InstallWebInjectDrain not storing the callback drains nothing.
+func TestWebInjectDrainReturnsConsumedRowsForTheExactGeneration(t *testing.T) {
+	spliced := drainWebInjects(func(_ context.Context, sessionID string, genID uint64) ([]message.Message, []func() error) {
+		require.Equal(t, "inject-test-session", sessionID)
+		require.Equal(t, uint64(5), genID, "PrepareStep passes its own preparing generation")
+		return []message.Message{{ID: "wqm-injected"}}, []func() error{func() error { return nil }}
+	}, 5)
+	require.Len(t, spliced, 1)
+	require.Equal(t, "wqm-injected", spliced[0].ID)
+}
+
+// MUTATION: dropping the nil check in DrainWebInjects panics here.
+func TestWebInjectDrainWithoutCallbackIsEmpty(t *testing.T) {
+	a := &sessionAgent{mailboxes: csync.NewMap[string, *mailboxpkg.Mailbox]()}
+	require.Empty(t, a.getMailbox("s").DrainWebInjects(context.Background(), "s", 1))
+}
+
+// A confirmation runs only after its step was sent, and never for a row the
+// window trim removed.
+//
+// MUTATION: making KeepSentWebInjects keep every entry confirms the trimmed row.
+func TestWebInjectConfirmsOnlyWhatWasSent(t *testing.T) {
+	mb := &mailboxpkg.Mailbox{}
+	var confirmed []string
+	row := func(text string) message.Message {
+		return message.Message{Role: message.User, Parts: []message.ContentPart{message.TextContent{Text: text}}}
+	}
+	mb.SetWebInjectDrain(func(context.Context, string, uint64) ([]message.Message, []func() error) {
+		return []message.Message{row("kept words"), row("trimmed words")}, []func() error{
+			func() error { confirmed = append(confirmed, "kept"); return nil },
+			func() error { confirmed = append(confirmed, "trimmed"); return nil },
+		}
+	})
+	require.Len(t, mb.DrainWebInjects(context.Background(), "s", 0), 2)
+	require.Empty(t, confirmed, "nothing is confirmed before the step is sent")
+	mb.KeepSentWebInjects([]fantasy.Message{fantasy.NewUserMessage("kept words")})
+	mb.ConfirmWebInjects()
+	require.Equal(t, []string{"kept"}, confirmed)
+	mb.ConfirmWebInjects()
+	require.Equal(t, []string{"kept"}, confirmed, "each confirmation runs once")
 }

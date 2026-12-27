@@ -320,3 +320,31 @@ func (a *racingAgent) InterruptAndCancelIfCurrent(sessionID string, call agentca
 	a.mb.BeginRelease(a.mb.Epoch)
 	return a.realMailboxAgent.InterruptAndCancelIfCurrent(sessionID, call, token)
 }
+
+// ---- branch 7: the inject validation walk ----------------------------------
+
+// TestInjectIfCurrentValidatesByExactReconstruction: mutation — in
+// tokenbridge.go InjectIfCurrent change
+// `if _, _, ok := w.targetForSendIfCurrent(sessionID, targetToken); !ok {`
+// to `if true {` (compiles) — ANY token, including a forged or
+// another-session one, answers confirmed, failing both stale assertions.
+func TestInjectIfCurrentValidatesByExactReconstruction(t *testing.T) {
+	agent := beginLiveTurn(t, "sess-inject")
+	w := bridgeWith(t, agent)
+
+	token := issuedTarget(t, w, "sess-inject")
+	outcome, err := w.InjectIfCurrent("sess-inject", token)
+	require.NoError(t, err)
+	require.Equal(t, InterruptConfirmed, outcome, "the issued token is exactly current")
+
+	outcome, err = w.InjectIfCurrent("sess-inject", "boot-B:1:1")
+	require.NoError(t, err)
+	require.Equal(t, InterruptStale, outcome, "a foreign boot scope is deterministically stale")
+
+	other := beginLiveTurn(t, "sess-other")
+	w2 := bridgeWith(t, agent, other)
+	otherToken := issuedTarget(t, w2, "sess-other")
+	outcome, err = w2.InjectIfCurrent("sess-inject", otherToken)
+	require.NoError(t, err)
+	require.Equal(t, InterruptStale, outcome, "another session's token never validates across sessions")
+}
