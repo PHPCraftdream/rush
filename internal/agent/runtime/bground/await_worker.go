@@ -108,11 +108,15 @@ type BatchWorkerAwaitDeps struct {
 	Hints                func() (<-chan struct{}, func())
 	HeldQuestions        func(context.Context) ([]batchlife.BatchHeldQuestionRoute, error)
 	DurableQuestionCheck func(context.Context) error
-	CaptureHook          func(sessionID, mode string)
-	PollInterval         time.Duration
-	WaitCap              time.Duration
-	MinWaitSeconds       int
-	MaxWaitBounds        int
+	// CLIAudience is the resolved caller-audience bool passed through to
+	// batchflow.BatchAwaitParams (durable assistant-row lookup at the
+	// coordinator driver).
+	CLIAudience    bool
+	CaptureHook    func(sessionID, mode string)
+	PollInterval   time.Duration
+	WaitCap        time.Duration
+	MinWaitSeconds int
+	MaxWaitBounds  int
 }
 
 // BatchWorkerAwait is the moved coordinator awaitTasksForBatchWorker: the
@@ -159,6 +163,7 @@ func BatchWorkerAwait(ctx context.Context, sessionID, mode string, maxWaitSecond
 		// timing is the port's own contract (see BatchWorkerAwaitDeps).
 		HeldQuestions:        d.HeldQuestions,
 		DurableQuestionCheck: d.DurableQuestionCheck,
+		CLIAudience:          d.CLIAudience,
 	})
 	if err != nil {
 		return tools.AwaitTasksResult{}, err

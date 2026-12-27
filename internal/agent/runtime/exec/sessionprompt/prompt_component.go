@@ -16,10 +16,13 @@ import (
 	"charm.land/fantasy"
 	"charm.land/fantasy/providers/anthropic"
 
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/provauth"
+	"github.com/PHPCraftdream/rush/internal/config/providers/catalog"
 	"github.com/PHPCraftdream/rush/internal/kit/text/stringext"
 	core "github.com/PHPCraftdream/rush/internal/session/service"
+	sessionnotice "github.com/PHPCraftdream/rush/internal/session/state/sessionnotice"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
@@ -119,6 +122,7 @@ func (p PromptComponent) PreparePrompt(msgs []message.Message, todos []core.Todo
 			}
 			continue
 		}
+		m = RewriteChildQuestionForLocalCLI(m, targetFamily)
 		aiMsgs := m.ToAIMessageFor(targetFamily)
 		// Fork merge note (origin/main 6d95ecc5 "skip image attachments in
 		// history when model doesn't support them"): we intentionally skip
@@ -150,6 +154,33 @@ func (p PromptComponent) PreparePrompt(msgs []message.Message, todos []core.Todo
 	}
 
 	return history, files
+}
+
+// RewriteChildQuestionForLocalCLI is the shared held-question projection:
+// it adapts a child-question notice's wording for the target provider family
+// (LocalCLI sub-agents) without mutating the source message, so the initial
+// history projection and mid-turn step-boundary notice pulls render the same
+// text. The persisted (native) message is never modified.
+func RewriteChildQuestionForLocalCLI(m message.Message, targetFamily string) message.Message {
+	if targetFamily != catalog.LocalCLIProviderID || m.NoticeKind != sessionnotice.NoticeKindChildQuestion {
+		return m
+	}
+	parts := make([]message.ContentPart, len(m.Parts))
+	copy(parts, m.Parts)
+	for i, part := range parts {
+		tc, ok := part.(message.TextContent)
+		if !ok || !strings.Contains(tc.Text, "[batch-question ") || !strings.HasSuffix(tc.Text, childagent.NoInjectAgentNext) {
+			continue
+		}
+		idx := strings.LastIndex(tc.Text, "\nAnswer with inject_agent")
+		if idx < 0 {
+			continue
+		}
+		tc.Text = tc.Text[:idx] + "\nTell the person what the sub-agent asked and end your turn."
+		parts[i] = tc
+	}
+	m.Parts = parts
+	return m
 }
 
 func (p PromptComponent) GetSessionMessages(ctx context.Context, session core.Session) ([]message.Message, error) {
