@@ -8,6 +8,7 @@ import (
 	"context"
 	"testing"
 
+	"charm.land/catwalk/pkg/catwalk"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/stretchr/testify/require"
 )
@@ -46,6 +47,49 @@ func TestBuild_AwaitTasksRule_TracksWorkerAvailable(t *testing.T) {
 		"without a worker the whole orchestrator block (the rule with it) is absent")
 	require.NotContains(t, without, "Orchestrator mode",
 		"without a worker the whole orchestrator block (the rule with it) is absent")
+}
+
+// TestBuild_CLIOrchestratorDoesNotAdviseUnavailableAgentControls checks that when the
+// Build provider/model arguments select a CLI provider (which is what
+// drives promptUsesCLIModel), no await_tasks/inject_agent/
+// inspect_agent CLI text renders, and a held child question is
+// reported to the person instead. The WORKER fixture stays on an API provider;
+// only the Build arguments select the CLI provider. The API branch keeps
+// the original text.
+func TestBuild_CLIOrchestratorDoesNotAdviseUnavailableAgentControls(t *testing.T) {
+	store := testConfigStore(t)
+	cfg := store.Config()
+	cfg.Models[config.SelectedModelTypeWorker] = registerProvider(cfg, "worker-provider", "worker-model", 200_000)
+	providerID := "cli-orchestrator-provider"
+	modelID := "cli-orchestrator-model"
+	cfg.Providers.Set(providerID, config.ProviderConfig{
+		ID: providerID, Type: "cli",
+		Models: []catwalk.Model{{ID: modelID}},
+	})
+	p := newTestCoderPrompt(t, store.WorkingDir())
+
+	got, err := p.Build(context.Background(), providerID, modelID, store, cfg, true)
+	require.NoError(t, err)
+	require.NotContains(t, got, "`await_tasks`",
+		"the CLI branch must not advise a tool the CLI bridge does not provide")
+	require.NotContains(t, got, "`inspect_agent`",
+		"the CLI branch must not advise a tool the CLI bridge does not provide")
+	require.NotContains(t, got, "`inject_agent`",
+		"the CLI branch must not advise a tool the CLI bridge does not provide")
+	require.NotContains(t, got, "Batch job controls",
+		"the batch-controls paragraph names await_tasks and must be suppressed for CLI")
+	require.NotContains(t, got, "wait only for its completion via `await_tasks`",
+		"the repeated waiting sentence must be suppressed for CLI")
+	require.Contains(t, got, "You cannot answer a held child question",
+		"a CLI model must not be told it can answer a held question")
+
+	// API orchestrator: original text preserved.
+	got, err = p.Build(context.Background(), "smart-provider", "smart-model", store, cfg, true)
+	require.NoError(t, err)
+	require.Contains(t, got, awaitTasksRuleLine,
+		"the API orchestrator keeps the await_tasks wait rule")
+	require.Contains(t, got, "and steer a running worker with `inject_agent`")
+	require.Contains(t, got, "Batch job controls")
 }
 
 func TestBuild_OrchestratorDelegationContract(t *testing.T) {

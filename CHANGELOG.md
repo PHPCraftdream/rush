@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- CLI models: the installed `/rush` guidance and the prompt of a CLI model no longer advise Rush-internal tools those models do not have.
+
 - Fixed: canceling a tree's last wake schedule retires its pending retry, so a later failure is logged as a new failure instead of being silently coalesced.
 
 - Web: Warn before reloading or closing a tab with queued messages or offline sends.
