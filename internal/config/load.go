@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -519,7 +520,13 @@ func loadConfigCandidateStableForWorkingDir(configPaths []string, workingDir str
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
-	for _, document := range documents {
+	for i := range documents {
+		// A blank document reads like an empty file here too, or the consent
+		// preflight would refuse what the load itself accepts.
+		if documents[i].Present && len(bytes.TrimSpace(documents[i].Data)) == 0 {
+			documents[i].Data = nil
+		}
+		document := documents[i]
 		if document.Present && len(document.Data) > 0 && !json.Valid(document.Data) {
 			return nil, nil, nil, nil, fmt.Errorf("invalid JSON in config file %s", document.Path)
 		}
