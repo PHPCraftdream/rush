@@ -171,6 +171,8 @@ func NewRushMCPServer(ctx context.Context, perms permission.Service, sessions se
 			// Stateless mode: each POST creates a temporary session.
 			// Simple and sufficient for single-agent CLI use.
 			Stateless: true,
+			// The SDK's own default is 4 MiB, below the cap this bridge means.
+			MaxRequestBodyBytes: maxBridgeBodyBytes,
 		},
 	)
 
