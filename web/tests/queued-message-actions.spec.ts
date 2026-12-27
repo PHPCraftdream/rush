@@ -584,6 +584,11 @@ function acceptDialog(d: Dialog) {
   void d.accept();
 }
 
+/** Declines a native dialog. */
+function dismissDialog(d: Dialog) {
+  void d.dismiss();
+}
+
 // ── §5.4 active controls, canceled rows, retry and uncertainty ───────────
 //
 // Browser coverage for the server-owned drawer's per-row controls, run
@@ -759,7 +764,8 @@ test("§5.4 a failed row offers retry and retrying adds a fresh pending row", as
 // Mutation (one production TS line, must fail this test): in ServerQueueItem
 // renderBubble (web/src/ui/chat/Chat/queue/ServerQueueItem.tsx) delete the
 // `item.state === "uncertain"` badge block -- an uncertain row would render
-// with no marker that its outcome is unknown.
+// with no marker that its outcome is unknown. Dropping the confirm in
+// handleRetry also fails it.
 test("§5.4 an uncertain row announces its uncertainty and retries behind a confirm", async ({ page }) => {
   queueBackend = createQueueBackend();
   await openV1(page, queueBackend, "unc-1", "Uncertain Row");
@@ -774,6 +780,12 @@ test("§5.4 an uncertain row announces its uncertainty and retries behind a conf
   // Retrying an uncertain row may duplicate it: the row confirms first, and
   // the expected revision is captured BEFORE the retry.
   const expectedRev = item.revision;
+  // Declining the confirm retries nothing.
+  page.once("dialog", dismissDialog);
+  const asked = page.waitForEvent("dialog", { timeout: 5_000 });
+  await page.getByTestId("queued-message-retry").click();
+  await asked;
+  expect(queueBackend.items("unc-1")).toHaveLength(1);
   page.once("dialog", acceptDialog);
   await page.getByTestId("queued-message-retry").click();
   await waitForWSSend(page, "queue_retry", 5_000);
