@@ -10,6 +10,14 @@ import (
 )
 
 type Querier interface {
+	// The reconciler's claim (plan 2.3b step 3): a guarded write that wins
+	// ONLY against an expired, unconfirmed, unpromoted intent (exact marker
+	// field, NULL execution identity, deadline passed). The aggregate becomes
+	// a retryable UNCERTAIN item -- the interrupt marker is stripped from its
+	// payload (queue_retry copies payload_json verbatim) while the draft text
+	// and attachment descriptors stay, keeping their committed blobs alive
+	// through GC. 0 rows = a live sender claimed/confirmed/expired first.
+	AbandonWebQueueInterruptIntent(ctx context.Context, arg AbandonWebQueueInterruptIntentParams) (int64, error)
 	// Mark a leased entry as successfully completed (terminal).
 	// Removes it from the queue (acked is terminal, no longer needed).
 	// Scoped to the current lease owner (found by the fifth @oh review pass over
@@ -160,6 +168,9 @@ type Querier interface {
 	// Owner-checked, idempotent CAS: only an active row moves to cancelled. A
 	// done/cancelled row is a no-op (SCHED-5); a foreign owner never matches.
 	CancelWakeSchedule(ctx context.Context, arg CancelWakeScheduleParams) (int64, error)
+	// Expired / reconciled intent: it never auto-runs (plan 2.3b step 3), so
+	// it leaves the hold as canceled history carrying the typed reason.
+	CancelWebQueueInterruptIntent(ctx context.Context, arg CancelWebQueueInterruptIntentParams) (int64, error)
 	// Session existence for the typed not-found answer (plan 4.5): after the
 	// delete cascade every queue read or mutation is refused not_found instead
 	// of reading as an empty queue.
@@ -167,6 +178,12 @@ type Querier interface {
 	// Per-row CAS half of the atomic claim: 0 rows means another leader won
 	// this row between the read and the write; the caller skips it.
 	ClaimWakeScheduleLease(ctx context.Context, arg ClaimWakeScheduleLeaseParams) (int64, error)
+	// The sender's claim BEFORE its cancel callback (plan 2.3b step 2): one
+	// guarded write re-arms the reservation deadline and bumps the revision,
+	// so a concurrent cross-process reconciler (whose claim predicate reads
+	// the same row under the single writer) can neither claim nor abandon the
+	// intent while the signal settles. 0 rows = the intent is already gone.
+	ClaimWebQueueInterruptIntent(ctx context.Context, arg ClaimWebQueueInterruptIntentParams) (int64, error)
 	// Reset stale leased entries back to pending (lease expiry recovery).
 	// Run periodically to recover from crashed pump instances.
 	// Increments attempts: a lease that expired without a matching Ack/Nack
@@ -195,6 +212,22 @@ type Querier interface {
 	// (lease lost or recovered) is a no-op; the row can never fire twice
 	// (SCHED-1).
 	CompleteOnceWakeSchedule(ctx context.Context, arg CompleteOnceWakeScheduleParams) (int64, error)
+	// ---- Branch 6 (plan 2.3b): durable priority interrupt intents -------------
+	// The intent row IS the aggregate web_queue_items row: it is inserted
+	// directly into the nonrunnable 'leased' hold (no dispatcher ever promotes
+	// a leased row), carrying the plan-2.3a opaque target token in a dedicated
+	// payload marker (webQueueInterrupt). The referenced items are reserved in
+	// the SAME transaction via the same pending -> leased freeze CAS as Phase P
+	// (plan 2.2), their reservation identity being the intent row's id with
+	// attempt_fence 0 -- a reservation, never a promoted execution (no pump
+	// row is ever written for it). Only a CONFIRMED exact-token cancel makes
+	// the intent runnable; every other path releases or settles without ever
+	// auto-running it (plan 2.3b step 3).
+	// Only a confirmed exact-token cancel runs the priority job (plan 2.3b
+	// step 2): the intent leaves the nonrunnable hold as ordinary pending
+	// work (the dispatcher's next admission), its payload rewritten WITHOUT
+	// the intent marker so the promoted content is exactly the user's fold.
+	ConfirmWebQueueInterruptIntent(ctx context.Context, arg ConfirmWebQueueInterruptIntentParams) (int64, error)
 	ConsumeBatchAnswer(ctx context.Context, arg ConsumeBatchAnswerParams) (int64, error)
 	CountActiveWakeSchedulesForOwner(ctx context.Context, ownerSessionID string) (int64, error)
 	CountBatchAdoptCursorPairNodes(ctx context.Context, arg CountBatchAdoptCursorPairNodesParams) (int64, error)
@@ -231,6 +264,9 @@ type Querier interface {
 	// Lifetime accepted mutations: only accepted changes persist receipts
 	// (plan 1.1), so the receipt count is the accepted-mutation count.
 	CountWebQueueMutationReceipts(ctx context.Context, sessionID string) (int64, error)
+	// Occupied pending slots (plan 4.1): pending rows, rows an interrupt holds
+	// reserved (fence 0, they return on expiry), and a draft-only intent, which
+	// becomes pending on confirm.
 	CountWebQueuePendingItems(ctx context.Context, sessionID string) (int64, error)
 	CountWebQueueStagedBytes(ctx context.Context, sessionID string) (int64, error)
 	CreateBatchAdoptParkCursorIfAbsent(ctx context.Context, arg CreateBatchAdoptParkCursorIfAbsentParams) (int64, error)
@@ -376,9 +412,19 @@ type Querier interface {
 	// guarded on the attempt fence: 0 rows means a racing unfreeze or another
 	// owner moved the rows first and this caller changes nothing.
 	FailWebQueueExecutionPreMarker(ctx context.Context, arg FailWebQueueExecutionPreMarkerParams) (int64, error)
+	// Signal-window crash reconciliation (plan 2.3b step 3): the cancel
+	// outcome is unknown, so the reserved items settle uncertain -- never
+	// auto-run, never auto-retried; only queue_retry (a fresh identity) may
+	// act on them.
+	FailWebQueueReservedItems(ctx context.Context, arg FailWebQueueReservedItemsParams) (int64, error)
 	// loop: max_runs reached or until_at crossed -> done instead of advancing.
 	// Same lease-keyed CAS as CompleteOnceWakeSchedule.
 	FinishLoopWakeSchedule(ctx context.Context, arg FinishLoopWakeScheduleParams) (int64, error)
+	// Confirmed cancel: the reserved refs take the DECLARED canceled state
+	// (plan 1.1 -- no new state is introduced) and their reservation identity
+	// retires with the confirmation (plan 3.1: a stale reservation can never
+	// re-enter a later execution).
+	FoldWebQueueReservedItems(ctx context.Context, arg FoldWebQueueReservedItemsParams) (int64, error)
 	ForwardBatchEffectDecision(ctx context.Context, arg ForwardBatchEffectDecisionParams) (int64, error)
 	GetAsyncHostRow(ctx context.Context, id string) (AsyncHost, error)
 	GetBatchAdoptParkCursor(ctx context.Context, arg GetBatchAdoptParkCursorParams) (BatchAdoptParkCursor, error)
@@ -773,6 +819,13 @@ type Querier interface {
 	// deterministic newest-first total order.
 	ListUserMessagesBySession(ctx context.Context, sessionID string) ([]Message, error)
 	ListWakeSchedulesForOwner(ctx context.Context, ownerSessionID string) ([]WakeSchedule, error)
+	// Candidates for the signal-window reconciliation (plan 2.3b step 3):
+	// leased intent rows whose reservation deadline (their untouched
+	// updated_at, armed at insert and re-armed by every live claim) has
+	// passed -- i.e. intents no live sender can still be signaling. The read
+	// is advisory; the reconciliation claim itself is the guarded
+	// AbandonWebQueueInterruptIntent write inside its own transaction.
+	ListWebQueueAbandonedIntents(ctx context.Context, arg ListWebQueueAbandonedIntentsParams) ([]WebQueueItem, error)
 	// One actionable (non-done) snapshot page at a stable revision, oldest
 	// first; the caller pins (epoch, revision) across pages (plan 4.5).
 	ListWebQueueActionablePage(ctx context.Context, arg ListWebQueueActionablePageParams) ([]WebQueueItem, error)
@@ -780,6 +833,11 @@ type Querier interface {
 	ListWebQueueDonePage(ctx context.Context, arg ListWebQueueDonePageParams) ([]WebQueueItem, error)
 	// The frozen item set of one execution, dispatch order (plan 4.4).
 	ListWebQueueExecutionItems(ctx context.Context, arg ListWebQueueExecutionItemsParams) ([]WebQueueItem, error)
+	// Branch 6 (plan 2.3b step 4): the oldest CONFIRMED priority intent --
+	// marked durably in its payload (exact JSON field, never a substring
+	// of user content) so the priority survives restarts -- is admitted
+	// ALONE, ahead of any normal pending prefix.
+	ListWebQueuePriorityItem(ctx context.Context, sessionID string) ([]WebQueueItem, error)
 	// Snapshot summary: row counts by state.
 	ListWebQueueStateCounts(ctx context.Context, sessionID string) ([]ListWebQueueStateCountsRow, error)
 	// Restart reconciliation input (plan 3.2): every leased (promoted, phase P)
@@ -911,6 +969,11 @@ type Querier interface {
 	// SetAsyncJobsWakeZeroPendingForOwners.
 	SetSessionNoticesWakeZeroPendingForOwners(ctx context.Context, arg SetSessionNoticesWakeZeroPendingForOwnersParams) (int64, error)
 	SetSummaryMessageCreatedAt(ctx context.Context, arg SetSummaryMessageCreatedAtParams) (int64, error)
+	// Receipt projection by item (plan 1.1): an interrupt receipt settles
+	// from accepted to its confirmed (dispatched) / expired / uncertain
+	// outcome. Only accepted receipts move -- a settled receipt is never
+	// rewritten.
+	SetWebQueueOpsOutcomeForItem(ctx context.Context, arg SetWebQueueOpsOutcomeForItemParams) (int64, error)
 	// Notices half of SettleAsyncJobReactedFailedForSnapshotRow (doc sec.3.4,
 	// R2A-5): closes debt on ONE snapshot row after K=3 failed passes, under the
 	// same still-the-row-the-snapshot-saw guard. reacted_failed distinguishes this

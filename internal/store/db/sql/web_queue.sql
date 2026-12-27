@@ -90,8 +90,17 @@ WHERE session_id = ?
 GROUP BY state;
 
 -- name: CountWebQueuePendingItems :one
-SELECT COUNT(*) FROM web_queue_items
-WHERE session_id = ? AND state = 'pending';
+-- Occupied pending slots (plan 4.1): pending rows, rows an interrupt holds
+-- reserved (fence 0, they return on expiry), and a draft-only intent, which
+-- becomes pending on confirm.
+SELECT COUNT(*) FROM web_queue_items AS i
+WHERE i.session_id = ? AND (i.state = 'pending'
+    OR (i.state = 'leased' AND i.attempt_fence = 0)
+    OR (i.state = 'leased' AND i.execution_id IS NULL
+        AND json_extract(i.payload_json, '$.webQueueInterrupt') IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM web_queue_items AS r
+            WHERE r.session_id = i.session_id AND r.execution_id = i.id
+                AND r.state = 'leased')));
 
 -- name: CountWebQueueCanceledItems :one
 -- Deletion credits: one granted per removed pending item (plan 1.1).
@@ -181,3 +190,117 @@ WHERE web_queue_blobs.session_id = ? AND web_queue_blobs.state = 'committed'
 -- of reading as an empty queue.
 SELECT 1 FROM sessions
 WHERE id = ?;
+
+-- ---- Branch 6 (plan 2.3b): durable priority interrupt intents -------------
+-- The intent row IS the aggregate web_queue_items row: it is inserted
+-- directly into the nonrunnable 'leased' hold (no dispatcher ever promotes
+-- a leased row), carrying the plan-2.3a opaque target token in a dedicated
+-- payload marker (webQueueInterrupt). The referenced items are reserved in
+-- the SAME transaction via the same pending -> leased freeze CAS as Phase P
+-- (plan 2.2), their reservation identity being the intent row's id with
+-- attempt_fence 0 -- a reservation, never a promoted execution (no pump
+-- row is ever written for it). Only a CONFIRMED exact-token cancel makes
+-- the intent runnable; every other path releases or settles without ever
+-- auto-running it (plan 2.3b step 3).
+
+-- name: ConfirmWebQueueInterruptIntent :execrows
+-- Only a confirmed exact-token cancel runs the priority job (plan 2.3b
+-- step 2): the intent leaves the nonrunnable hold as ordinary pending
+-- work (the dispatcher's next admission), its payload rewritten WITHOUT
+-- the intent marker so the promoted content is exactly the user's fold.
+UPDATE web_queue_items
+SET state = 'pending', payload_json = ?, revision = revision + 1,
+    updated_at = ?
+WHERE session_id = ? AND id = ? AND state = 'leased';
+
+-- name: CancelWebQueueInterruptIntent :execrows
+-- Expired / reconciled intent: it never auto-runs (plan 2.3b step 3), so
+-- it leaves the hold as canceled history carrying the typed reason.
+UPDATE web_queue_items
+SET state = 'canceled', last_error = ?, revision = revision + 1,
+    updated_at = ?
+WHERE session_id = ? AND id = ? AND state = 'leased';
+
+-- name: FoldWebQueueReservedItems :execrows
+-- Confirmed cancel: the reserved refs take the DECLARED canceled state
+-- (plan 1.1 -- no new state is introduced) and their reservation identity
+-- retires with the confirmation (plan 3.1: a stale reservation can never
+-- re-enter a later execution).
+UPDATE web_queue_items
+SET state = 'canceled', execution_id = NULL, attempt_fence = NULL,
+    revision = revision + 1, updated_at = ?
+WHERE session_id = ? AND execution_id = ? AND attempt_fence = ?
+  AND state = 'leased';
+
+-- name: FailWebQueueReservedItems :execrows
+-- Signal-window crash reconciliation (plan 2.3b step 3): the cancel
+-- outcome is unknown, so the reserved items settle uncertain -- never
+-- auto-run, never auto-retried; only queue_retry (a fresh identity) may
+-- act on them.
+UPDATE web_queue_items
+SET state = 'uncertain', execution_outcome = 'uncertain', last_error = ?,
+    execution_id = NULL, attempt_fence = NULL, revision = revision + 1,
+    updated_at = ?
+WHERE session_id = ? AND execution_id = ? AND attempt_fence = ?
+  AND state = 'leased';
+
+-- name: ListWebQueueAbandonedIntents :many
+-- Candidates for the signal-window reconciliation (plan 2.3b step 3):
+-- leased intent rows whose reservation deadline (their untouched
+-- updated_at, armed at insert and re-armed by every live claim) has
+-- passed -- i.e. intents no live sender can still be signaling. The read
+-- is advisory; the reconciliation claim itself is the guarded
+-- AbandonWebQueueInterruptIntent write inside its own transaction.
+SELECT * FROM web_queue_items
+WHERE session_id = ? AND state = 'leased' AND execution_id IS NULL
+  AND attempt_fence IS NULL
+  AND json_extract(payload_json, '$.webQueueInterrupt') IS NOT NULL
+  AND updated_at <= sqlc.arg(deadline);
+
+-- name: ClaimWebQueueInterruptIntent :execrows
+-- The sender's claim BEFORE its cancel callback (plan 2.3b step 2): one
+-- guarded write re-arms the reservation deadline and bumps the revision,
+-- so a concurrent cross-process reconciler (whose claim predicate reads
+-- the same row under the single writer) can neither claim nor abandon the
+-- intent while the signal settles. 0 rows = the intent is already gone.
+UPDATE web_queue_items
+SET updated_at = ?
+WHERE session_id = ? AND id = ?
+  AND state = 'leased' AND execution_id IS NULL AND attempt_fence IS NULL
+  AND json_extract(payload_json, '$.webQueueInterrupt') IS NOT NULL;
+
+-- name: AbandonWebQueueInterruptIntent :execrows
+-- The reconciler's claim (plan 2.3b step 3): a guarded write that wins
+-- ONLY against an expired, unconfirmed, unpromoted intent (exact marker
+-- field, NULL execution identity, deadline passed). The aggregate becomes
+-- a retryable UNCERTAIN item -- the interrupt marker is stripped from its
+-- payload (queue_retry copies payload_json verbatim) while the draft text
+-- and attachment descriptors stay, keeping their committed blobs alive
+-- through GC. 0 rows = a live sender claimed/confirmed/expired first.
+UPDATE web_queue_items
+SET state = 'uncertain', execution_outcome = 'uncertain', last_error = ?,
+    payload_json = ?, revision = revision + 1, updated_at = ?
+WHERE session_id = ? AND id = ?
+  AND state = 'leased' AND execution_id IS NULL AND attempt_fence IS NULL
+  AND json_extract(payload_json, '$.webQueueInterrupt') IS NOT NULL
+  AND updated_at <= sqlc.arg(deadline);
+
+-- name: SetWebQueueOpsOutcomeForItem :execrows
+-- Receipt projection by item (plan 1.1): an interrupt receipt settles
+-- from accepted to its confirmed (dispatched) / expired / uncertain
+-- outcome. Only accepted receipts move -- a settled receipt is never
+-- rewritten.
+UPDATE web_queue_ops
+SET outcome = ?, settled_at = ?
+WHERE session_id = ? AND item_id = ? AND outcome = 'accepted';
+
+-- name: ListWebQueuePriorityItem :many
+-- Branch 6 (plan 2.3b step 4): the oldest CONFIRMED priority intent --
+-- marked durably in its payload (exact JSON field, never a substring
+-- of user content) so the priority survives restarts -- is admitted
+-- ALONE, ahead of any normal pending prefix.
+SELECT * FROM web_queue_items
+WHERE session_id = ? AND state = 'pending'
+  AND json_extract(payload_json, '$.webQueuePriority') = 1
+ORDER BY seq ASC
+LIMIT 1;

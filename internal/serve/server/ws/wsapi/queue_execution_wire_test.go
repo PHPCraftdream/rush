@@ -588,3 +588,295 @@ func TestQueueWireLegacyBusyMailboxHoldsWebQueueCount(t *testing.T) {
 	require.Equal(t, int32(1), webSeen.Load(), "exactly one web request after the mailbox freed")
 	require.Equal(t, int32(2), calls.Load(), "one legacy request plus one web request, nothing else")
 }
+
+// queueActiveStatePayload is the interrupt tests' authorized queue_state
+// mirror (plan 2.3a): branch 6 serves the opaque activeTarget token only
+// inside an authorized snapshot.
+type queueActiveStatePayload struct {
+	SessionID     string `json:"sessionID"`
+	QueueProtocol int    `json:"queueProtocol"`
+	Capabilities  struct {
+		CapNormal bool `json:"capNormal"`
+		CapActive bool `json:"capActive"`
+	} `json:"capabilities"`
+	ActiveTarget string `json:"activeTarget"`
+}
+
+// TestQueueWireInterruptEndToEnd is branch 6 (plan §5.3, §2.3a/2.3b) on the
+// public-socket fake-provider harness: a LEGACY turn holds the mailbox (its
+// provider request parked on a deterministic gate), the test negotiates v1
+// on a second real socket, reads the authorized queue_state's activeTarget
+// (the RAM-only full token is never serialized), and sends a DRAFT-ONLY
+// queue_send{mode: interrupt, targetToken} — no enqueue, no pending race.
+// The receipt settles DISPATCHED exactly when the exact-token cancel of the
+// held turn is confirmed; cancellation is proven BEFORE the gate release
+// via the parked request's context Done, then the gate is released, the
+// mailbox frees, the newest prompt runs, and the durable draft item settles
+// done — counted only afterwards, exactly once. The gate release runs via
+// t.Cleanup registered after the fixture's server-Close registrations, so
+// LIFO unblocks the fake before the server stops.
+// MUTATION (do not run): in internal/serve/server/ws/wsapi/queue.go
+// handleQueueSnapshot change `payload.ActiveTarget, _ = bridge.ActiveTarget(p.SessionID)`
+// to `payload.ActiveTarget, _ = bridge.ActiveTarget("")` (compiles) —
+// no token is ever served, the interrupt is refused instead of settling
+// dispatched, and this test fails.
+func TestQueueWireInterruptEndToEnd(t *testing.T) {
+	var legacySeen, newestSeen atomic.Int32
+	legacyHit := make(chan struct{})
+	legacyCanceled := make(chan struct{})
+	var legacyHitOnce sync.Once
+	legacyRelease := make(chan struct{})
+	f, calls := newQueueExecutionWireFixture(t, func(calls *atomic.Int32) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body) // read the body fully before parking
+			if strings.Contains(string(body), "Generate a concise title") {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, queueExecSSEText("title"))
+				return
+			}
+			calls.Add(1)
+			// The newest turn's history carries the legacy prompt: match the
+			// newest prompt FIRST (the legacy body predates it).
+			switch {
+			case strings.Contains(string(body), "newest interrupt prompt"):
+				newestSeen.Add(1)
+			case strings.Contains(string(body), "held interrupt target"):
+				legacySeen.Add(1)
+				legacyHitOnce.Do(func() { close(legacyHit) })
+				// The exact-token cancel must surface here as request-context
+				// cancellation before the gate is ever released.
+				go func() {
+					<-r.Context().Done()
+					close(legacyCanceled)
+				}()
+				<-legacyRelease
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, queueExecSSEText("queued reply"))
+		}
+	})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(legacyRelease) }) }
+	t.Cleanup(release) // LIFO, registered after the fixture's server-Close cleanups.
+	tok := f.token(t, "intr", []string{"read", "run", "admin"}, "auto", config.APITokenBinding{})
+	legacyConn := dialQueueWire(t, f, tok)
+	webConn := dialQueueWire(t, f, tok)
+
+	// Socket A: the legacy turn parks its provider request in the gate.
+	sendFrame(t, legacyConn, "s1", wire.CmdSendMessage, map[string]any{"sessionID": f.sessionID, "content": "held interrupt target"})
+	go drainFrames(legacyConn)
+	select {
+	case <-legacyHit:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the legacy turn never reached the provider")
+	}
+
+	// Socket B: negotiate v1 and read the authorized snapshot's activeTarget.
+	sendFrame(t, webConn, "p1", wire.CmdQueueSnapshot, map[string]any{"sessionID": f.sessionID, "queueProtocol": 1})
+	var st queueActiveStatePayload
+	payloadOf(t, waitFor(t, webConn, "p1", wire.EventQueueState), &st)
+	require.True(t, st.Capabilities.CapNormal)
+	require.True(t, st.Capabilities.CapActive, "branch 6 advertises capActive")
+	require.NotEmpty(t, st.ActiveTarget, "an authorized queue_state must serve the activeTarget token")
+
+	// DRAFT-ONLY interrupt: the draft is the newest prompt; no itemRefs, no
+	// pending item to race.
+	sendFrame(t, webConn, "send1", wire.CmdQueueSend, map[string]any{
+		"sessionID": f.sessionID, "clientOpId": "op-intr-2", "mode": "interrupt",
+		"targetToken": st.ActiveTarget,
+		"draft":       map[string]any{"content": "newest interrupt prompt"},
+	})
+	var r queueReceiptPayload
+	payloadOf(t, waitFor(t, webConn, "send1", wire.EventQueueReceipt), &r)
+	require.Equal(t, "dispatched", r.Outcome, "the confirmed interrupt settles its receipt dispatched")
+	go drainFrames(webConn)
+
+	// Prove the held turn was cancelled BEFORE releasing the fake: the
+	// exact-token cancel must reach the parked request's context.
+	select {
+	case <-legacyCanceled:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the interrupt never cancelled the held legacy request")
+	}
+
+	// Release: the mailbox frees, the newest prompt runs, the durable draft
+	// item settles done.
+	release()
+	settleDeadline := time.Now().Add(45 * time.Second)
+	for {
+		var done int
+		require.NoError(t, f.app.DB().QueryRowContext(t.Context(),
+			`SELECT COUNT(*) FROM web_queue_items WHERE session_id = ? AND state = 'done' AND execution_outcome = 'done' AND payload_json LIKE '%newest interrupt prompt%'`,
+			f.sessionID).Scan(&done))
+		if done >= 1 && newestSeen.Load() >= 1 {
+			break
+		}
+		if time.Now().After(settleDeadline) {
+			t.Fatalf("interrupt draft did not settle: done=%d legacySeen=%d newestSeen=%d calls=%d",
+				done, legacySeen.Load(), newestSeen.Load(), calls.Load())
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	require.Equal(t, int32(1), legacySeen.Load())
+	require.Equal(t, int32(1), newestSeen.Load(), "exactly one execution of the newest prompt — never a duplicate Replacement")
+	require.Equal(t, int32(2), calls.Load(), "one held legacy request plus one newest-prompt request, nothing else")
+}
+
+// TestQueueWireStaleTokenInterruptSparesNewerGeneration is the plan-2.3a/2.3b
+// stale routing end to end over the public WS: an idle mailbox serves no
+// token, a held first generation serves its token, release returns the
+// session to a REAL idle (token gone), a held second generation serves a
+// different token — and an interrupt presenting the PREVIOUS generation's
+// once-valid token routes handler → store intent → bridge exact CAS →
+// expired{generation_gone}: no pending/runnable work, the intent row
+// canceled with that reason, the newer token still served, the held newer
+// turn never cancelled. Stale is proven by generation advance only — no
+// classifier, no direct store Expire call.
+// MUTATION (do not run): in internal/serve/server/ws/wsapi/queue.go
+// queueSendInterrupt change `if outcome == queuewire.InterruptConfirmed {`
+// to `if true {` (compiles) — the stale token settles dispatched instead of
+// expired{generation_gone} and this test fails.
+func TestQueueWireStaleTokenInterruptSparesNewerGeneration(t *testing.T) {
+	var seen atomic.Int32
+	hitA, hitB := make(chan struct{}), make(chan struct{})
+	doneB := make(chan struct{})
+	var doneBOnce sync.Once
+	var bCanceled atomic.Bool
+	var hitAOnce, hitBOnce sync.Once
+	gateA, gateB := make(chan struct{}), make(chan struct{})
+	f, calls := newQueueExecutionWireFixture(t, func(calls *atomic.Int32) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			if strings.Contains(string(body), "Generate a concise title") {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, queueExecSSEText("title"))
+				return
+			}
+			calls.Add(1)
+			switch {
+			case strings.Contains(string(body), "second stale target"):
+				seen.Add(1)
+				hitBOnce.Do(func() { close(hitB) })
+				<-gateB
+				bCanceled.Store(r.Context().Err() != nil)
+			case strings.Contains(string(body), "first stale target"):
+				seen.Add(1)
+				hitAOnce.Do(func() { close(hitA) })
+				<-gateA
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, queueExecSSEText("queued reply"))
+			if strings.Contains(string(body), "second stale target") {
+				doneBOnce.Do(func() { close(doneB) })
+			}
+		}
+	})
+	var onceA, onceB sync.Once
+	releaseA := func() { onceA.Do(func() { close(gateA) }) }
+	releaseB := func() { onceB.Do(func() { close(gateB) }) }
+	// LIFO: both run before the fixture's server-Close cleanups.
+	t.Cleanup(releaseA)
+	t.Cleanup(releaseB)
+	tok := f.token(t, "stale", []string{"read", "run", "admin"}, "auto", config.APITokenBinding{})
+	conn := dialQueueWire(t, f, tok)
+	// The legacy sends go over their own socket: one reader per connection.
+	legacy := dialQueueWire(t, f, tok)
+
+	// REAL idle: the negotiated snapshot of an idle mailbox serves no token.
+	sendFrame(t, conn, "p1", wire.CmdQueueSnapshot, map[string]any{"sessionID": f.sessionID, "queueProtocol": 1})
+	var idle queueActiveStatePayload
+	payloadOf(t, waitFor(t, conn, "p1", wire.EventQueueState), &idle)
+	require.True(t, idle.Capabilities.CapActive)
+	require.Empty(t, idle.ActiveTarget, "an idle mailbox must serve no token")
+
+	// Generation one: a legacy turn parks on gateA; the snapshot serves its token.
+	sendFrame(t, legacy, "sA", wire.CmdSendMessage, map[string]any{"sessionID": f.sessionID, "content": "first stale target"})
+	go drainFrames(legacy)
+	select {
+	case <-hitA:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the first generation never reached the provider")
+	}
+	sendFrame(t, conn, "snapA", wire.CmdQueueSnapshot, map[string]any{"sessionID": f.sessionID})
+	var stA queueActiveStatePayload
+	payloadOf(t, waitFor(t, conn, "snapA", wire.EventQueueState), &stA)
+	require.NotEmpty(t, stA.ActiveTarget)
+	tokA := stA.ActiveTarget
+
+	// Release generation one and wait for a REAL idle: the poll reads the
+	// wire state, no sleeps-driven assertions.
+	releaseA()
+	idleDeadline := time.Now().Add(30 * time.Second)
+	for {
+		sendFrame(t, conn, "snapIdle", wire.CmdQueueSnapshot, map[string]any{"sessionID": f.sessionID})
+		var stI queueActiveStatePayload
+		payloadOf(t, waitFor(t, conn, "snapIdle", wire.EventQueueState), &stI)
+		if stI.ActiveTarget == "" {
+			break
+		}
+		if time.Now().After(idleDeadline) {
+			t.Fatal("the mailbox never returned to idle after generation one")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	// An interrupt on the REAL idle session is expired, never an enqueue.
+	sendFrame(t, conn, "sendIdle", wire.CmdQueueSend, map[string]any{
+		"sessionID": f.sessionID, "clientOpId": "op-intr-idle", "mode": "interrupt",
+		"targetToken": tokA,
+		"draft":       map[string]any{"content": "idle interrupt draft"},
+	})
+	var idleReceipt queueReceiptPayload
+	payloadOf(t, waitFor(t, conn, "sendIdle", wire.EventQueueReceipt), &idleReceipt)
+	require.Equal(t, "expired", idleReceipt.Outcome)
+
+	// Generation two: another legacy turn parks on gateB and serves a
+	// different token — the stale proof is the previous one.
+	sendFrame(t, legacy, "sB", wire.CmdSendMessage, map[string]any{"sessionID": f.sessionID, "content": "second stale target"})
+	select {
+	case <-hitB:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the second generation never reached the provider")
+	}
+	sendFrame(t, conn, "snapB", wire.CmdQueueSnapshot, map[string]any{"sessionID": f.sessionID})
+	var stB queueActiveStatePayload
+	payloadOf(t, waitFor(t, conn, "snapB", wire.EventQueueState), &stB)
+	require.NotEmpty(t, stB.ActiveTarget)
+	require.NotEqual(t, tokA, stB.ActiveTarget, "the newer generation must rotate the token")
+
+	// Interrupt with the PREVIOUS generation's token: the exact CAS is
+	// deterministically stale BEFORE any signal.
+	sendFrame(t, conn, "sendStale", wire.CmdQueueSend, map[string]any{
+		"sessionID": f.sessionID, "clientOpId": "op-intr-stale", "mode": "interrupt",
+		"targetToken": tokA,
+		"draft":       map[string]any{"content": "stale interrupt draft"},
+	})
+	var r queueReceiptPayload
+	payloadOf(t, waitFor(t, conn, "sendStale", wire.EventQueueReceipt), &r)
+	require.Equal(t, "expired", r.Outcome)
+	require.Equal(t, "generation_gone", r.Error)
+	var runnable, canceled int
+	require.NoError(t, f.app.DB().QueryRowContext(t.Context(),
+		`SELECT COUNT(*) FROM web_queue_items WHERE session_id = ? AND state IN ('pending','leased')`,
+		f.sessionID).Scan(&runnable))
+	require.NoError(t, f.app.DB().QueryRowContext(t.Context(),
+		`SELECT COUNT(*) FROM web_queue_items WHERE session_id = ? AND state = 'canceled' AND last_error = 'generation_gone'`,
+		f.sessionID).Scan(&canceled))
+	require.Equal(t, 0, runnable, "a stale interrupt must leave no pending or leased work")
+	require.Equal(t, 2, canceled, "the idle and the stale intents are canceled with generation_gone")
+	sendFrame(t, conn, "snapB2", wire.CmdQueueSnapshot, map[string]any{"sessionID": f.sessionID})
+	var stB2 queueActiveStatePayload
+	payloadOf(t, waitFor(t, conn, "snapB2", wire.EventQueueState), &stB2)
+	require.Equal(t, stB.ActiveTarget, stB2.ActiveTarget, "the stale interrupt must not invalidate the newer generation")
+
+	// Release generation two: it completes NORMALLY, context never cancelled.
+	releaseB()
+	select {
+	case <-doneB:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the held newer generation never completed after release")
+	}
+	require.False(t, bCanceled.Load(), "the stale interrupt cancelled the held newer generation")
+	require.Equal(t, int32(2), seen.Load(), "two provider turns, the stale draft never executed")
+	require.Equal(t, int32(2), calls.Load())
+}

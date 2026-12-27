@@ -30,6 +30,8 @@ func (mb *Mailbox) Submit(call agentcall.SessionAgentCall, dispatcherCancel cont
 		mb.Epoch++
 		copy := call
 		mb.CurrentCall = &copy
+		// idle→owned (plan 2.3a): the first token of this era publishes here.
+		mb.fireTokenHook(mb.CurrentCall, true)
 		return true, mb.Epoch // caller (Run) becomes the new owner, runs call itself
 	}
 	// mb.State == MbOwned OR mb.State == MbReleasing both land here (#296/
@@ -271,6 +273,8 @@ func (mb *Mailbox) DrainOrReleaseFinal(
 			mb.Replacement = nil
 			next.ReplacementHandoff = true
 			mb.Current.Cancel = nil
+			// Inter-turn nil-cancel window (plan 2.3a invalidation).
+			mb.fireTokenHook(nil, false)
 			mb.Mu.Unlock()
 			return next, true, nil, nil
 		}
@@ -293,6 +297,9 @@ func (mb *Mailbox) DrainOrReleaseFinal(
 			// loop's own re-arm, still valid for the caller's own remaining
 			// lifetime — nothing to reset.
 			mb.Current.Cancel = nil
+			// Inter-turn nil-cancel window (plan 2.3a invalidation): nothing
+			// live to interrupt until the next BeginGeneration re-arms.
+			mb.fireTokenHook(nil, false)
 			mb.Mu.Unlock()
 			return next, true, nil, nil // caller runs another turn; state stays MbOwned, lock stays held
 		}
@@ -321,6 +328,9 @@ func (mb *Mailbox) DrainOrReleaseFinal(
 	mb.Current.Cancel = nil
 	mb.DispatcherCancel = nil
 	mb.State = MbReleasing
+	// Entering MbReleasing (plan 2.3a invalidation): no live generation
+	// survives into release — invalidate immediately, not at finalize.
+	mb.fireTokenHook(nil, false)
 	mb.Mu.Unlock()
 
 	// release() runs with NO mailbox lock held. A panic is recovered into an
@@ -493,6 +503,9 @@ func (mb *Mailbox) BeginRelease(Epoch uint64) bool {
 	mb.Current.Cancel = nil
 	mb.DispatcherCancel = nil
 	mb.State = MbReleasing
+	// Release (plan 2.3a invalidation): nothing live survives into
+	// MbReleasing — no token may aim at this mailbox anymore.
+	mb.fireTokenHook(nil, false)
 	return true
 }
 

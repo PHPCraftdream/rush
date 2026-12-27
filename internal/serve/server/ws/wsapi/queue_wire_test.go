@@ -234,10 +234,7 @@ func readFrame(t *testing.T, conn *websocket.Conn) (wire.WSMessage, bool) {
 func waitFor(t *testing.T, conn *websocket.Conn, wantID, wantType string) wire.WSMessage {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
-	for i := 0; i < 15; i++ {
-		if time.Now().After(deadline) {
-			break
-		}
+	for !time.Now().After(deadline) {
 		msg, ok := readFrame(t, conn)
 		require.True(t, ok, "read frame: connection closed or timed out waiting for %s/%s", wantID, wantType)
 		if msg.Type != wantType || (wantID != "" && msg.ID != wantID) {
@@ -336,7 +333,7 @@ func TestQueueWireHandshakeOverLiveGate(t *testing.T) {
 	require.Equal(t, f.sessionID, st.SessionID)
 	require.Equal(t, 1, st.QueueProtocol)
 	require.True(t, st.Capabilities.CapNormal)
-	require.False(t, st.Capabilities.CapActive)
+	require.True(t, st.Capabilities.CapActive)
 	require.Empty(t, st.Items)
 	require.Equal(t, int64(0), st.QueueRevision)
 

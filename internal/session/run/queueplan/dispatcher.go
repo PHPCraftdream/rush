@@ -112,6 +112,9 @@ type Promotion struct {
 	AttemptFence int64
 	ItemIDs      []string
 	Joined       string
+	// Priority: the prefix was a single confirmed interrupt intent
+	// (branch 6, plan 2.3b step 4).
+	Priority bool
 }
 
 // Promote freezes the ready prefix of one session into one execution
@@ -140,40 +143,55 @@ func (d *Dispatcher) Promote(ctx context.Context, sessionID string) (Promotion, 
 	defer tx.Rollback() //nolint:errcheck
 	q := db.New(tx)
 
-	// Ready prefix: pending rows in seq order; a leased/executing row stops
-	// the scan -- the prefix shortens at that item and the rest stay pending
-	// (plan 2.2); failed/uncertain/canceled rows are skipped, eligible rows
-	// only (plan 4.3/8). The scan pages through every actionable row, so a
-	// backlog of terminal rows never strands a pending item behind it.
+	// Branch 6 (plan 2.3b step 4): the oldest confirmed priority intent
+	// (the durable webQueuePriority marker survives restarts) is admitted
+	// ALONE, ahead of any normal pending prefix — next-durable-admission
+	// priority, no invisible preemption of an already-admitted call.
+	priorityRows, err := q.ListWebQueuePriorityItem(ctx, sessionID)
+	if err != nil {
+		return Promotion{}, false, err
+	}
+	priority := len(priorityRows) > 0
 	var prefix []db.WebQueueItem
-	after := int64(0)
-	for {
-		rows, err := q.ListWebQueueActionablePage(ctx, db.ListWebQueueActionablePageParams{
-			SessionID: sessionID,
-			AfterSeq:  after,
-			RowLimit:  promotionScanRows,
-		})
-		if err != nil {
-			return Promotion{}, false, err
-		}
-		if len(rows) == 0 {
-			break
-		}
-		stopped := false
-	page:
-		for _, row := range rows {
-			switch row.State {
-			case StatePending:
-				prefix = append(prefix, row)
-			case StateLeased, StateExecuting:
-				stopped = true
-				break page
+	if priority {
+		prefix = append(prefix, priorityRows[0])
+	}
+	// Normal ready prefix: pending rows in seq order; a leased/executing
+	// row stops the scan -- the prefix shortens at that item and the rest
+	// stay pending (plan 2.2); failed/uncertain/canceled rows are skipped,
+	// eligible rows only (plan 4.3/8). The scan pages through every
+	// actionable row, so a backlog of terminal rows never strands a
+	// pending item behind it.
+	if !priority {
+		after := int64(0)
+		for {
+			rows, err := q.ListWebQueueActionablePage(ctx, db.ListWebQueueActionablePageParams{
+				SessionID: sessionID,
+				AfterSeq:  after,
+				RowLimit:  promotionScanRows,
+			})
+			if err != nil {
+				return Promotion{}, false, err
 			}
+			if len(rows) == 0 {
+				break
+			}
+			stopped := false
+		page:
+			for _, row := range rows {
+				switch row.State {
+				case StatePending:
+					prefix = append(prefix, row)
+				case StateLeased, StateExecuting:
+					stopped = true
+					break page
+				}
+			}
+			if stopped || len(rows) < promotionScanRows {
+				break
+			}
+			after = rows[len(rows)-1].Seq
 		}
-		if stopped || len(rows) < promotionScanRows {
-			break
-		}
-		after = rows[len(rows)-1].Seq
 	}
 	if len(prefix) == 0 {
 		return Promotion{}, false, nil
@@ -250,6 +268,7 @@ func (d *Dispatcher) Promote(ctx context.Context, sessionID string) (Promotion, 
 		AttemptFence: fence,
 		ItemIDs:      ids,
 		Joined:       joined,
+		Priority:     priority,
 	}, true, nil
 }
 
