@@ -20,7 +20,7 @@ Lock listings are read-only by default. Heartbeat age alone does not prove death
 
 ## Per-tree session store
 
-`options.store.layout` is `single` by default. With `per_tree`, each new top-level session and its sub-agents keep their data (messages, batch work, questions, wake timers, queued runs) in a database of their own under `trees/` in the data directory. Existing sessions are not migrated and stay in the shared store; both kinds are listed, continued and managed by the same commands.
+`options.store.layout` is `per_tree` by default; `single` keeps one store. With `per_tree`, each new top-level session and its sub-agents keep their data (messages, batch work, questions, wake timers, queued runs) in a database of their own under `trees/` in the data directory. Existing sessions are not migrated and stay in the shared store; both kinds are listed, continued and managed by the same commands.
 
 This cannot be undone for a data directory: once the first tree holds data, older rush builds refuse to open that directory, and setting the layout back to `single` only keeps new sessions in the shared store. Stop every rush process that uses the data directory before the first tree is created: the barrier is checked only when a process opens the store, so an older one that is already running keeps working and does not see the trees. Do not run a build without tree summaries against the same directory, even one that can open it: its writes would leave the listed data out of date.
 

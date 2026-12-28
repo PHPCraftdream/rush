@@ -234,3 +234,22 @@ func TestIndexOnlyTreeStaysShared(t *testing.T) {
 		require.Zero(t, count(`SELECT COUNT(*) FROM messages`))
 	})
 }
+
+// A configuration without options.store.layout puts a new session in its own
+// tree. Fails if EffectiveLayout answers "single" for an unset layout.
+func TestRunWithoutLayoutOptionUsesTreeStore(t *testing.T) {
+	f := newFixture(t)
+	path := filepath.Join(f.cwd, "rush.json")
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	const option = `"store":{"layout":"per_tree"},`
+	require.Contains(t, string(raw), option)
+	require.NoError(t, os.WriteFile(path, []byte(strings.Replace(string(raw), option, "", 1)), 0o600))
+
+	f.run(t, "plain", "hello")
+
+	f.inTree(t, "plain", func(count func(string) int) {
+		require.Equal(t, 1, count(`SELECT COUNT(*) FROM sessions WHERE id = 'plain'`))
+	})
+	f.requireNothingShared(t)
+}
