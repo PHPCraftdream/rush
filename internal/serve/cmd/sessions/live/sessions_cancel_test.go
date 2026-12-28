@@ -16,8 +16,10 @@ import (
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
 	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 )
@@ -72,7 +74,8 @@ func runCancel(t *testing.T, dataDir string, all bool, args ...string) (stderr s
 
 func claimLiveOwnJob(t *testing.T, a *app.App, owner, toolCallID string) {
 	t.Helper()
-	host, batches := cmdtest.BatchSeedHost(t, a)
+	host, _ := cmdtest.BatchSeedHost(t, a)
+	batches := cmdtest.OwnerBatchStore(t, a, owner)
 	_, err := batches.Reserve(context.Background(), session.BatchReservation{
 		Owner: owner, Host: host, RunnerID: "claim-own-job-runner",
 		ToolCallID: toolCallID, InputHash: "hash-" + toolCallID, Sequence: 1,
@@ -85,6 +88,16 @@ func claimLiveOwnJob(t *testing.T, a *app.App, owner, toolCallID string) {
 		}}}},
 	})
 	require.NoError(t, err)
+}
+
+func routedSessionDBForTest(t *testing.T, dataDir string, conn *sql.DB, sessionID string) (*sql.DB, func()) {
+	t.Helper()
+	trees := treestore.OpenForLayout(context.Background(), dataDir, "per_tree")
+	t.Cleanup(func() { _ = trees.Close() })
+	store := session.NewBatchStore(conn).Routed(routed.Trees{Store: trees})
+	writer, release, err := store.OwnerWriter(context.Background(), sessionID, conn)
+	require.NoError(t, err)
+	return writer, release
 }
 
 // Revert-check: flagging every listed session again (dropping the live-work
@@ -108,6 +121,7 @@ func TestSessionsCancelAll_FlagsOnlySessionsWithLiveWork(t *testing.T) {
 	driverHost := sessionhosts.NewHostStore(a.DB(), dataDir, os.Getpid(), "cancel-driver-fixture")
 	driverHostID, err := driverHost.EnsureHost(ctx)
 	require.NoError(t, err)
+	driverHost.RouteSessions(cmdtest.RoutedBatchStore(a).TreeWriter)
 	require.NoError(t, driverHost.ClaimSessionDriver(ctx, driven))
 	// A12 pattern: pin the host lock and keep the driver marker. The pinned
 	// lock file stays open for the process lifetime; release it at test end
@@ -126,8 +140,10 @@ func TestSessionsCancelAll_FlagsOnlySessionsWithLiveWork(t *testing.T) {
 	conn, err := cmdtest.DBConnectForTest(t, dataDir)
 	require.NoError(t, err)
 	flagged := func(id string) bool {
+		w, release := routedSessionDBForTest(t, dataDir, conn, id)
+		defer release()
 		var v int
-		require.NoError(t, conn.QueryRowContext(ctx, `SELECT cancel_requested FROM sessions WHERE id = ?`, id).Scan(&v))
+		require.NoError(t, w.QueryRowContext(ctx, `SELECT cancel_requested FROM sessions WHERE id = ?`, id).Scan(&v))
 		return v != 0
 	}
 	for _, id := range []string{driven, owner, parent, locked} {

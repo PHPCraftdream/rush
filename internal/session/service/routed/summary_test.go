@@ -3,11 +3,14 @@ package routed_test
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
 	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/stretchr/testify/require"
 )
@@ -111,4 +114,50 @@ func TestSummaryIsReadOnlyWhileTheTreeIsUnmarked(t *testing.T) {
 	require.NoError(t, err)
 
 	requireRead("after", 7)
+}
+
+// Another process marks a broken tree only while it fails to open it. Fails if
+// List drops the tree instead of asking for its summary again.
+func TestListKeepsATreeMarkedOnlyDuringAFailedOpen(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	conn, err := db.Connect(ctx, dataDir)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.ReleaseConn(conn)) })
+	open := func() (*treestore.Store, coresession.Service) {
+		tree := treestore.OpenForLayout(ctx, dataDir, "per_tree")
+		require.NotNil(t, tree)
+		t.Cleanup(func() { require.NoError(t, tree.Close()) })
+		base := coresession.NewServiceWithWorkspace(db.New(conn), conn, nil, nil, "", "", true, coresession.WithTreeStore(tree))
+		return tree, routed.Wrap(base, tree)
+	}
+	tree, sessions := open()
+	root, err := sessions.Create(ctx, "calm")
+	require.NoError(t, err)
+	treeID, err := tree.Resolve(ctx, root.ID)
+	require.NoError(t, err)
+	require.NoError(t, tree.Close())
+	files, err := filepath.Glob(filepath.Join(dataDir, "trees", "*", "tree.db"))
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	require.NoError(t, os.WriteFile(files[0], []byte("not a database, whatever opens it"), 0o600))
+
+	registry, err := migrater.OpenWriter(ctx, filepath.Join(dataDir, "trees", "tree_registry.db"))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, registry.Close()) }()
+	_, err = registry.ExecContext(ctx, `INSERT INTO tree_dirty(tree_id, writer_id) VALUES(?, 'other')`, treeID)
+	require.NoError(t, err)
+
+	_, observed := open()
+	listed, err := observed.List(ctx)
+	require.True(t, treestore.IsUnreadable(err), "a mark that stays hides the summary: %v", err)
+	require.Empty(t, listed)
+
+	// The other open ends once this one has marked the tree itself.
+	_, err = registry.ExecContext(ctx, `CREATE TRIGGER other_ends AFTER INSERT ON tree_dirty BEGIN DELETE FROM tree_dirty WHERE writer_id = 'other'; END`)
+	require.NoError(t, err)
+	listed, err = observed.List(ctx)
+	require.NoError(t, err)
+	require.Len(t, listed, 1)
+	require.Equal(t, "calm", listed[0].Title)
 }

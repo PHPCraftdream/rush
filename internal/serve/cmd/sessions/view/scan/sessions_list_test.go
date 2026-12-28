@@ -247,7 +247,8 @@ func TestSessionsListCmdRun_LiveDescendantIsDelegatingNotDone(t *testing.T) {
 	// connection (the settle UPDATE needs no host identity, unlike Project).
 	freshConn, err := cmdtest.DBConnectForTest(t, dataDir)
 	require.NoError(t, err)
-	res, err := freshConn.ExecContext(ctx,
+	ownerDB := cmdtest.FreshOwnerDB(t, dataDir, freshConn, parent.ID)
+	res, err := ownerDB.ExecContext(ctx,
 		`UPDATE batch_nodes SET state = 'completed', control_state = 'none', updated_at = ?
 		 WHERE owner_session_id = ? AND (tool_call_id = ? OR root_id IN
 			 (SELECT root_id FROM batch_nodes WHERE owner_session_id = ? AND tool_call_id = ?))`,
