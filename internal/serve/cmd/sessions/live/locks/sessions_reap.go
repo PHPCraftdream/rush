@@ -569,7 +569,7 @@ func sessionsPurgeCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Co
 	defer a.Shutdown()
 
 	sessions, err := a.Sessions.ListAll(cmd.Context())
-	if err != nil {
+	if err = sesskit.TolerateUnreadable(os.Stderr, err); err != nil {
 		return fmt.Errorf("failed to list sessions: %w", err)
 	}
 

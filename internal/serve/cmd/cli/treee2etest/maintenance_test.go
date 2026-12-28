@@ -46,6 +46,27 @@ func TestPurgeAndGcOfTreeSessions(t *testing.T) {
 	require.Len(t, f.treeDatabases(t), 1)
 }
 
+// One damaged tree does not stop cleaning the others. Fails if gc or purge drops
+// sesskit.TolerateUnreadable.
+func TestPurgeAndGcSkipADamagedTree(t *testing.T) {
+	f := newFixture(t)
+	for _, id := range []string{"ping-idle", "old-idle", "ping-gone"} {
+		f.run(t, id, "SOME-TEXT")
+		f.ageTree(t, id, `UPDATE sessions SET created_at = created_at - 7200`)
+	}
+	f.breakTree(t, "ping-gone")
+	f.markTree(t, "ping-gone")
+
+	_, stderr := f.output(t, "sessions", "gc")
+	require.Contains(t, stderr, "ping-gone cannot be read")
+	f.requireUnregistered(t, "ping-idle")
+
+	_, stderr = f.output(t, "sessions", "purge", "1h", "--yes")
+	require.Contains(t, stderr, "ping-gone cannot be read")
+	f.requireUnregistered(t, "old-idle")
+	require.Len(t, f.treeDatabases(t), 1)
+}
+
 // A queued task lives in the shared store and still protects its tree session.
 // Fails if TreeSessionProtection stops counting shared rows.
 func TestPurgeKeepsTreeSessionWithQueuedTask(t *testing.T) {
