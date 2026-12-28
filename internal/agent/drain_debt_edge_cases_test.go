@@ -140,9 +140,9 @@ func (f *failingThenOKUpdateTxMessages) UpdateTx(ctx context.Context, tx *sql.Tx
 // reacted marker was never durably written. What DOES have to hold, and
 // what this test actually pins, is that the debt itself survives that
 // silent failure intact (MarkReactedWithMessageUpdate's one-transaction
-// property: a failed write there rolls back the message update too, so
-// nothing about this step is half-committed), and exactly one more Drain
-// (not a chain) resolves it once the write succeeds.
+// property: the reaction is never marked without its message), that the
+// answer still lands through the plain update, and that exactly one more
+// Drain (not a chain) resolves the debt once the transaction succeeds.
 //
 // REVERT CHECK: changed MarkReactedWithMessageUpdate (async_job_reaction.go)
 // to commit the reacted-marking queries in their OWN transaction, separate
@@ -189,6 +189,11 @@ func TestStepFinishWriteFailure_DebtStaysThenOneMoreDrainClearsIt(t *testing.T) 
 	err := f.coord.wakeSession(ctx, f.sessID, true)
 	require.NoError(t, err, "fantasy discards a bare OnStepFinish error -- wakeSession must not surface one either")
 	require.True(t, f.a2DebtVisible(t, ctx), "the debt must survive an unwritten step-finish")
+	msgs, err := f.messages.List(ctx, f.sessID)
+	require.NoError(t, err)
+	answer := msgs[len(msgs)-1]
+	require.Equal(t, message.Assistant, answer.Role)
+	require.True(t, answer.IsFinished(), "the answer must land although the debt stays")
 
 	// The retry pause elapses (the gate reopens); exactly one more Drain, now
 	// that the write succeeds, resolves it.
