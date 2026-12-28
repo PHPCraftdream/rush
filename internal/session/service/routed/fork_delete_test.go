@@ -60,8 +60,90 @@ func TestForkDoesNotTakeASharedID(t *testing.T) {
 	require.Equal(t, "kept", got.Title)
 }
 
-// Fails if deleteSharedRows is not called, or sharedRowTables names a table a
-// tree database does not have.
+// Failed guarded deletions preserve shared rows and can be retried.
+func TestDeleteFailureKeepsSharedRowsAndCanRetry(t *testing.T) {
+	for _, name := range []string{"intent", "tree"} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			ctx := context.Background()
+			seedSharedRows(t, f.shared)
+			_, err := f.shared.ExecContext(ctx, `UPDATE queue_tasks SET status = 'done'`)
+			require.NoError(t, err)
+			pass := func(context.Context, *sql.Tx) error { return nil }
+			var triggerDB *sql.DB
+			var drop string
+			if name == "intent" {
+				triggerDB, err = migrater.OpenWriter(ctx, filepath.Join(f.dataDir, "trees", "tree_registry.db"))
+				require.NoError(t, err)
+				defer triggerDB.Close()
+				_, err = triggerDB.ExecContext(ctx, `CREATE TRIGGER reject_intent BEFORE INSERT ON pending_deletes BEGIN SELECT RAISE(ABORT, 'intent rejected'); END`)
+				drop = `DROP TRIGGER reject_intent`
+			} else {
+				conns, release, leaseErr := f.sessions.(*routed.Service).Trees().Lease(ctx, "resident")
+				require.NoError(t, leaseErr)
+				defer release()
+				triggerDB = conns.Write
+				_, err = triggerDB.ExecContext(ctx, `CREATE TRIGGER reject_session BEFORE DELETE ON sessions BEGIN SELECT RAISE(ABORT, 'tree rejected'); END`)
+				drop = `DROP TRIGGER reject_session`
+			}
+			require.NoError(t, err)
+			require.ErrorContains(t, f.sessions.(*routed.Service).DeleteResidentGuarded(ctx, []string{"resident"}, pass), name+" rejected")
+			_, err = f.sessions.Get(ctx, "resident")
+			require.NoError(t, err)
+			require.Equal(t, 2, sharedRows(t, f.shared))
+			_, err = triggerDB.ExecContext(ctx, drop)
+			require.NoError(t, err)
+			require.NoError(t, f.sessions.(*routed.Service).DeleteResidentGuarded(ctx, []string{"resident"}, pass))
+			_, err = f.sessions.Get(ctx, "resident")
+			require.ErrorIs(t, err, sql.ErrNoRows)
+			require.Zero(t, sharedRows(t, f.shared))
+		})
+	}
+}
+
+// Recovery removes permissions and finished tasks but preserves new queued work.
+func TestDeleteRecoveryCleansSharedRowsAfterTreeCommit(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	seedSharedRows(t, f.shared)
+	_, err := f.shared.ExecContext(ctx, `UPDATE queue_tasks SET status = 'done'`)
+	require.NoError(t, err)
+	_, err = f.shared.ExecContext(ctx, `CREATE TRIGGER reject_permissions BEFORE DELETE ON session_permissions BEGIN SELECT RAISE(ABORT, 'permissions rejected'); END`)
+	require.NoError(t, err)
+	pass := func(context.Context, *sql.Tx) error { return nil }
+	service := f.sessions.(*routed.Service)
+	require.ErrorContains(t, service.DeleteResidentGuarded(ctx, []string{"resident"}, pass), "permissions rejected")
+	_, err = f.sessions.Get(ctx, "resident")
+	require.ErrorIs(t, err, sql.ErrNoRows)
+	require.Equal(t, 2, sharedRows(t, f.shared))
+	pending, err := service.Trees().PendingDeletes(ctx)
+	require.NoError(t, err)
+	require.True(t, pending["resident"] != nil)
+	guarded, err := service.Trees().GuardedDeletes(ctx)
+	require.NoError(t, err)
+	require.True(t, guarded["resident"])
+	_, err = f.shared.ExecContext(ctx, `DROP TRIGGER reject_permissions`)
+	require.NoError(t, err)
+	_, err = f.shared.ExecContext(ctx, `INSERT INTO queue_tasks (id, session_id, prompt, status, created_at) VALUES ('new', 'resident', 'p', 'pending', 2)`)
+	require.NoError(t, err)
+
+	wrapped := routed.Wrap(f.base, service.Trees())
+	pending, err = service.Trees().PendingDeletes(ctx)
+	require.NoError(t, err)
+	require.Empty(t, pending)
+	_, err = wrapped.Get(ctx, "resident")
+	require.ErrorIs(t, err, sql.ErrNoRows)
+
+	var permissions, finished, queued int
+	require.NoError(t, f.shared.QueryRowContext(ctx, `SELECT
+		(SELECT COUNT(*) FROM session_permissions WHERE session_id = 'resident'),
+		(SELECT COUNT(*) FROM queue_tasks WHERE session_id = 'resident' AND status = 'done'),
+		(SELECT COUNT(*) FROM queue_tasks WHERE session_id = 'resident' AND status = 'pending')`).Scan(&permissions, &finished, &queued))
+	require.Zero(t, permissions)
+	require.Zero(t, finished)
+	require.Equal(t, 1, queued)
+}
+
 func TestDeleteOfTreeSessionRemovesSharedRows(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
