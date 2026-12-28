@@ -213,9 +213,7 @@ func (f *batchFixture) seedExactQuestionRouted(t *testing.T, owner, root, princi
 		}
 	}
 	child := leaf.ChildSessionID.String
-	conn, err := db.Connect(ctx, f.workspace)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, db.ReleaseConn(conn)) })
+	conn := ownerDB(t, f.app, owner)
 	// Message and tool-call ids are globally unique, so the ask names one
 	// derived from this root.
 	callID := "call-httpqa-" + root
@@ -416,9 +414,7 @@ func TestAPIBatchExactQuestionsRoute(t *testing.T) {
 
 	// A corrupted seeded row is a 503, never an empty list.
 	ctx := t.Context()
-	conn, err := db.Connect(ctx, f.workspace)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, db.ReleaseConn(conn)) })
+	conn := ownerDB(t, f.app, ownerSession)
 	_, err = conn.ExecContext(ctx,
 		`UPDATE batch_questions SET options_json='{broken' WHERE root_id=? AND node_id=?`,
 		accepted.RootID, leaf.NodeID)
@@ -568,9 +564,7 @@ func TestAPIBatchAnswerExactRoute(t *testing.T) {
 	// question is answered but no answer exists; a fresh accept is 409 and
 	// the App refusal is typed ErrNotWaiting.
 	ctx := t.Context()
-	conn, err := db.Connect(ctx, f.workspace)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, db.ReleaseConn(conn)) })
+	conn := ownerDB(t, f.app, ownerSession)
 	_, err = conn.ExecContext(ctx,
 		`DELETE FROM batch_answers WHERE root_id=? AND node_id=? AND logical_token=? AND question_seq=?`,
 		accepted.RootID, leaf.NodeID, leaf.Token, 1)
