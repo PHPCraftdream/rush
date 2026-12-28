@@ -502,7 +502,7 @@ func (e *Executor) ConsumeInject(ctx context.Context, sessionID, intentID string
 		})
 	}
 	id := WebUserMessageID(intentID)
-	msg, err := e.messages.CreateTx(ctx, tx, sessionID, message.CreateMessageParams{
+	msg, err := message.OnHandles(e.messages, h, h).CreateTx(ctx, tx, sessionID, message.CreateMessageParams{
 		Role:       message.User,
 		Parts:      parts,
 		Origin:     message.OriginWeb,

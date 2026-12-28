@@ -1,22 +1,12 @@
 package wsapi_test
 
-// Real app + public socket + fake provider happy path for the web queue
-// (branch 5 of docs/plans/2026-12-26-web-server-queue-plan.md, plan §5.2
-// "Positive" and §6): enqueue over a REAL WS gate, the pump's scan hook promotes the ready prefix (Phase P), the
-// pump executes the durable row through the REAL coordinator, and the
-// queuewire Phase E boundary (internal/app/queuewire/wire.go) inserts the
-// deterministic joined user row at the owned pre-provider boundary, then
-// settles execution_outcome independently of the pump ack. No fake
-// executor: every step is the production path (queue admission gate ->
-// dispatcher -> pump -> coordinator -> queuewire.Begin/BeginExecution ->
-// provider -> queuewire.Settle/SettleExecution).
+// Real app/socket/provider happy path for the web queue: the pump promotes
+// admitted work and the real coordinator executes through queuewire. No fake
+// executor; the production path runs admission through settlement.
 //
-// The provider fake is the WS/HTTP integration harness's in-process SSE
-// provider (internal/serve/server/server/api_batch_fixture_test.go): an
-// httptest openaicompat server persisted in the workspace rush.json, so a
-// config reload (token writes trigger one) cannot lose it. The socket
-// plumbing (isolation, listener, token, dial, frame codec) is the
-// queue_wire_test.go harness, reused directly.
+// The provider fake is an in-process SSE server persisted in the workspace
+// rush.json, so config reloads retain it. The socket harness reuses
+// queue_wire_test.go's isolation, listener, token, dial, and frame helpers.
 
 import (
 	"context"
@@ -137,6 +127,10 @@ func queueExecFailingProvider(calls *atomic.Int32) http.HandlerFunc {
 // standard wire fixture (same fields the frame helpers take) and the
 // non-title provider call counter.
 func newQueueExecutionWireFixture(t *testing.T, provider func(calls *atomic.Int32) http.HandlerFunc) (*queueWireFixture, *atomic.Int32) {
+	return newQueueExecutionWireFixtureLayout(t, "single", provider)
+}
+
+func newQueueExecutionWireFixtureLayout(t *testing.T, layout string, provider func(calls *atomic.Int32) http.HandlerFunc) (*queueWireFixture, *atomic.Int32) {
 	t.Helper()
 	isolate := t.TempDir()
 	t.Setenv("XDG_DATA_HOME", isolate)
@@ -159,7 +153,7 @@ func newQueueExecutionWireFixture(t *testing.T, provider func(calls *atomic.Int3
 	var calls atomic.Int32
 	provSrv := httptest.NewServer(provider(&calls))
 	t.Cleanup(provSrv.Close)
-	workspaceCfg, err := json.Marshal(map[string]any{
+	workspaceCfg := map[string]any{
 		"models": map[string]any{
 			"smart": map[string]any{"provider": "openaicompat", "model": "probe"},
 			"fast":  map[string]any{"provider": "openaicompat", "model": "probe"},
@@ -168,9 +162,11 @@ func newQueueExecutionWireFixture(t *testing.T, provider func(calls *atomic.Int3
 			"type": openaicompat.Name, "base_url": provSrv.URL, "api_key": "probe",
 			"models": []catwalk.Model{{ID: "probe", Name: "probe", ContextWindow: 200000, DefaultMaxTokens: 1000}},
 		}},
-	})
+		"options": map[string]any{"store": map[string]any{"layout": layout}},
+	}
+	encodedCfg, err := json.Marshal(workspaceCfg)
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "rush.json"), workspaceCfg, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "rush.json"), encodedCfg, 0o600))
 
 	cfg, err := config.Init(dataDir, dataDir, false)
 	require.NoError(t, err)
@@ -294,15 +290,15 @@ func waitQueueExecutionSettled(t *testing.T, f *queueWireFixture, content, wantS
 	var pumpRows, userRows, settled int
 	var execID string
 	for {
-		require.NoError(t, f.app.DB().QueryRowContext(t.Context(),
+		require.NoError(t, perTreeDB(t, f, true).QueryRowContext(t.Context(),
 			`SELECT COUNT(*) FROM session_run_queue WHERE session_id = ?`, f.sessionID).Scan(&pumpRows))
-		require.NoError(t, f.app.DB().QueryRowContext(t.Context(),
+		require.NoError(t, perTreeDB(t, f, true).QueryRowContext(t.Context(),
 			`SELECT COUNT(*) FROM messages WHERE session_id = ? AND role = 'user'`, f.sessionID).Scan(&userRows))
-		require.NoError(t, f.app.DB().QueryRowContext(t.Context(),
+		require.NoError(t, perTreeDB(t, f, true).QueryRowContext(t.Context(),
 			`SELECT COUNT(*) FROM web_queue_items WHERE session_id = ? AND state = ? AND execution_outcome = ?`,
 			f.sessionID, wantState, wantState).Scan(&settled))
 		if (wantState == "done" || pumpRows == 0) && userRows == 1 && settled == 1 {
-			require.NoError(t, f.app.DB().QueryRowContext(t.Context(),
+			require.NoError(t, perTreeDB(t, f, true).QueryRowContext(t.Context(),
 				`SELECT execution_id FROM web_queue_items WHERE session_id = ? AND state = ?`,
 				f.sessionID, wantState).Scan(&execID))
 			require.NotEmpty(t, execID)
@@ -314,7 +310,7 @@ func waitQueueExecutionSettled(t *testing.T, f *queueWireFixture, content, wantS
 		time.Sleep(100 * time.Millisecond)
 	}
 	var rowID, parts string
-	require.NoError(t, f.app.DB().QueryRowContext(t.Context(),
+	require.NoError(t, perTreeDB(t, f, true).QueryRowContext(t.Context(),
 		`SELECT id, parts FROM messages WHERE session_id = ? AND role = 'user'`, f.sessionID).Scan(&rowID, &parts))
 	require.Contains(t, parts, content, "the single user transcript row must carry the enqueued content")
 	require.Equal(t, queueplan.WebUserMessageID(execID), rowID,
@@ -347,7 +343,7 @@ func TestQueueWireExecutionHappyPathEndToEnd(t *testing.T) {
 	// Explicit pump-count-zero pin (plan §2.2: the acked-away durable row
 	// is gone; the settled outcome stands on its own).
 	var pumpRows int
-	require.NoError(t, f.app.DB().QueryRowContext(t.Context(),
+	require.NoError(t, perTreeDB(t, f, true).QueryRowContext(t.Context(),
 		`SELECT COUNT(*) FROM session_run_queue WHERE session_id = ?`, f.sessionID).Scan(&pumpRows))
 	require.Equal(t, 0, pumpRows, "the acked execution must leave zero pump rows")
 
@@ -370,7 +366,7 @@ func TestQueueWireExecutionHappyPathEndToEnd(t *testing.T) {
 	require.NoError(t, err, "the materialized attachment file must exist at the path the provider saw")
 	require.Equal(t, queueKillPNG, written, "the materialized file bytes must equal the staged bytes")
 	var parts string
-	require.NoError(t, f.app.DB().QueryRowContext(t.Context(),
+	require.NoError(t, perTreeDB(t, f, true).QueryRowContext(t.Context(),
 		`SELECT parts FROM messages WHERE session_id = ? AND role = 'user'`, f.sessionID).Scan(&parts))
 	require.Contains(t, parts, `"type":"binary"`, "the transcript row must carry a binary attachment part")
 	require.Contains(t, parts, `"MIMEType":"image/png"`)
@@ -379,7 +375,7 @@ func TestQueueWireExecutionHappyPathEndToEnd(t *testing.T) {
 	// Exactly one execution identity was ever created: one item, promoted
 	// once, settled once — never re-frozen or re-executed.
 	var items, execIDs int64
-	require.NoError(t, f.app.DB().QueryRowContext(t.Context(),
+	require.NoError(t, perTreeDB(t, f, true).QueryRowContext(t.Context(),
 		`SELECT COUNT(*), COUNT(DISTINCT execution_id) FROM web_queue_items WHERE session_id = ?`, f.sessionID).Scan(&items, &execIDs))
 	require.Equal(t, int64(1), items)
 	require.Equal(t, int64(1), execIDs, "a second promotion must never re-execute the accepted item")
@@ -405,9 +401,9 @@ func TestQueueWireExecutionSingleTranscriptRow(t *testing.T) {
 	negotiateAndEnqueue(t, f, conn, "op-exec-2", "single row please")
 	waitQueueExecutionSettled(t, f, "single row please", "done")
 	var userRows, assistantRows int
-	require.NoError(t, f.app.DB().QueryRowContext(t.Context(),
+	require.NoError(t, perTreeDB(t, f, true).QueryRowContext(t.Context(),
 		`SELECT COUNT(*) FROM messages WHERE session_id = ? AND role = 'user'`, f.sessionID).Scan(&userRows))
-	require.NoError(t, f.app.DB().QueryRowContext(t.Context(),
+	require.NoError(t, perTreeDB(t, f, true).QueryRowContext(t.Context(),
 		`SELECT COUNT(*) FROM messages WHERE session_id = ? AND role = 'assistant'`, f.sessionID).Scan(&assistantRows))
 	require.Equal(t, 1, userRows, "one execution, one joined user row (§1.3)")
 	require.Equal(t, 1, assistantRows, "one execution, one assistant answer")
@@ -546,7 +542,7 @@ func TestQueueWireLegacyBusyMailboxHoldsWebQueueCount(t *testing.T) {
 	promotedDeadline := time.Now().Add(30 * time.Second)
 	for {
 		var pending int
-		require.NoError(t, f.app.DB().QueryRowContext(t.Context(),
+		require.NoError(t, perTreeDB(t, f, true).QueryRowContext(t.Context(),
 			`SELECT COUNT(*) FROM web_queue_items WHERE session_id = ? AND state = 'pending'`, f.sessionID).Scan(&pending))
 		if pending == 0 {
 			break
@@ -572,7 +568,7 @@ func TestQueueWireLegacyBusyMailboxHoldsWebQueueCount(t *testing.T) {
 	settleDeadline := time.Now().Add(45 * time.Second)
 	for {
 		var settled int
-		require.NoError(t, f.app.DB().QueryRowContext(t.Context(),
+		require.NoError(t, perTreeDB(t, f, true).QueryRowContext(t.Context(),
 			`SELECT COUNT(*) FROM web_queue_items WHERE session_id = ? AND state = 'done' AND execution_outcome = 'done'`,
 			f.sessionID).Scan(&settled))
 		if settled == 1 {
@@ -621,12 +617,16 @@ type queueActiveStatePayload struct {
 // no token is ever served, the interrupt is refused instead of settling
 // dispatched, and this test fails.
 func TestQueueWireInterruptEndToEnd(t *testing.T) {
+	onBothLayouts(t, testQueueWireInterruptEndToEnd)
+}
+
+func testQueueWireInterruptEndToEnd(t *testing.T, layout string) {
 	var legacySeen, newestSeen atomic.Int32
 	legacyHit := make(chan struct{})
 	legacyCanceled := make(chan struct{})
 	var legacyHitOnce sync.Once
 	legacyRelease := make(chan struct{})
-	f, calls := newQueueExecutionWireFixture(t, func(calls *atomic.Int32) http.HandlerFunc {
+	f, calls := newQueueExecutionWireFixtureLayout(t, layout, func(calls *atomic.Int32) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			body, _ := io.ReadAll(r.Body) // read the body fully before parking
 			if strings.Contains(string(body), "Generate a concise title") {
@@ -705,7 +705,7 @@ func TestQueueWireInterruptEndToEnd(t *testing.T) {
 	settleDeadline := time.Now().Add(45 * time.Second)
 	for {
 		var done int
-		require.NoError(t, f.app.DB().QueryRowContext(t.Context(),
+		require.NoError(t, perTreeDB(t, f, true).QueryRowContext(t.Context(),
 			`SELECT COUNT(*) FROM web_queue_items WHERE session_id = ? AND state = 'done' AND execution_outcome = 'done' AND payload_json LIKE '%newest interrupt prompt%'`,
 			f.sessionID).Scan(&done))
 		if done >= 1 && newestSeen.Load() >= 1 {
@@ -856,10 +856,10 @@ func TestQueueWireStaleTokenInterruptSparesNewerGeneration(t *testing.T) {
 	require.Equal(t, "expired", r.Outcome)
 	require.Equal(t, "generation_gone", r.Error)
 	var runnable, canceled int
-	require.NoError(t, f.app.DB().QueryRowContext(t.Context(),
+	require.NoError(t, perTreeDB(t, f, true).QueryRowContext(t.Context(),
 		`SELECT COUNT(*) FROM web_queue_items WHERE session_id = ? AND state IN ('pending','leased')`,
 		f.sessionID).Scan(&runnable))
-	require.NoError(t, f.app.DB().QueryRowContext(t.Context(),
+	require.NoError(t, perTreeDB(t, f, true).QueryRowContext(t.Context(),
 		`SELECT COUNT(*) FROM web_queue_items WHERE session_id = ? AND state = 'canceled' AND last_error = 'generation_gone'`,
 		f.sessionID).Scan(&canceled))
 	require.Equal(t, 0, runnable, "a stale interrupt must leave no pending or leased work")
