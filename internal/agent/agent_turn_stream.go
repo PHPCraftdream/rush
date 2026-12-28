@@ -272,8 +272,8 @@ type turnStream struct {
 	cachePrepareDuration time.Duration
 	// toolReceipts is the per-step receipt sink installed by
 	// prepareStepWithToolReceipts and consumed by call ID in onToolResult;
-	// toolResultErr latches the first fused-persistence failure so the NEXT
-	// PrepareStep surfaces it (fantasy ignores OnToolResult errors).
+	// toolResultErr latches the turn's first persistence failure: fantasy
+	// ignores the errors of OnToolResult and OnStepFinish.
 	toolResultMu  sync.Mutex
 	toolReceipts  *toolResultReceiptSink
 	toolResultErr error
@@ -443,10 +443,7 @@ type toolReceiptContextKey struct{}
 type toolResultReceiptSink = batchmeta.ReceiptSink
 
 func (ts *turnStream) prepareStepWithToolReceipts(ctx context.Context, opts fantasy.PrepareStepFunctionOptions) (context.Context, fantasy.PrepareStepResult, error) {
-	ts.toolResultMu.Lock()
-	priorErr := ts.toolResultErr
-	ts.toolResultMu.Unlock()
-	if priorErr != nil {
+	if priorErr := ts.persistFailure(); priorErr != nil {
 		return ctx, fantasy.PrepareStepResult{}, priorErr
 	}
 	sink := &toolResultReceiptSink{}
@@ -474,7 +471,13 @@ func (ts *turnStream) takeToolReceipt(callID string) (batchmeta.Receipt, bool) {
 	return sink.Take(callID)
 }
 
-func (ts *turnStream) recordToolReceiptError(err error) {
+func (ts *turnStream) persistFailure() error {
+	ts.toolResultMu.Lock()
+	defer ts.toolResultMu.Unlock()
+	return ts.toolResultErr
+}
+
+func (ts *turnStream) recordPersistError(err error) {
 	if err == nil {
 		return
 	}
@@ -786,13 +789,13 @@ func (ts *turnStream) onToolResult(result fantasy.ToolResultContent) error {
 		identity := receipt.Identity()
 		if identity.Owner != sessionID || identity.ToolCallID != result.ToolCallID {
 			err := errors.New("batch tool result: receipt identity mismatch")
-			ts.recordToolReceiptError(err)
+			ts.recordPersistError(err)
 			return err
 		}
 		// Fused delivery identity: the actual tool message IS the consumed
 		// delivery. Ordinary persistence is skipped for this call.
 		if _, _, err := receipt.Persist(ts.ctx, params); err != nil {
-			ts.recordToolReceiptError(err)
+			ts.recordPersistError(err)
 			return err
 		}
 		return nil
