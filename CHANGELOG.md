@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Per-tree store: the session list no longer drops a session with a damaged database while another process is failing to open it.
+
 - `rush sessions gc` names the live run or the batch debt that keeps a session of the per-tree store, and kept sessions no longer use up `--max-sessions`.
 
 - Per-tree store: an interrupted deletion of a session no longer loses its saved permissions and queue records; the deletion is finished by the next run or the session stays whole.
