@@ -19,9 +19,12 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
+	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
+	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 )
@@ -325,6 +328,17 @@ func c3cCountRows(t *testing.T, dataDir, table string) int {
 	defer func() { _ = db.ReleaseConn(conn) }()
 	var n int
 	require.NoError(t, conn.QueryRowContext(context.Background(), "SELECT count(*) FROM "+table).Scan(&n))
+	store := routed.Trees{Store: treestore.OpenForLayout(context.Background(), dataDir, "")}
+	defer func() { _ = store.Store.Close() }()
+	err = routed.EachTreeWriter(context.Background(), store, func(writer *sql.DB) error {
+		var treeN int
+		if err := writer.QueryRowContext(context.Background(), "SELECT count(*) FROM "+table).Scan(&treeN); err != nil {
+			return err
+		}
+		n += treeN
+		return nil
+	})
+	require.NoError(t, err)
 	return n
 }
 
@@ -369,27 +383,34 @@ func TestBatchRunFixtureDurableSubmitsStampedRoot(t *testing.T) {
 	conn, err := db.Connect(ctx, dataDir)
 	require.NoError(t, err)
 	defer func() { _ = db.ReleaseConn(conn) }()
-	queries := db.New(conn)
+	store, _, closeTrees := batchStores(ctx, dataDir, conn, conn)
+	defer closeTrees()
 	principal, err := appbatch.LocalOperatorPrincipalChecked()
 	require.NoError(t, err)
 	require.Equal(t, "human", principal.Kind)
 	scopeKey := c3cScopeKey(t, dataDir)
 	for _, rootID := range []string{fixture.RootID, ktavFixture.RootID} {
-		prof, err := queries.BatchLocalQuestionProfileByRootID(ctx, rootID)
+		writer, release, err := store.RootWriter(ctx, rootID, conn)
 		require.NoError(t, err)
-		require.Equal(t, "human", prof.PrincipalKind, "principal is the OS identity, not a session")
-		require.Equal(t, principal.ID, prof.PrincipalID)
-		require.Equal(t, jobbatch.StampProfileVersionV1, prof.ProfileVersion)
-		require.Equal(t, jobbatch.StampEndpointInvokingProcess, prof.EndpointKind)
-		require.Equal(t, scopeKey, prof.ScopeKey, "scope key is the hash of the same data dir")
-		mode, err := queries.BatchResumeRootByRootID(ctx, rootID)
-		require.NoError(t, err)
-		require.Equal(t, "resumable", mode.Mode)
-		var tasks, started int
-		require.NoError(t, conn.QueryRowContext(ctx, `SELECT count(*) FROM batch_nodes WHERE root_id=? AND kind='task'`, rootID).Scan(&tasks))
-		require.Equal(t, 1, tasks, "exactly one echo leaf row")
-		require.NoError(t, conn.QueryRowContext(ctx, `SELECT count(*) FROM batch_nodes WHERE root_id=? AND kind='task' AND state='completed' AND attempts>=1`, rootID).Scan(&started))
-		require.Equal(t, 1, started, "the echo leaf physically started exactly once")
+		func() {
+			defer release()
+			queries := db.New(writer)
+			prof, err := queries.BatchLocalQuestionProfileByRootID(ctx, rootID)
+			require.NoError(t, err)
+			require.Equal(t, "human", prof.PrincipalKind, "principal is the OS identity, not a session")
+			require.Equal(t, principal.ID, prof.PrincipalID)
+			require.Equal(t, jobbatch.StampProfileVersionV1, prof.ProfileVersion)
+			require.Equal(t, jobbatch.StampEndpointInvokingProcess, prof.EndpointKind)
+			require.Equal(t, scopeKey, prof.ScopeKey, "scope key is the hash of the same data dir")
+			mode, err := queries.BatchResumeRootByRootID(ctx, rootID)
+			require.NoError(t, err)
+			require.Equal(t, "resumable", mode.Mode)
+			var tasks, started int
+			require.NoError(t, writer.QueryRowContext(ctx, `SELECT count(*) FROM batch_nodes WHERE root_id=? AND kind='task'`, rootID).Scan(&tasks))
+			require.Equal(t, 1, tasks, "exactly one echo leaf row")
+			require.NoError(t, writer.QueryRowContext(ctx, `SELECT count(*) FROM batch_nodes WHERE root_id=? AND kind='task' AND state='completed' AND attempts>=1`, rootID).Scan(&started))
+			require.Equal(t, 1, started, "the echo leaf physically started exactly once")
+		}()
 	}
 }
 
@@ -709,6 +730,8 @@ func c3dRowCounts(t *testing.T, dataDir string) string {
 	conn, err := db.Connect(context.Background(), dataDir)
 	require.NoError(t, err)
 	defer func() { _ = db.ReleaseConn(conn) }()
+	store := routed.Trees{Store: treestore.OpenForLayout(context.Background(), dataDir, "")}
+	defer func() { _ = store.Store.Close() }()
 	var b strings.Builder
 	for _, table := range []string{
 		"batch_nodes", "batch_adoptions", "batch_questions", "batch_answers",
@@ -716,6 +739,15 @@ func c3dRowCounts(t *testing.T, dataDir string) string {
 	} {
 		var n int
 		require.NoError(t, conn.QueryRowContext(context.Background(), "SELECT count(*) FROM "+table).Scan(&n))
+		err := routed.EachTreeWriter(context.Background(), store, func(writer *sql.DB) error {
+			var treeN int
+			if err := writer.QueryRowContext(context.Background(), "SELECT count(*) FROM "+table).Scan(&treeN); err != nil {
+				return err
+			}
+			n += treeN
+			return nil
+		})
+		require.NoError(t, err)
 		fmt.Fprintf(&b, "%s=%d\n", table, n)
 	}
 	return b.String()
@@ -808,9 +840,15 @@ func TestBatchResumeRefusalsThroughCommandRealApp(t *testing.T) {
 
 		conn, err := db.Connect(context.Background(), dataDir)
 		require.NoError(t, err)
-		_, err = conn.ExecContext(context.Background(),
+		trees := routed.Trees{Store: treestore.OpenForLayout(context.Background(), dataDir, "")}
+		store := session.NewBatchStore(conn).Routed(trees)
+		writer, release, err := store.RootWriter(context.Background(), root, conn)
+		require.NoError(t, err)
+		_, err = writer.ExecContext(context.Background(),
 			`UPDATE batch_local_question_profiles SET principal_id='deadbeef' WHERE root_id=?`, root)
 		require.NoError(t, err)
+		release()
+		_ = trees.Store.Close()
 		require.NoError(t, db.ReleaseConn(conn))
 		before = c3dRowCounts(t, dataDir)
 		_, err = runBatchResumeFixtureComm(t, dataDir, &batchResumeFixtureResult{Capabilities: caps}, []string{root})
