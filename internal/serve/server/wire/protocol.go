@@ -326,6 +326,7 @@ type AgentBusyPayload struct {
 // New command constants for settings management.
 const (
 	CmdSetDebug                = "set_debug"
+	CmdUnlockSettings          = "unlock_settings"
 	CmdAddContextPath          = "add_context_path"
 	CmdRemoveContextPath       = "remove_context_path"
 	CmdGetSkills               = "get_skills"
@@ -708,3 +709,19 @@ type UpdateAvailableWire struct {
 	Current string `json:"current"`
 	Latest  string `json:"latest"`
 }
+
+// UnlockSettingsPayload proves the settings-lock password on one connection.
+type UnlockSettingsPayload struct {
+	Password string `json:"password"`
+}
+
+// SettingsRefusalPayload is the error payload of a settings change the lock
+// refused; Code is one of the two constants below.
+type SettingsRefusalPayload struct {
+	Code string `json:"code"`
+}
+
+const (
+	SettingsPasswordRequired = "settings_password_required"
+	SettingsPasswordWrong    = "settings_password_wrong"
+)
