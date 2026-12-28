@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Per-tree store: one damaged tree database no longer stops `rush sessions gc` and `rush sessions purge`; they name it in a warning and clean the rest.
+
 - Per-tree store: several running processes no longer keep reopening each other's idle trees every ten seconds, and a passing failure to open a tree while a batch step is saved is retried instead of ending the process with exit code 70.
 
 - Web queue: a message whose execution keeps failing before it starts is reported as failed with the reason after ten attempts; before, it was retried forever without a visible cause.
