@@ -50,19 +50,25 @@ type Store struct {
 	summarizer SummaryFunc        // nil: marks are never removed
 	repairTurn string             // last tree RepairSummaries reached
 
-	unhook func()              // drops the release hook
-	onWait func()              // test seam: Open is about to wait
-	onOpen func(treeID string) // test seam: Open returns a lease
+	unhook    func()              // drops the release hook
+	onWait    func()              // test seam: Open is about to wait
+	onOpen    func(treeID string) // test seam: Open returns a lease
+	onOpening func(treeID string) // for tests: before a database is opened, outside mu
 
 	// Set by OpenForLayout and OpenReadOnly; a bare New store only indexes.
 	reserve     bool
 	sharedRoots bool // the layout is not per_tree: new roots join no tree
 	unavailable error
 	readOnly    bool // OpenReadOnly: nothing is created or migrated
+	keepSchema  bool // KeepSchema: writes, but migrates nothing
 }
 
 // New opens <dataDir>/trees and its registry.
 func New(ctx context.Context, dataDir string, maxOpen int) (*Store, error) {
+	return newWritable(ctx, dataDir, maxOpen, false)
+}
+
+func newWritable(ctx context.Context, dataDir string, maxOpen int, keepSchema bool) (*Store, error) {
 	if dataDir == "" {
 		return nil, errors.New("empty data directory")
 	}
@@ -79,11 +85,11 @@ func New(ctx context.Context, dataDir string, maxOpen int) (*Store, error) {
 	}
 	defer unlock()
 	dropDeadWriters(dir)
-	registry, err := openRegistry(ctx, dir)
+	registry, err := openRegistry(ctx, dir, !keepSchema)
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{dir: dir, registry: registry, maxOpen: maxOpen, entries: make(map[string]*entry), writerID: uuid.NewString()}
+	s := &Store{dir: dir, registry: registry, maxOpen: maxOpen, entries: make(map[string]*entry), writerID: uuid.NewString(), keepSchema: keepSchema}
 	s.mu.Lock()
 	err = s.holdWriterLocked()
 	s.mu.Unlock()
@@ -145,7 +151,7 @@ func (s *Store) register(ctx context.Context, rootID string, resident bool, befo
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	conn, err := openTreeDB(ctx, dir)
+	conn, err := openTreeDB(ctx, dir, !s.keepSchema)
 	if err != nil {
 		return err
 	}

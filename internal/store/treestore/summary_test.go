@@ -129,7 +129,41 @@ func TestEvictionSummarizes(t *testing.T) {
 	require.Equal(t, "root", trusted[0].TreeID)
 }
 
-// Fails if writeSummary's caller removes the mark without a summary.
+// Fails if eviction calls the summarizer while another writer is live.
+func TestEvictionKeepsSummaryForAnotherLiveWriter(t *testing.T) {
+	ctx := context.Background()
+	dataDir := newSummarized(t)
+	first := summaryStore(t, dataDir, titles)
+	calls := 0
+	second := summaryStore(t, dataDir, func(ctx context.Context, conns Conns) ([]SessionSummary, error) {
+		calls++
+		return titles(ctx, conns)
+	})
+	_, err := first.Open(ctx, "root")
+	require.NoError(t, err)
+	require.NoError(t, first.Release("root"))
+	_, err = second.Open(ctx, "root")
+	require.NoError(t, err)
+	require.NoError(t, second.Release("root"))
+
+	require.NoError(t, second.evict(ctx, "root"))
+	require.Zero(t, calls)
+	requireUntrusted(t, first)
+	var own, other int
+	require.NoError(t, first.registry.QueryRowContext(ctx, `SELECT COUNT(*) FROM tree_dirty WHERE tree_id = 'root' AND writer_id = ?`, second.writerID).Scan(&own))
+	require.NoError(t, first.registry.QueryRowContext(ctx, `SELECT COUNT(*) FROM tree_dirty WHERE tree_id = 'root' AND writer_id = ?`, first.writerID).Scan(&other))
+	require.Zero(t, own)
+	require.Equal(t, 1, other)
+
+	require.NoError(t, first.Close())
+	_, err = second.Open(ctx, "root")
+	require.NoError(t, err)
+	require.NoError(t, second.Release("root"))
+	require.NoError(t, second.evict(ctx, "root"))
+	require.Equal(t, 1, calls)
+}
+
+// Fails if eviction drops marks or summaries without a summarizer.
 func TestMarkStaysWithoutASummarizer(t *testing.T) {
 	dataDir := newSummarized(t)
 	writer := summaryStore(t, dataDir, nil)

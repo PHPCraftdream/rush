@@ -443,7 +443,7 @@ func (s *Store) repairTree(ctx context.Context, treeID string, summarize Summary
 		}
 	}
 	// Outside the pool, so this read does not mark the tree.
-	conns, err := openConns(ctx, dir)
+	conns, err := openConns(ctx, dir, !s.keepSchema)
 	if err != nil {
 		return err
 	}

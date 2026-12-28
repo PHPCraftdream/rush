@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
+	"strings"
 	"time"
 
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
@@ -175,6 +177,47 @@ func (s *Service) BindSessionRoleContract(ctx context.Context, id string, contra
 
 func (s *Service) BindRootRoleContract(ctx context.Context, id, logicalID string, contract *coresession.RoleContract) error {
 	return s.write(ctx, id, func(t store) error { return t.BindRootRoleContract(ctx, id, logicalID, contract) })
+}
+
+// ResolveKnownID is an id lookup, by full id or hash prefix, that opens no tree.
+func (s *Service) ResolveKnownID(ctx context.Context, value string) (string, error) {
+	ids, err := s.tree.RegistrySessionIDs(ctx)
+	if err != nil {
+		return "", err
+	}
+	if value != "" && slices.Contains(ids, value) {
+		return value, nil
+	}
+	var match string
+	for _, id := range ids {
+		if value == "" || !strings.HasPrefix(coresession.HashID(id), value) {
+			continue
+		}
+		if match != "" {
+			return "", fmt.Errorf("session id %q is ambiguous", value)
+		}
+		match = id
+	}
+	if match == "" {
+		return "", fmt.Errorf("%w in a tree database: %q", treestore.ErrUnknownSession, value)
+	}
+	return match, nil
+}
+
+// DeleteDamaged is treestore.DeleteDamaged with the shared rows of its sessions;
+// guard may refuse.
+func (s *Service) DeleteDamaged(ctx context.Context, id string, guard func(ids []string) error) (ids []string, aside string, err error) {
+	unlock, err := s.tree.LockDeletes(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	defer unlock()
+	return s.tree.DeleteDamaged(ctx, id, func(ids []string) error {
+		if err := guard(ids); err != nil {
+			return err
+		}
+		return s.deleteSharedRows(ctx, ids, nil)
+	})
 }
 
 // Delete of a tree session: intent in the registry, tree commit, shared cleanup,

@@ -2,6 +2,7 @@ package treestore
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -62,6 +63,77 @@ func TestOpenWaitsForARelease(t *testing.T) {
 	require.NoError(t, s.Release("a"))
 	require.NoError(t, <-result)
 	require.NoError(t, s.Release("b"))
+}
+
+// Fails if s.mu is held during openReserved.
+func TestOpenReservationDoesNotBlockUnrelatedPoolWork(t *testing.T) {
+	ctx := context.Background()
+	s := newStore(t, t.TempDir(), 2)
+	for _, id := range []string{"a", "b"} {
+		require.NoError(t, s.Create(ctx, id))
+	}
+	s.mu.Lock()
+	require.Empty(t, s.entries, "Create must not cache tree handles")
+	s.mu.Unlock()
+	entered, unblock := make(chan struct{}), make(chan struct{})
+	s.onOpening = func(treeID string) {
+		if treeID == "a" {
+			close(entered)
+			<-unblock
+		}
+	}
+	first := make(chan error, 1)
+	go func() {
+		_, err := s.Open(ctx, "a")
+		first <- err
+	}()
+	<-entered
+
+	waiting := make(chan struct{}, 1)
+	s.onWait = func() { waiting <- struct{}{} }
+	second := make(chan error, 1)
+	go func() {
+		_, err := s.Open(ctx, "a")
+		second <- err
+	}()
+	<-waiting
+
+	_, err := s.Open(ctx, "b")
+	require.NoError(t, err)
+	require.NoError(t, s.Release("b"))
+	require.ErrorIs(t, s.Close(), ErrInUse)
+
+	close(unblock)
+	require.NoError(t, <-first)
+	require.NoError(t, <-second)
+	require.NoError(t, s.Release("a"))
+	require.NoError(t, s.Release("a"))
+	require.NoError(t, s.Close())
+}
+
+// Fails if a close error leaves an evicted entry reserved in the pool.
+func TestCloseErrorDoesNotRetainEvictedEntry(t *testing.T) {
+	ctx := context.Background()
+	s := newStore(t, t.TempDir(), 1)
+	for _, id := range []string{"a", "b"} {
+		require.NoError(t, s.Create(ctx, id))
+	}
+	conns, err := s.Open(ctx, "a")
+	require.NoError(t, err)
+	require.NoError(t, s.Release("a"))
+	closeErr := errors.New("injected close error")
+	s.mu.Lock()
+	s.entries["a"].closeErr = closeErr
+	s.mu.Unlock()
+
+	_, err = s.Open(ctx, "b")
+	require.NoError(t, err)
+	require.Error(t, conns.Write.PingContext(ctx))
+	require.NoError(t, s.Release("b"))
+	reopened, err := s.Open(ctx, "a")
+	require.NoError(t, err)
+	require.NotSame(t, conns.Write, reopened.Write)
+	require.NoError(t, s.Release("a"))
 }
 
 // Fails if Open drops the ctx.Done case (the test then hangs).

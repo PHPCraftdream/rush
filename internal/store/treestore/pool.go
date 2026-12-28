@@ -15,9 +15,9 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
 )
 
-// Lock order: work lock, summary lock, s.mu. A pooled tree of a writable Store
-// is marked dirty in the registry, under the tree's summary lock, before its
-// handles are issued; the mark goes only with a summary written under that lock.
+// Lock order: work lock, summary lock, s.mu. Open reserves an entry under s.mu,
+// then opens handles outside it; a writable tree is marked dirty under the
+// summary lock before its handles are issued, and the mark goes with its summary.
 
 const (
 	summaryLockName = "summary.lock"
@@ -40,16 +40,18 @@ func (c Conns) close() error {
 }
 
 type entry struct {
-	conns   Conns
-	file    os.FileInfo // of the database when it was opened
-	refs    int
-	used    uint64
-	idle    time.Time // when the last ordinary lease ended, else when opened
-	closing bool      // being summarized and closed: not leasable
+	conns    Conns
+	file     os.FileInfo // of the database when it was opened
+	refs     int
+	used     uint64
+	idle     time.Time     // when the last ordinary lease ended, else when opened
+	closing  bool          // being summarized and closed: not leasable
+	opening  chan struct{} // reserved in the pool while handles are opened
+	closeErr error         // for tests: added to the error of its close
 }
 
-func openConns(ctx context.Context, dir string) (Conns, error) {
-	writer, err := openTreeDB(ctx, dir)
+func openConns(ctx context.Context, dir string, mayMigrate bool) (Conns, error) {
+	writer, err := openTreeDB(ctx, dir, mayMigrate)
 	if err != nil {
 		return Conns{}, err
 	}
@@ -110,8 +112,20 @@ func (s *Store) Open(ctx context.Context, treeID string) (Conns, error) {
 		case next.evict != "":
 			drop() // never hold one summary lock while taking another
 			if err := s.evict(ctx, next.evict); err != nil {
+				slog.Warn("Failed to close an evicted tree", "tree_id", next.evict, "error", err)
+			}
+		case next.open != nil:
+			conns, err := s.openReserved(ctx, treeID, next.open)
+			if err != nil {
+				if added && unlock != nil {
+					s.unmark(ctx, treeID)
+				}
 				return Conns{}, err
 			}
+			if s.onOpen != nil {
+				s.onOpen(treeID)
+			}
+			return conns, nil
 		case next.wait != nil:
 			drop()
 			if s.onWait != nil {
@@ -238,6 +252,7 @@ type step struct {
 	wait  <-chan struct{} // the pool has no free handle
 	evict string          // an idle tree to summarize and close
 	mark  bool            // lock the summary and mark the tree
+	open  *entry          // reserved: open its database
 }
 
 // lease takes pooled handles; locked says markTree has run for this call.
@@ -249,16 +264,18 @@ func (s *Store) lease(ctx context.Context, treeID string, marked, locked bool) (
 	}
 	s.clock++
 	path := filepath.Join(s.treeDir(treeID), treeDBName)
-	if e := s.entries[treeID]; e != nil && e.refs == 0 && !e.closing {
+	if e := s.entries[treeID]; e != nil && e.refs == 0 && !e.closing && e.opening == nil {
 		// Another process may have deleted the tree and made it anew.
 		if now, err := os.Stat(path); err != nil || !os.SameFile(e.file, now) {
 			if err := s.closeIdleLocked(treeID); err != nil {
-				return Conns{}, step{}, err
+				slog.Warn("Failed to close a replaced tree", "tree_id", treeID, "error", err)
 			}
 		}
 	}
 	e := s.entries[treeID]
 	switch {
+	case e != nil && e.opening != nil:
+		return Conns{}, step{wait: e.opening}, nil
 	case e != nil && e.closing:
 		return Conns{}, step{wait: s.freedLocked()}, nil
 	case e == nil && len(s.entries) >= s.maxOpen:
@@ -276,21 +293,42 @@ func (s *Store) lease(ctx context.Context, treeID string, marked, locked bool) (
 		e.used = s.clock
 		return e.conns, step{}, nil
 	}
-	dir := s.treeDir(treeID)
 	file, err := os.Stat(path)
 	if err != nil {
 		return Conns{}, step{}, fmt.Errorf("registered tree %q has no database: %w", treeID, err)
 	}
-	open := openConns
+	reserved := &entry{file: file, used: s.clock, idle: time.Now(), opening: make(chan struct{})}
+	s.entries[treeID] = reserved
+	return Conns{}, step{open: reserved}, nil
+}
+
+// openReserved opens the tree of the entry lease has reserved, outside s.mu, and
+// leases it.
+func (s *Store) openReserved(ctx context.Context, treeID string, reserved *entry) (Conns, error) {
+	if s.onOpening != nil {
+		s.onOpening(treeID)
+	}
+	var conns Conns
+	var err error
 	if s.readOnly {
-		open = openReadConns
+		conns, err = openReadConns(ctx, s.treeDir(treeID))
+	} else {
+		conns, err = openConns(ctx, s.treeDir(treeID), !s.keepSchema)
 	}
-	conns, err := open(ctx, dir)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	close(reserved.opening)
+	reserved.opening = nil
+	if err == nil && s.closed { // forced: the lease was not waited for
+		err = errors.Join(ErrClosed, conns.close())
+	}
 	if err != nil {
-		return Conns{}, step{}, err
+		delete(s.entries, treeID)
+		s.wakeLocked()
+		return Conns{}, err
 	}
-	s.entries[treeID] = &entry{conns: conns, file: file, refs: 1, used: s.clock, idle: time.Now()}
-	return conns, step{}, nil
+	reserved.conns, reserved.refs = conns, 1
+	return conns, nil
 }
 
 // evict summarizes and closes a pooled tree nobody leases. A summary that
@@ -299,38 +337,71 @@ func (s *Store) evict(ctx context.Context, treeID string) error {
 	s.mu.Lock()
 	summarize := s.summarizer
 	s.mu.Unlock()
-	// A deleted tree has nothing to summarize.
-	if _, err := os.Stat(filepath.Join(s.treeDir(treeID), treeDBName)); err != nil {
-		summarize = nil
-	}
+	var unlock func()
 	if summarize != nil {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), summaryTimeout)
-		defer cancel()
-		unlock, err := s.lockSummary(ctx, treeID)
-		if err != nil {
-			slog.Warn("Tree is closed without its summary", "tree_id", treeID, "error", err)
+		// A deleted tree has nothing to summarize.
+		if _, err := os.Stat(filepath.Join(s.treeDir(treeID), treeDBName)); err != nil {
 			summarize = nil
 		} else {
-			defer unlock()
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), summaryTimeout)
+			defer cancel()
+			var err error
+			unlock, err = s.lockSummary(ctx, treeID)
+			if err != nil {
+				slog.Warn("Tree is closed without its summary", "tree_id", treeID, "error", err)
+				summarize = nil
+			} else {
+				defer unlock()
+			}
 		}
 	}
+
 	s.mu.Lock()
 	e := s.entries[treeID]
-	if s.closed || e == nil || e.refs != 0 || e.closing {
+	if s.closed || e == nil || e.refs != 0 || e.closing || e.opening != nil {
 		s.mu.Unlock()
 		return nil
 	}
 	e.closing = true
 	s.mu.Unlock()
+
+	var dead []string
+	otherLive := false
+	if summarize != nil {
+		writers, err := s.registryStrings(ctx, `SELECT writer_id FROM tree_dirty WHERE tree_id = ?`, treeID)
+		if err != nil {
+			summarize = nil
+		} else {
+			for _, writer := range writers {
+				if writer == s.writerID {
+					continue
+				}
+				if s.writerDead(writer) {
+					dead = append(dead, writer)
+				} else {
+					otherLive = true
+				}
+			}
+			if otherLive {
+				summarize = nil
+			}
+		}
+	}
+	if otherLive {
+		// Nobody would believe a summary now: the last writer to close writes it.
+		s.unmark(ctx, treeID)
+	}
 	if summarize != nil {
 		// A replaced database is not the one these handles read.
 		if now, err := os.Stat(filepath.Join(s.treeDir(treeID), treeDBName)); err == nil && os.SameFile(e.file, now) {
-			if err := s.writeSummary(ctx, treeID, e.conns, summarize, s.writerID); err != nil {
+			writers := append(dead, s.writerID)
+			if err := s.writeSummary(ctx, treeID, e.conns, summarize, writers...); err != nil {
 				slog.Warn("Failed to summarize a tree", "tree_id", treeID, "error", err)
 			}
 		}
 	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e.closing = false
@@ -342,14 +413,12 @@ func (s *Store) evict(ctx context.Context, treeID string) error {
 // closeIdleLocked drops, without a summary, a pooled tree that nobody leases.
 func (s *Store) closeIdleLocked(treeID string) error {
 	e := s.entries[treeID]
-	if e == nil || e.refs != 0 || e.closing {
+	if e == nil || e.refs != 0 || e.closing || e.opening != nil {
 		return nil
 	}
-	if err := e.conns.close(); err != nil {
-		return err
-	}
+	err := errors.Join(e.conns.close(), e.closeErr)
 	delete(s.entries, treeID)
-	return nil
+	return err
 }
 
 // idleLocked returns the least recently used tree that nobody leases, or "".
@@ -357,7 +426,7 @@ func (s *Store) idleLocked() string {
 	var victim string
 	oldest := ^uint64(0)
 	for id, e := range s.entries {
-		if e.refs == 0 && !e.closing && e.used < oldest {
+		if e.refs == 0 && e.opening == nil && !e.closing && e.used < oldest {
 			victim, oldest = id, e.used
 		}
 	}
@@ -370,7 +439,7 @@ func (s *Store) idleTrees(before time.Time) []string {
 	defer s.mu.Unlock()
 	var ids []string
 	for id, e := range s.entries {
-		if e.refs == 0 && !e.idle.After(before) {
+		if e.refs == 0 && e.opening == nil && !e.closing && !e.idle.After(before) {
 			ids = append(ids, id)
 		}
 	}
@@ -380,8 +449,8 @@ func (s *Store) idleTrees(before time.Time) []string {
 // Release returns one Open lease. After the store has closed it does nothing.
 func (s *Store) Release(treeID string) error { return s.release(treeID, true) }
 
-// release is Release; a walk or an observer passes used=false, so that a tree only walks
-// re-read still counts as idle and gets summarized.
+// release is Release; a walk or an observer passes used=false, so that a tree
+// only they re-read still counts as idle and gets summarized.
 func (s *Store) release(treeID string, used bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -436,7 +505,7 @@ func (s *Store) isClosed() bool {
 
 func (s *Store) leasedLocked() bool {
 	for _, e := range s.entries {
-		if e.refs != 0 {
+		if e.refs != 0 || e.opening != nil {
 			return true
 		}
 	}
@@ -504,10 +573,12 @@ func (s *Store) closeLocked() error {
 	s.closed = true
 	var errs []error
 	for id, e := range s.entries {
-		if e.closing {
-			continue // its evict closes it
+		if e.closing || e.opening != nil {
+			continue // its evict or open closes it
 		}
-		errs = append(errs, e.conns.close())
+		if err := e.conns.close(); err != nil {
+			errs = append(errs, err)
+		}
 		delete(s.entries, id)
 	}
 	if s.registry != nil {

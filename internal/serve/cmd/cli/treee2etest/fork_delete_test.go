@@ -4,9 +4,12 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
+	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/stretchr/testify/require"
@@ -45,6 +48,96 @@ func TestForkOfTreeSessionKeepsHistory(t *testing.T) {
 		require.Equal(t, 1, count(`SELECT COUNT(*) FROM sessions WHERE id = 'kid' AND parent_session_id = 'moved'`))
 	})
 	f.requireNothingShared(t)
+}
+
+// Fails if damaged-tree cleanup skips child registry entries.
+func TestDeleteDamagedTree(t *testing.T) {
+	f := newFixture(t)
+	f.run(t, "broken-root", "FIRST")
+	f.rush(t, "sessions", "fork", "broken-root", "--session", "broken-child", "--child")
+	prompt := filepath.Join(t.TempDir(), "damaged-prompt.txt")
+	require.NoError(t, os.WriteFile(prompt, []byte("later"), 0o600))
+	f.rush(t, "queue", "add", "--session", "broken-root", "--prompt-file", prompt)
+	f.breakTree(t, "broken-root")
+	out, stderr := f.output(t, "sessions", "delete", "broken-root", "--damaged")
+	flat := strings.Join(strings.Fields(out+stderr), " ")
+	require.Contains(t, flat, "2 session(s)")
+	require.Contains(t, flat, ".damaged-")
+	require.Zero(t, f.sharedCount(t, `SELECT COUNT(*) FROM queue_tasks`))
+	f.requireUnregistered(t, "broken-root")
+	f.requireUnregistered(t, "broken-child")
+}
+
+// Fails if the damaged option accepts a readable database.
+func TestDeleteDamagedRefusesReadableTree(t *testing.T) {
+	f := newFixture(t)
+	f.run(t, "readable", "KEEP")
+	_, stderr := f.failureOutput(t, "sessions", "delete", "readable", "--damaged")
+	require.Contains(t, strings.Join(strings.Fields(stderr), " "), "without --damaged")
+	require.Contains(t, f.rush(t, "sessions", "show", "readable", "--with-messages"), "KEEP")
+}
+
+// Fails if the normal delete path omits its damage hint.
+func TestDeleteDamagedHintForCorruptTree(t *testing.T) {
+	f := newFixture(t)
+	f.run(t, "hint", "HINT")
+	f.breakTree(t, "hint")
+	_, stderr := f.failureOutput(t, "sessions", "delete", "hint")
+	require.Contains(t, strings.Join(strings.Fields(stderr), " "), "retry with --damaged")
+}
+
+// Fails if deletion output hides the renamed damaged folder.
+func TestDeleteDamagedPrintsAside(t *testing.T) {
+	f := newFixture(t)
+	f.run(t, "aside", "ASIDE")
+	f.breakTree(t, "aside")
+	out, stderr := f.output(t, "sessions", "delete", "aside", "--damaged")
+	require.Contains(t, strings.Join(strings.Fields(out+stderr), " "), ".damaged-")
+	f.rush(t, "sessions", "reindex")
+	asideDirs, err := filepath.Glob(filepath.Join(f.data, "trees", "*damaged-*"))
+	require.NoError(t, err)
+	require.Len(t, asideDirs, 1)
+}
+
+// Fails if a missing tree database is not classified as damage.
+func TestDeleteDamagedMissingTree(t *testing.T) {
+	f := newFixture(t)
+	f.run(t, "missing", "MISSING")
+	store, err := treestore.New(context.Background(), f.data, 1)
+	require.NoError(t, err)
+	_, err = store.Resolve(context.Background(), "missing")
+	require.NoError(t, err)
+	require.NoError(t, store.Close())
+	dbs := f.treeDatabases(t)
+	require.Len(t, dbs, 1)
+	require.NoError(t, os.Remove(dbs[0]))
+	f.rush(t, "sessions", "delete", "missing", "--damaged")
+	f.requireUnregistered(t, "missing")
+}
+
+// Fails if hash lookup opens the damaged database instead of using the registry.
+func TestDeleteDamagedHashWithoutSummary(t *testing.T) {
+	f := newFixture(t)
+	f.run(t, "hash-damaged", "HASHED")
+	f.breakTree(t, "hash-damaged")
+	f.rush(t, "sessions", "delete", session.HashID("hash-damaged")[:8], "--damaged")
+	f.requireUnregistered(t, "hash-damaged")
+}
+
+// Fails if DeleteDamaged ignores held session locks.
+func TestDeleteDamagedRefusesHeldSessionLock(t *testing.T) {
+	f := newFixture(t)
+	f.run(t, "locked", "LOCKED")
+	f.breakTree(t, "locked")
+	lock, err := sessionlock.TryAcquireSessionLock(f.data, "locked")
+	require.NoError(t, err)
+	defer func() { require.NoError(t, lock.Release()) }()
+	_, stderr := f.failureOutput(t, "sessions", "delete", "locked", "--damaged")
+	flat := strings.Join(strings.Fields(stderr), " ")
+	require.Contains(t, flat, "lock is held or unknown")
+	require.NoError(t, lock.Release())
+	f.rush(t, "sessions", "delete", "locked", "--damaged")
+	f.requireUnregistered(t, "locked")
 }
 
 // delete removes the session, its queued work, registry entries and, with the
@@ -106,6 +199,15 @@ func TestDeleteWhileTreeIsOpen(t *testing.T) {
 	closeStore()
 	f.run(t, "other", "NEXT-TEXT")
 	require.Len(t, f.treeDatabases(t), 1)
+}
+
+func (f *fixture) failureOutput(t *testing.T, args ...string) (string, string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cmd, stdout, stderr := f.command(t, ctx, args...)
+	require.Error(t, cmd.Run(), "stdout: %s\nstderr: %s", stdout, stderr)
+	return stdout.String(), stderr.String()
 }
 
 // ageTree runs an update on the tree database of the session.

@@ -144,8 +144,8 @@ type recordedLiveRun struct {
 
 // recordedLiveRuns lists the live top-level sessions of the shared main store
 // and of every isolated agent-dbs store.
-func recordedLiveRuns(ctx context.Context, mainRoot string) ([]recordedLiveRun, error) {
-	runs, err := storeLiveRuns(ctx, filepath.Join(mainRoot, ".rush"), false)
+func recordedLiveRuns(ctx context.Context, mainRoot string, target ...string) ([]recordedLiveRun, error) {
+	runs, err := storeLiveRuns(ctx, filepath.Join(mainRoot, ".rush"), false, target...)
 	if err != nil {
 		return nil, err
 	}
@@ -158,7 +158,7 @@ func recordedLiveRuns(ctx context.Context, mainRoot string) ([]recordedLiveRun, 
 		if !active {
 			continue
 		}
-		more, err := storeLiveRuns(ctx, dataDir, true)
+		more, err := storeLiveRuns(ctx, dataDir, true, target...)
 		if err != nil {
 			return nil, err
 		}
@@ -224,8 +224,8 @@ func sessionLockHeld(dataDir, sessionID string) (bool, error) {
 // worktree: driven by a live `rush run` (it holds no session lock between
 // turns) or holding their session lock. Sub-agent sessions record the same
 // worktree and are left out: the operator stops the run, not its child.
-func storeLiveRuns(ctx context.Context, dataDir string, isolated bool) ([]recordedLiveRun, error) {
-	sessions, err := recordedSessions(ctx, dataDir)
+func storeLiveRuns(ctx context.Context, dataDir string, isolated bool, target ...string) ([]recordedLiveRun, error) {
+	sessions, err := recordedSessions(ctx, dataDir, target...)
 	if err != nil {
 		return nil, err
 	}
@@ -262,17 +262,18 @@ const recordedSessionsQuery = `SELECT s.id, s.workspace_root, COALESCE(d.host_id
 	WHERE s.workspace_root <> '' AND COALESCE(s.parent_session_id, '') = '' ORDER BY s.id`
 
 // recordedSessions reads those rows of the shared store and of every tree.
-func recordedSessions(ctx context.Context, dataDir string) ([]recordedSession, error) {
+func recordedSessions(ctx context.Context, dataDir string, target ...string) ([]recordedSession, error) {
 	found, err := sharedRecordedSessions(ctx, dataDir)
 	if err != nil {
 		return nil, err
 	}
-	inTrees, err := treeRecordedSessions(ctx, dataDir)
+	inTrees, err := treeRecordedSessions(ctx, dataDir, target...)
 	return append(found, inTrees...), err
 }
 
 // treeRecordedSessions fails on any tree it cannot read: that one may be live.
-func treeRecordedSessions(ctx context.Context, dataDir string) ([]recordedSession, error) {
+// With target it passes one whose summary names another worktree.
+func treeRecordedSessions(ctx context.Context, dataDir string, target ...string) ([]recordedSession, error) {
 	qctx, cancel := context.WithTimeout(ctx, worktreeSessionReadTimeout)
 	defer cancel()
 	tree := treestore.OpenReadOnly(qctx, dataDir)
@@ -294,7 +295,17 @@ func treeRecordedSessions(ctx context.Context, dataDir string) ([]recordedSessio
 		return rows.Err()
 	})
 	if err != nil {
-		return nil, fmt.Errorf("could not read the sessions of %s: %w", dataDir, err)
+		var unreadable *treestore.UnreadableError
+		if len(target) == 0 || !errors.As(err, &unreadable) || len(unreadable.Sessions) == 0 {
+			return nil, fmt.Errorf("could not read the sessions of %s: %w", dataDir, err)
+		}
+		for _, id := range unreadable.Sessions {
+			if summary, ok := tree.SummaryOf(qctx, id); ok && filepath.IsAbs(summary.WorkspaceRoot) && !sameWorktreePath(summary.WorkspaceRoot, target[0]) {
+				continue
+			}
+			return nil, fmt.Errorf("session %s cannot be read and may belong to this worktree; if its database is damaged, run `rush sessions delete %s --damaged`: %w", id, id, err)
+		}
+		return found, nil
 	}
 	return found, nil
 }

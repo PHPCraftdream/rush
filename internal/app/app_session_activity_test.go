@@ -6,14 +6,17 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/session"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	sessionfacts "github.com/PHPCraftdream/rush/internal/session/state/sessionfacts"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	sessionwake "github.com/PHPCraftdream/rush/internal/session/state/sessionwake"
+	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/stretchr/testify/require"
 )
@@ -202,7 +205,7 @@ func writeLockRecord(t *testing.T, dataDir, sessionID, pid string, age time.Dura
 }
 
 // Polling facts, as an open web tab does, does not count as use of a tree. Fails
-// without treestore.Observing in SessionActivityBatch.
+// without treestore.Observing in routed.Polling.
 func TestSessionActivityBatchOnlyObservesTrees(t *testing.T) {
 	h := newLoopHarness(t, func(_ *loopHarness, w http.ResponseWriter, _ []byte, _ bool, _ int) {
 		loopText(w, "a", "x", 1, 1)
@@ -221,4 +224,61 @@ func TestSessionActivityBatchOnlyObservesTrees(t *testing.T) {
 	after, open := trees.LastUse("polled")
 	require.True(t, open)
 	require.Equal(t, before, after)
+}
+
+// Fails without routed.Polling in SessionActivityBatch: the registry is then read
+// again for every session, at several steps.
+func TestSessionActivityBatchReadsTheRegistryOnce(t *testing.T) {
+	h := newLoopHarness(t, func(_ *loopHarness, w http.ResponseWriter, _ []byte, _ bool, _ int) {
+		loopText(w, "a", "x", 1, 1)
+	})
+	ctx := context.Background()
+	lookups := func(sessions int) int64 {
+		t.Helper()
+		var ids []string
+		for i := range sessions {
+			id := "shared-" + strconv.Itoa(sessions) + "-" + strconv.Itoa(i)
+			_, err := h.app.DB().ExecContext(ctx, `INSERT INTO sessions(id, title, updated_at, created_at) VALUES(?, ?, 1, 1)`, id, id)
+			require.NoError(t, err)
+			ids = append(ids, id)
+		}
+		var n atomic.Int64
+		batch, err := h.app.SessionActivityBatch(treestore.CountLookups(ctx, &n), ids)
+		require.NoError(t, err)
+		require.Len(t, batch.ByID, sessions)
+		return n.Load()
+	}
+	require.Equal(t, lookups(2), lookups(20))
+}
+
+// A test binary is a development build. Fails if New does not pass
+// treestore.KeepSchema when the config bars migrations.
+func TestDevBuildCreatesNoTreesInASharedDirectory(t *testing.T) {
+	for _, shared := range []bool{false, true} {
+		t.Run("shared="+strconv.FormatBool(shared), func(t *testing.T) {
+			isolateAppNewTestEnv(t)
+			ctx := context.Background()
+			dataDir := t.TempDir()
+			store, err := config.Init(dataDir, dataDir, false)
+			require.NoError(t, err)
+			if shared {
+				*store.DataDirSourceForTest() = config.DataDirSourceShared
+			}
+			require.Equal(t, !shared, store.MayMigrateData())
+			conn, err := db.Connect(ctx, dataDir)
+			require.NoError(t, err)
+			application, err := New(ctx, conn, store, SkipAgentSetup())
+			if err != nil {
+				_ = db.ReleaseConn(conn) // else Shutdown releases it
+			}
+			require.NoError(t, err)
+			t.Cleanup(application.Shutdown)
+
+			_, err = application.Sessions.CreateWithID(ctx, "root", "root")
+			require.NoError(t, err)
+			trees, err := filepath.Glob(filepath.Join(dataDir, "trees", "*", "tree.db"))
+			require.NoError(t, err)
+			require.Equal(t, shared, len(trees) == 0)
+		})
+	}
 }
