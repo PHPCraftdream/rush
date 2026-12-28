@@ -57,6 +57,7 @@ func TestSessionsInjectCmdRun_LiveLoopBetweenTurnsIsRunning(t *testing.T) {
 	driverHost := sessionhosts.NewHostStore(a.DB(), dataDir, os.Getpid(), "inject-driver-fixture")
 	driverHostID, err := driverHost.EnsureHost(ctx)
 	require.NoError(t, err)
+	driverHost.RouteSessions(cmdtest.RoutedBatchStore(a).TreeWriter)
 	require.NoError(t, driverHost.ClaimSessionDriver(ctx, driven.ID))
 	// A12 pattern: CloseKeepLock forgets the in-memory handle WITHOUT
 	// releasing the OS lock or deleting the host row/driver markers, so the

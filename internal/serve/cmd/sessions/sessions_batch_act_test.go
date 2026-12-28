@@ -188,13 +188,11 @@ func seedActMessage(t *testing.T, a *app.App, owner, text string) {
 	require.NoError(t, err)
 }
 
-// countActMessages returns the session's message row count through a fresh
-// connection (callers may have shut their seed app down).
+// countActMessages returns the session's message row count through a fresh,
+// routed connection (callers may have shut their seed app down).
 func countActMessages(t *testing.T, dataDir, sessionID string) int {
 	t.Helper()
-	conn, err := db.Connect(context.Background(), dataDir)
-	require.NoError(t, err)
-	defer func() { _ = db.ReleaseConn(conn) }()
+	conn := routedConnForTest(t, dataDir, sessionID)
 	var count int
 	require.NoError(t, conn.QueryRowContext(context.Background(),
 		`SELECT COUNT(*) FROM messages WHERE session_id = ?`, sessionID).Scan(&count))
@@ -303,11 +301,13 @@ func seedGcBatchSession(t *testing.T, a *app.App, id string) batchReadFixture {
 	ctx := context.Background()
 	sess, err := a.Sessions.CreateWithID(ctx, id, "gc batch fixture")
 	require.NoError(t, err)
-	_, err = a.DB().ExecContext(ctx,
+	f := seedBatchReadRoot(t, a, sess.ID)
+	// Backdate in the database holding the session (per_tree default).
+	_, err = f.conn.ExecContext(ctx,
 		`UPDATE sessions SET created_at = ? WHERE id = ?`,
 		time.Now().Add(-8*24*time.Hour).Unix(), sess.ID)
 	require.NoError(t, err)
-	return seedBatchReadRoot(t, a, sess.ID)
+	return f
 }
 
 // runBatchGc runs the real gc command with the given flags, returning
@@ -344,9 +344,7 @@ func TestSessionsGc_BatchHeldRootProtectsSession(t *testing.T) {
 	_, stderr = runBatchGc(t, cmd, false)
 	require.Contains(t, stderr, "kept session", "the real run keeps it too")
 
-	conn, err := db.Connect(context.Background(), dataDir)
-	require.NoError(t, err)
-	defer func() { _ = db.ReleaseConn(conn) }()
+	conn := routedConnForTest(t, dataDir, f.owner)
 	var count int
 	require.NoError(t, conn.QueryRowContext(context.Background(),
 		`SELECT COUNT(*) FROM sessions WHERE id = ?`, f.owner).Scan(&count))
@@ -361,8 +359,14 @@ func TestSessionsGc_LockedPingRetainedAndUnlockedPingDeleted(t *testing.T) {
 	require.NoError(t, err)
 	unlocked, err := a.Sessions.CreateWithID(ctx, "ping-y", "unlocked ping")
 	require.NoError(t, err)
-	_, err = a.DB().ExecContext(ctx, `UPDATE sessions SET created_at = ? WHERE id IN (?, ?)`, time.Now().Add(-2*time.Hour).Unix(), locked.ID, unlocked.ID)
-	require.NoError(t, err)
+	// Backdate each in the tree database holding it (per_tree default).
+	for _, id := range []string{locked.ID, unlocked.ID} {
+		writer, release, werr := cmdtest.RoutedBatchStore(a).OwnerWriter(ctx, id, a.DB())
+		require.NoError(t, werr)
+		_, err = writer.ExecContext(ctx, `UPDATE sessions SET created_at = ? WHERE id = ?`, time.Now().Add(-2*time.Hour).Unix(), id)
+		release()
+		require.NoError(t, err)
+	}
 	lock, err := sessionlock.TryAcquireSessionLock(a.Config().Options.DataDirectory, locked.ID)
 	require.NoError(t, err)
 	defer lock.Release()
@@ -372,12 +376,10 @@ func TestSessionsGc_LockedPingRetainedAndUnlockedPingDeleted(t *testing.T) {
 	_, stderr := runBatchGc(t, cmd, false)
 	require.Contains(t, stderr, "kept session")
 	require.Contains(t, stderr, "a turn holds the session lock")
-	conn, err := db.Connect(ctx, dataDir)
-	require.NoError(t, err)
-	defer func() { _ = db.ReleaseConn(conn) }()
 	for id, want := range map[string]int{locked.ID: 1, unlocked.ID: 0} {
 		var count int
-		require.NoError(t, conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions WHERE id = ?`, id).Scan(&count))
+		c := routedConnForTest(t, dataDir, id)
+		require.NoError(t, c.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions WHERE id = ?`, id).Scan(&count))
 		require.Equal(t, want, count, "session %s", id)
 	}
 }
@@ -387,9 +389,17 @@ func TestSessionsGc_LiveRunOwnerProtectsSession(t *testing.T) {
 	ctx := context.Background()
 	sess, err := a.Sessions.CreateWithID(ctx, "gc-live-run-owner", "live driver")
 	require.NoError(t, err)
-	_, err = a.DB().ExecContext(ctx, `UPDATE sessions SET created_at = ? WHERE id = ?`, time.Now().Add(-8*24*time.Hour).Unix(), sess.ID)
+	// Backdate in the tree holding the session, and route the driver marker
+	// there too.
+	writer, releaseWriter, werr := cmdtest.RoutedBatchStore(a).OwnerWriter(ctx, sess.ID, a.DB())
+	require.NoError(t, werr)
+	_, err = writer.ExecContext(ctx, `UPDATE sessions SET created_at = ? WHERE id = ?`, time.Now().Add(-8*24*time.Hour).Unix(), sess.ID)
+	releaseWriter()
 	require.NoError(t, err)
 	host := sessionhosts.NewHostStore(a.DB(), a.Config().Options.DataDirectory, 4321, "gc-live-owner")
+	// The driver marker must land in the tree holding the session, like the
+	// app's own host store routing.
+	host.RouteSessions(cmdtest.RoutedBatchStore(a).TreeWriter)
 	require.NoError(t, host.ClaimSessionDriver(ctx, sess.ID))
 	hostID := host.HostID()
 	host.CloseKeepLock()
@@ -400,9 +410,7 @@ func TestSessionsGc_LiveRunOwnerProtectsSession(t *testing.T) {
 	_, stderr := runBatchGc(t, cmd, false)
 	require.Contains(t, stderr, "kept session")
 	require.Contains(t, stderr, "live `rush run` loop still drives it")
-	conn, err := db.Connect(ctx, dataDir)
-	require.NoError(t, err)
-	defer func() { _ = db.ReleaseConn(conn) }()
+	conn := routedConnForTest(t, dataDir, sess.ID)
 	var count int
 	require.NoError(t, conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions WHERE id = ?`, sess.ID).Scan(&count))
 	require.Equal(t, 1, count, "GC must preserve the session owned by a live run loop")
@@ -447,10 +455,10 @@ func TestSessionsGc_BatchRetentionHonoursAge(t *testing.T) {
 	f := seedGcBatchSession(t, a, "gc-batch-age")
 	dataDir := a.Config().Options.DataDirectory
 	projectBatchRoot(t, f, "completed")
-	_, err := a.DB().ExecContext(ctx,
+	_, err := f.conn.ExecContext(ctx,
 		`UPDATE sessions SET created_at = ? WHERE id = ?`, time.Now().Unix(), f.owner)
 	require.NoError(t, err)
-	_, err = a.DB().ExecContext(ctx,
+	_, err = f.conn.ExecContext(ctx,
 		`UPDATE batch_nodes SET updated_at = ? WHERE root_id = ?`,
 		time.Now().Add(-8*24*time.Hour).Unix(), f.rootID)
 	require.NoError(t, err)
@@ -469,7 +477,7 @@ func TestSessionsGc_BatchRetentionHonoursAge(t *testing.T) {
 	require.Len(t, lines, 1, "only the batch_retention line is expected: %q", stdout)
 	require.Contains(t, lines[0], `"kind":"batch_retention"`)
 	require.Contains(t, lines[0], `"batch_nodes":0`, "8-day-old rows survive a 30d cutoff")
-	require.Equal(t, 3, countBatchNodes(t, dataDir, f.rootID), "nothing was purged at the 30d cutoff")
+	require.Equal(t, 3, countBatchNodes(t, routedConnForTest(t, dataDir, f.owner), f.rootID), "nothing was purged at the 30d cutoff")
 
 	// 1d cutoff: the same rows are now expired; the real run purges the root.
 	require.NoError(t, cmd.Flags().Set("jobs-older-than", "1d"))
@@ -477,7 +485,7 @@ func TestSessionsGc_BatchRetentionHonoursAge(t *testing.T) {
 		require.NoError(t, cmd.RunE(cmd, nil))
 	})
 	require.Contains(t, stdout, `"batch_nodes":1`, "the root count is purged at the 1d cutoff")
-	require.Equal(t, 0, countBatchNodes(t, dataDir, f.rootID), "the rows are gone")
+	require.Equal(t, 0, countBatchNodes(t, routedConnForTest(t, dataDir, f.owner), f.rootID), "the rows are gone")
 }
 
 // TestSessionsCompact_BatchLiveRootRefuses: a
@@ -639,11 +647,11 @@ func TestSessionsGc_TerminalRootDebtProtectsSession(t *testing.T) {
 	f := seedGcBatchSession(t, a, "gc-batch-debt")
 	dataDir := a.Config().Options.DataDirectory
 	projectBatchRoot(t, f, "completed")
-	_, err := a.DB().ExecContext(ctx,
+	_, err := f.conn.ExecContext(ctx,
 		`UPDATE batch_nodes SET announced = 1, announce_message_id = 'seed-msg' WHERE node_id = ? AND root_id = ?`,
 		f.rootID, f.rootID)
 	require.NoError(t, err)
-	_, err = a.DB().ExecContext(ctx,
+	_, err = f.conn.ExecContext(ctx,
 		`UPDATE batch_nodes SET notice_selected = 1, notice_kind = 'task', notice_state = 'completed',
 		 notice_cause = '', notice_sequence = 1, notice_ordinal = 0, delivery = 'pending', wake = 1
 		 WHERE node_id = ? AND parent_id = ?`, f.nodeA, f.rootID)
@@ -655,29 +663,24 @@ func TestSessionsGc_TerminalRootDebtProtectsSession(t *testing.T) {
 	require.Contains(t, stderr, "batch delivery debt", "the keep names the debt, not the terminal root")
 	_, stderr = runBatchGc(t, cmd, false)
 	require.Contains(t, stderr, "kept session", "the real run keeps it too")
-	require.Equal(t, 1, countSessions(t, dataDir, f.owner), "terminal completion debt protects from gc")
+	require.Equal(t, 1, countSessions(t, routedConnForTest(t, dataDir, f.owner), f.owner), "terminal completion debt protects from gc")
 	// Protection means nothing was wiped: every batch_nodes row survives.
-	require.Equal(t, 3, countBatchNodes(t, dataDir, f.rootID), "no batch row was deleted while protected")
+	require.Equal(t, 3, countBatchNodes(t, routedConnForTest(t, dataDir, f.owner), f.rootID), "no batch row was deleted while protected")
 
-	// Project the debt away (wake=0): the real run now collects the old,
+	// Settle the debt (delivered, wake=0): the real run now collects the old,
 	// empty session -- the guard was the debt.
-	conn, err := db.Connect(ctx, dataDir)
+	conn := routedConnForTest(t, dataDir, f.owner)
+	_, err = conn.ExecContext(ctx, `UPDATE batch_nodes SET wake = 0, delivery = 'done' WHERE node_id = ?`, f.nodeA)
 	require.NoError(t, err)
-	_, err = conn.ExecContext(ctx, `UPDATE batch_nodes SET wake = 0 WHERE node_id = ?`, f.nodeA)
-	require.NoError(t, err)
-	require.NoError(t, db.ReleaseConn(conn))
 
 	_, stderr = runBatchGc(t, cmd, false)
 	require.Contains(t, stderr, "deleted 1 session(s)", "without the debt the terminal root no longer protects")
-	require.Equal(t, 0, countSessions(t, dataDir, f.owner), "the session was collected")
+	require.Equal(t, 0, countSessions(t, routedConnForTest(t, dataDir, f.owner), f.owner), "the session was collected")
 }
 
 // countBatchNodes returns the batch_nodes row count for one root id.
-func countBatchNodes(t *testing.T, dataDir, rootID string) int {
+func countBatchNodes(t *testing.T, conn *sql.DB, rootID string) int {
 	t.Helper()
-	conn, err := db.Connect(context.Background(), dataDir)
-	require.NoError(t, err)
-	defer func() { _ = db.ReleaseConn(conn) }()
 	var count int
 	require.NoError(t, conn.QueryRowContext(context.Background(),
 		`SELECT COUNT(*) FROM batch_nodes WHERE root_id = ?`, rootID).Scan(&count))
@@ -685,11 +688,8 @@ func countBatchNodes(t *testing.T, dataDir, rootID string) int {
 }
 
 // countSessions returns the sessions-row count for one id.
-func countSessions(t *testing.T, dataDir, sessionID string) int {
+func countSessions(t *testing.T, conn *sql.DB, sessionID string) int {
 	t.Helper()
-	conn, err := db.Connect(context.Background(), dataDir)
-	require.NoError(t, err)
-	defer func() { _ = db.ReleaseConn(conn) }()
 	var count int
 	require.NoError(t, conn.QueryRowContext(context.Background(),
 		`SELECT COUNT(*) FROM sessions WHERE id = ?`, sessionID).Scan(&count))
