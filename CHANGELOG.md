@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Security: under a settings lock the web UI now asks for the password before it changes settings; a `--password` given to the server process no longer authorizes web clients.
+
 - Web queue cutover: for sessions the durable server queue owns, the composer and drawer render server-side work and legacy sessions keep tab-local behavior. Offline drafts are kept in tab memory (retained and replayed on reconnect, never silently lost); the reconnect `queue_status` carries an opt-in `reportMissing` flag so an accepted receipt settles an outstanding op while an explicit `missing` receipt is the only release that replays it with the same op id; sends whose outcome cannot be known are reported uncertain — surfaced as a `queue-uncertain` warning with a confirmation before retry/recover — and never auto-replayed. The composer's Interrupt/Inject disable without a served turn target, the drawer hides the idle send while busy without one, and in-flight operations show a visible pending count.
 
 - Web queue: `queue_send` with mode `inject` adds a message to the running turn at its next step. An unsent inject is returned to the queue; one whose delivery cannot be known is reported uncertain and never replayed.
