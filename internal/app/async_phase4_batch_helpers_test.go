@@ -164,7 +164,7 @@ func pp4BatchRowsForRoot(t *testing.T, application *App, rootID string) int64 {
 // the recovery election sees a dead OWN host after pp4CrashSimulate.
 func pp4ReserveUnannouncedRoot(t *testing.T, application *App, owner, toolCallID string) (root, node string) {
 	t.Helper()
-	res, err := session.NewBatchStore(application.DB()).Reserve(context.Background(), session.BatchReservation{
+	res, err := session.NewBatchStore(application.DB()).Routed(application.Sessions).Reserve(context.Background(), session.BatchReservation{
 		Owner: owner, Host: f6HostID(t, application), RunnerID: pp4BatchRunner, ToolCallID: toolCallID,
 		InputHash: "pp4-hash-" + toolCallID, Sequence: 1,
 		Root: session.BatchReservationNode{Values: db.ReserveBatchNodeParams{
@@ -210,7 +210,7 @@ func pp4SelectedNoticeCount(t *testing.T, application *App, sessionID string) in
 func pp4PullNotices(t *testing.T, application *App, owner string) int {
 	t.Helper()
 	ctx := context.Background()
-	pulled, err := session.NewBatchStore(application.DB()).BatchPullNotices(
+	pulled, err := session.NewBatchStore(application.DB()).Routed(application.Sessions).BatchPullNotices(
 		ctx, application.Messages, owner, pp4BuildBatchNoticeParams)
 	require.NoError(t, err)
 	return len(pulled)

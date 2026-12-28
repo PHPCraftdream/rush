@@ -329,7 +329,7 @@ func TestCLIQuotaPhaseExportsUnannouncedFinishAfterLatch(t *testing.T) {
 	// not-yet-terminal. Reserved through the real batch store with the App's
 	// actual host identity so the later sequence-fenced Project at sequence 2
 	// is accepted.
-	store := session.NewBatchStore(h.app.DB())
+	store := session.NewBatchStore(h.app.DB()).Routed(h.app.Sessions)
 	res, err := store.Reserve(ctx, session.BatchReservation{
 		Owner: owner, Host: f6HostID(t, h.app), RunnerID: f6BatchRunner, ToolCallID: "call-q-latch",
 		InputHash: "q-latch-hash", Sequence: 1,

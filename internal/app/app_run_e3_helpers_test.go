@@ -108,7 +108,7 @@ func e3BatchNoticeDeliveries(t *testing.T, application *App, owner string) []str
 func e3ReserveDelegationWithToken(t *testing.T, application *App, owner, toolCallID, childID string) (root, node string) {
 	t.Helper()
 	ctx := context.Background()
-	store := session.NewBatchStore(application.DB())
+	store := session.NewBatchStore(application.DB()).Routed(application.Sessions)
 	res, err := store.Reserve(ctx, session.BatchReservation{
 		Owner: owner, Host: f6HostID(t, application), RunnerID: f6BatchRunner, ToolCallID: toolCallID,
 		InputHash: "e3-hash-" + toolCallID, Sequence: 1,
@@ -152,7 +152,7 @@ func e3PublishHeldQuestion(t *testing.T, ctx context.Context, application *App, 
 		"the seeded node must carry a positive incarnation token (e3ReserveDelegationWithToken)")
 	marker := fmt.Sprintf("[batch-question node=%s token=%d sequence=1 depth=1 child=%s]\n", node, token, childSessionID)
 	text := marker + "SUB-AGENT QUESTION: " + question + "\nAnswer with inject_agent for this existing batch node; do not resume the delegation as a new generation."
-	require.NoError(t, session.NewBatchStore(application.DB()).BatchPublishQuestion(ctx, owner, node, token, marker, text))
+	require.NoError(t, session.NewBatchStore(application.DB()).Routed(application.Sessions).BatchPublishQuestion(ctx, owner, node, token, marker, text))
 }
 
 // e3BatchJobIdentityPresent requires exactly one completed batch ROOT row for

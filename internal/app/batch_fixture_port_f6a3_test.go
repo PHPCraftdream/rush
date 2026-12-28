@@ -16,7 +16,7 @@ import (
 // BatchReactionDebtExists over batch_nodes.
 func f6a3ReactionDebtExists(t *testing.T, application *App, owner string) bool {
 	t.Helper()
-	debt, err := session.NewBatchStore(application.DB()).BatchReactionDebtExists(context.Background(), owner)
+	debt, err := session.NewBatchStore(application.DB()).Routed(application.Sessions).BatchReactionDebtExists(context.Background(), owner)
 	require.NoError(t, err)
 	return debt
 }
@@ -26,7 +26,7 @@ func f6a3ReactionDebtExists(t *testing.T, application *App, owner string) bool {
 // instead of aborting the test on a transient one.
 func f6a3ReactionDebtExistsOK(t *testing.T, application *App, owner string) (debt, ok bool) {
 	t.Helper()
-	debt, err := session.NewBatchStore(application.DB()).BatchReactionDebtExists(context.Background(), owner)
+	debt, err := session.NewBatchStore(application.DB()).Routed(application.Sessions).BatchReactionDebtExists(context.Background(), owner)
 	return debt, err == nil
 }
 

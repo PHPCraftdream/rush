@@ -178,7 +178,7 @@ func TestBatchNoticeResultE2E_DurableRowAnswerReachesProviderOnce(t *testing.T) 
 			NoticeOrdinal: sql.NullInt64{Int64: 0, Valid: true}, NoticeCompleted: 1, Wake: 1,
 		}}}},
 	}
-	require.NoError(t, session.NewBatchStore(application.DB()).Project(context.Background(), proj))
+	require.NoError(t, session.NewBatchStore(application.DB()).Routed(application.Sessions).Project(context.Background(), proj))
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	_, err := application.RunNonInteractiveWithResult(ctx, io.Discard, "say done", RunOverrides{Origin: message.OriginCLI}, true, RunModeJSON, sessionID, false)

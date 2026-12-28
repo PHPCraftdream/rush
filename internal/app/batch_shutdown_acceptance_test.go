@@ -370,7 +370,7 @@ func newShutdownAcceptanceAppWithDecorator(t *testing.T, forced bool, handler ht
 
 	appCutoverWriter := application.batchCutoverWriter()
 	agent.BindCoordinatorBatchCutoverFacts(application.AgentCoordinator,
-		agent.NewBatchCutoverNodeFacts(session.NewBatchStore(appCutoverWriter), application.batchLiveReader, appCutoverWriter))
+		agent.NewBatchCutoverNodeFacts(session.NewBatchStore(appCutoverWriter).Routed(application.Sessions), application.batchLiveReader, appCutoverWriter))
 
 	require.NotNil(t, application.batchInstall, "batch-only: the batch runtime is installed through the app install path")
 	// REAL runner budgets, not zeros: a zero CommitTimeout/ControlTimeout/

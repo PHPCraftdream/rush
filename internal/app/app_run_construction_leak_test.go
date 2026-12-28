@@ -135,7 +135,7 @@ func TestSDKRunConstructionOwnersReturnToEmpty(t *testing.T) {
 	require.NotNil(t, application.batchInstall)
 	cutoverWriter := application.batchCutoverWriter()
 	agent.BindCoordinatorBatchCutoverFacts(application.AgentCoordinator,
-		agent.NewBatchCutoverNodeFacts(session.NewBatchStore(cutoverWriter), application.batchLiveReader, cutoverWriter))
+		agent.NewBatchCutoverNodeFacts(session.NewBatchStore(cutoverWriter).Routed(application.Sessions), application.batchLiveReader, cutoverWriter))
 	workDir := application.config.WorkingDir()
 	conn := application.DB()
 	dir := filepath.Join(workDir, "scope")
