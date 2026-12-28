@@ -160,7 +160,8 @@ func TestSessionsListCmdRun_OwnRunningJobIsRunningNotDone(t *testing.T) {
 	freshConn, err := db.Connect(ctx, dataDir)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Release(dataDir) })
-	_, err = freshConn.ExecContext(ctx,
+	ownerDB := cmdtest.FreshOwnerDB(t, dataDir, freshConn, parent.ID)
+	_, err = ownerDB.ExecContext(ctx,
 		`UPDATE batch_nodes SET state = 'completed', control_state = 'none', updated_at = ?
 		 WHERE owner_session_id = ? AND (tool_call_id = ? OR root_id IN
 			 (SELECT root_id FROM batch_nodes WHERE owner_session_id = ? AND tool_call_id = ?))`,

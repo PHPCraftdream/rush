@@ -38,7 +38,12 @@ func TestSessionsJobsCmdRun_TableAndForeignLiveHost(t *testing.T) {
 	q := db.New(a.DB())
 	_, err = q.RegisterAsyncHostRow(ctx, db.RegisterAsyncHostRowParams{ID: foreignID, Pid: 4242, Label: "other-rush", StartedAt: 1700000000})
 	require.NoError(t, err)
-	reserved, err := session.NewBatchStore(a.DB()).Reserve(ctx, session.BatchReservation{
+	// The owner's batch rows live in its tree database (per_tree default):
+	// reserve through the routed owner writer.
+	writer, releaseWriter, werr := cmdtest.RoutedBatchStore(a).OwnerWriter(ctx, sess.ID, a.DB())
+	require.NoError(t, werr)
+	t.Cleanup(releaseWriter)
+	reserved, err := session.NewBatchStore(writer).Reserve(ctx, session.BatchReservation{
 		Owner: sess.ID, Host: foreignID, RunnerID: "foreign-batch-runner",
 		ToolCallID: "foreign-batch-call", InputHash: "foreign-batch-hash", Sequence: 1,
 		Root: session.BatchReservationNode{Values: db.ReserveBatchNodeParams{Kind: "batch", Mode: sql.NullString{String: "parallel", Valid: true}, State: "running", ControlState: "none"}},
@@ -105,10 +110,10 @@ func TestSessionsJobsCmdRun_JSONDeadHostDeletesUnannouncedSubtree(t *testing.T) 
 	require.NoError(t, err)
 	f := seedBatchReadRoot(t, a, sess.ID)
 	var announced int
-	require.NoError(t, a.DB().QueryRowContext(ctx, `SELECT announced FROM batch_nodes WHERE node_id = ?`, f.rootID).Scan(&announced))
+	require.NoError(t, f.conn.QueryRowContext(ctx, `SELECT announced FROM batch_nodes WHERE node_id = ?`, f.rootID).Scan(&announced))
 	require.Zero(t, announced)
 	var beforeCount int
-	require.NoError(t, a.DB().QueryRowContext(ctx, `SELECT count(*) FROM batch_nodes WHERE root_id = ?`, f.rootID).Scan(&beforeCount))
+	require.NoError(t, f.conn.QueryRowContext(ctx, `SELECT count(*) FROM batch_nodes WHERE root_id = ?`, f.rootID).Scan(&beforeCount))
 	require.Equal(t, 3, beforeCount)
 	// Release the fixture's host lock (A12: the closer is the only handle):
 	// the probe must then read the host DEAD, like a crashed rush process.
@@ -123,9 +128,7 @@ func TestSessionsJobsCmdRun_JSONDeadHostDeletesUnannouncedSubtree(t *testing.T) 
 		require.NoError(t, jobsCmd.RunE(jobsCmd, []string{sess.ID}))
 	})
 	require.Empty(t, stdout)
-	conn, err := db.Connect(ctx, dataDir)
-	require.NoError(t, err)
-	defer func() { require.NoError(t, db.ReleaseConn(conn)) }()
+	conn := routedConnForTest(t, dataDir, sess.ID)
 	var afterCount int
 	require.NoError(t, conn.QueryRowContext(ctx, `SELECT count(*) FROM batch_nodes WHERE root_id = ?`, f.rootID).Scan(&afterCount))
 	require.Zero(t, afterCount)
