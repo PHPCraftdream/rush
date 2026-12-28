@@ -18,7 +18,7 @@ func TestBuildSessionLiveWork_RootOrdering(t *testing.T) {
 	}
 	setUpdatedAt := func(id string, updatedAt int64) {
 		t.Helper()
-		_, err := a.DB().ExecContext(ctx, "UPDATE batch_nodes SET updated_at = ? WHERE tool_call_id = ?", updatedAt, id)
+		_, err := ownerDB(t, a, sess.ID).ExecContext(ctx, "UPDATE batch_nodes SET updated_at = ? WHERE tool_call_id = ?", updatedAt, id)
 		require.NoError(t, err)
 	}
 

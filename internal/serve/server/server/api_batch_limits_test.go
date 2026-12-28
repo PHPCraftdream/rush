@@ -197,7 +197,7 @@ func TestBatchIntakeMatrixJoinedAndMixedFamilies(t *testing.T) {
 
 	// Every row got the server's limit, and the typed client sees the rows.
 	var unlimited int
-	require.NoError(t, f.app.DB().QueryRowContext(t.Context(),
+	require.NoError(t, rootDB(t, f.app, accepted.RootID).QueryRowContext(t.Context(),
 		`SELECT count(*) FROM batch_nodes WHERE kind = 'task' AND timeout_ns != ?`, int64(30*time.Minute)).Scan(&unlimited))
 	require.Zero(t, unlimited)
 	typed, err := f.apiClient(t, token).GetBatch(t.Context(), accepted.RootID)
@@ -221,7 +221,7 @@ func TestBatchIntakeMatrixOverTheNodeLimitStoresNothing(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, over.Status, string(over.Body))
 	require.Contains(t, string(over.Body), "more than 64 nodes")
 	var stored int
-	require.NoError(t, f.app.DB().QueryRowContext(t.Context(), `SELECT count(*) FROM batch_nodes`).Scan(&stored))
+	require.NoError(t, ownerDB(t, f.app, serviceSessionID(token2ID(t, f, token))).QueryRowContext(t.Context(), `SELECT count(*) FROM batch_nodes`).Scan(&stored))
 	require.Zero(t, stored)
 }
 
@@ -282,7 +282,7 @@ func TestBatchIntakeMatrixStopsExpandingAtTheNodeCeiling(t *testing.T) {
 		require.Contains(t, string(over.Body), "items[1].matrix", route)
 	}
 	var stored int
-	require.NoError(t, f.app.DB().QueryRowContext(t.Context(), `SELECT count(*) FROM batch_nodes`).Scan(&stored))
+	require.NoError(t, ownerDB(t, f.app, serviceSessionID(token2ID(t, f, token))).QueryRowContext(t.Context(), `SELECT count(*) FROM batch_nodes`).Scan(&stored))
 	require.Zero(t, stored)
 }
 
