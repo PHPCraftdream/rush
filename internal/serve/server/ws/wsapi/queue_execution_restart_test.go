@@ -152,6 +152,7 @@ func waitPerTreeSettled(t *testing.T, f *queueWireFixture, want string) string {
 	}
 }
 
+// perTreeDB is the database holding the session, whatever the layout.
 func perTreeDB(t *testing.T, f *queueWireFixture, read bool) *sql.DB {
 	t.Helper()
 	h, release, err := f.app.BatchOwnerDB(t.Context(), f.sessionID, read)
