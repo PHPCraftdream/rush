@@ -75,6 +75,7 @@ func TestSessionActivityBatch_MatchesSingle(t *testing.T) {
 
 	// deadhost: a marker whose host is provably dead (D5).
 	deadStore := sessionhosts.NewHostStore(h.app.DB(), h.dataDir, 4242, "dead")
+	deadStore.RouteSessions(session.NewBatchStore(h.app.DB()).Routed(h.app.Sessions).TreeWriter)
 	require.NoError(t, deadStore.ClaimSessionDriver(ctx, deadHost))
 	require.NoError(t, deadStore.SimulateCrashForTest())
 	// The crashed store keeps no host handle, so Close is a no-op; it is

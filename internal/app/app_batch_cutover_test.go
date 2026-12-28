@@ -70,11 +70,13 @@ func reserveBatch(t *testing.T, application *App, p session.BatchReservation) se
 	ctx := context.Background()
 	res, err := batchFixtureStore(t, application, p.Owner).Reserve(ctx, p)
 	require.NoError(t, err)
-	trees := application.Sessions.(interface{ Trees() *treestore.Store }).Trees()
-	treeID, err := trees.ResidentTree(ctx, p.Owner)
-	require.NoError(t, err)
-	if treeID != "" {
-		require.NoError(t, trees.AddRoot(ctx, res.Snapshot.Root.RootID, treeID))
+	// The single layout has no trees.
+	if routed, ok := application.Sessions.(interface{ Trees() *treestore.Store }); ok {
+		treeID, err := routed.Trees().ResidentTree(ctx, p.Owner)
+		require.NoError(t, err)
+		if treeID != "" {
+			require.NoError(t, routed.Trees().AddRoot(ctx, res.Snapshot.Root.RootID, treeID))
+		}
 	}
 	return res
 }
