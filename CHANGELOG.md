@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Web queue: the durable server queue now also serves sessions of the per-tree store: admission, execution, interrupt, inject and recovery after a restart, without opening idle trees.
+
 - Per-tree store: the session list no longer drops a session with a damaged database while another process is failing to open it.
 
 - `rush sessions gc` names the live run or the batch debt that keeps a session of the per-tree store, and kept sessions no longer use up `--max-sessions`.
