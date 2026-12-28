@@ -308,6 +308,7 @@ func (ts *turnStream) onStepFinish(stepResult fantasy.StepResult) error {
 
 	updatedSession, err := ts.applyStepUsage(stepResult)
 	if err != nil {
+		ts.recordPersistError(err)
 		return err
 	}
 	// The step's reaction is recorded BEFORE the abort checks: a step the
@@ -316,6 +317,7 @@ func (ts *turnStream) onStepFinish(stepResult fantasy.StepResult) error {
 	// reaction turn repeats without bound).
 	ts.stall.SetPhase("internal", "persist", "")
 	persistErr := ts.persistStepFinish()
+	ts.recordPersistError(errors.Join(finishErr, persistErr))
 	ts.a.getMailbox(ts.call.SessionID).ConfirmWebInjects() // the step was answered
 	if err := ts.enforceRunawayCaps(updatedSession); err != nil {
 		if persistErr != nil {
@@ -784,9 +786,14 @@ func (ts *turnStream) persistStepFinish() error {
 	if stepIsReaction(snap) {
 		// The batch one-transaction write marks the BATCH debt reacted
 		// (batch_nodes + session_notices, reacted_failed cleared on both).
-		// Nothing bound falls back to the plain update so the finish lands.
+		// Nothing bound, or a refused transaction, falls back to the plain
+		// update so the finish lands; the debt stays for one more Drain.
 		if store := batchCutoverReactionStore(ts.a.coord); store != nil {
-			return store.BatchReactionMarkReactedWithMessageUpdate(ts.genCtx, ts.a.messages, ts.call.SessionID, snap)
+			err := store.BatchReactionMarkReactedWithMessageUpdate(ts.genCtx, ts.a.messages, ts.call.SessionID, snap)
+			if err == nil {
+				return nil
+			}
+			slog.Warn("agent: reaction not recorded with the step finish", "session_id", ts.call.SessionID, "err", err)
 		}
 	}
 	return ts.a.messages.Update(ts.genCtx, snap)

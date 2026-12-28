@@ -86,6 +86,10 @@ func (s *ConfigStore) SettingsLocked() (bool, error) { return s.settings.Setting
 
 func (s *ConfigStore) CheckProcessPassword() error { return s.settings.CheckProcessPassword() }
 
+func (s *ConfigStore) VerifyLockPassword(password string) error {
+	return s.settings.VerifyLockPassword(password)
+}
+
 func (s *ConfigStore) LockSettings(scope Scope, password string) error {
 	return s.settings.LockSettings(scope, password)
 }
