@@ -242,7 +242,7 @@ func TestRunWithoutLayoutOptionUsesTreeStore(t *testing.T) {
 	path := filepath.Join(f.cwd, "rush.json")
 	raw, err := os.ReadFile(path)
 	require.NoError(t, err)
-	const option = `"store":{"layout":"per_tree"},`
+	const option = `,"store":{"layout":"per_tree"}`
 	require.Contains(t, string(raw), option)
 	require.NoError(t, os.WriteFile(path, []byte(strings.Replace(string(raw), option, "", 1)), 0o600))
 
