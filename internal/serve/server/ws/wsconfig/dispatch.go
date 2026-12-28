@@ -181,9 +181,10 @@ func refuseSettings(c *hub.Client, msg wire.WSMessage, code, text string) {
 }
 
 // admitSettingsWrite answers a refusal itself and reports false. The password
-// is verified on every write, so a new lock takes effect at once.
+// is verified on every write, so a new lock takes effect at once. API token
+// clients are not the web UI: their scopes and the store guard decide.
 func admitSettingsWrite(a *appPkg.App, c *hub.Client, msg wire.WSMessage) bool {
-	if !settingsWrites[msg.Type] {
+	if !settingsWrites[msg.Type] || c.HasAuth() {
 		return true
 	}
 	store := a.Store()
