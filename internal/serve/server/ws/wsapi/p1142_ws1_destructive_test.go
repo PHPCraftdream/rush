@@ -79,7 +79,8 @@ func TestHandleRerunMessage_ForeignWorkspaceRefusedHistoryIntact(t *testing.T) {
 	// app's own working dir is a non-git temp dir, i.e. a home process, so the
 	// non-empty foreign root fails appOwnsSession.)
 	foreignRoot := filepath.Join(t.TempDir(), "other-checkout")
-	_, err := f.a.DB().ExecContext(t.Context(),
+	ownerDB := rerunOwnerDB(t, f, f.sessionID)
+	_, err := ownerDB.ExecContext(t.Context(),
 		`UPDATE sessions SET workspace_root = ?, git_branch = 'feature-x' WHERE id = ?`,
 		foreignRoot, f.sessionID)
 	require.NoError(t, err)
@@ -252,7 +253,8 @@ func TestWS1_LegacyRowsAreOwnedByGitCheckoutServer(t *testing.T) {
 		// The fixture creates the session bound to THIS checkout's root (its
 		// own service); re-bind it to the pre-WS-1 shape -- workspace_root
 		// '' -- which is what the rerun target must be for this regression.
-		_, err := f.a.DB().ExecContext(t.Context(),
+		ownerDB := rerunOwnerDB(t, f, f.sessionID)
+		_, err := ownerDB.ExecContext(t.Context(),
 			`UPDATE sessions SET workspace_root = '' WHERE id = ?`, f.sessionID)
 		require.NoError(t, err)
 		row, err := f.a.Sessions.Get(t.Context(), f.sessionID)
