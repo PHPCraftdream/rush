@@ -1,6 +1,5 @@
 // The operator-facing control surface: cancel and interrupt-and-replace,
-// queueing and inject, busy/queue queries, the runWg admission gate, and
-// CancelAll shutdown.
+// queueing and inject, busy/queue queries, runWg admission gate, CancelAll.
 package agent
 
 import (
@@ -30,15 +29,11 @@ import (
 
 func (a *sessionAgent) Cancel(sessionID string) {
 	// Cancel only the in-flight generation (design §4): a bare interrupt
-	// (Ctrl-C, sessions kill, cost/token cap) must NOT discard durable
-	// queued user intent. Previously Cancel unconditionally cleared the
-	// queue — a latent second bug riding along with P0-2 that silently
-	// dropped anything a caller had queued moments earlier via QueueMessage
-	// for an unrelated reason. ClearQueue remains the one intentional
-	// "drop everything queued" operation. The mailbox (whose current.cancel
-	// is populated by beginGeneration in Run's loop and runTurn, and by
-	// beginCompact for synchronous compactions) is now the cancel target
-	// instead of activeRequests.
+	// must NOT discard durable queued user intent (a latent P0-2 rider bug
+	// silently dropped calls queued via QueueMessage). ClearQueue remains
+	// the one intentional "drop everything queued" operation; the mailbox
+	// (current.cancel populated by beginGeneration / beginCompact) is the
+	// cancel target instead of activeRequests.
 	//
 	// Falls back to dispatcherCancel when no generation is live yet: Run
 	// claims the mailbox (submit stores runCancel as dispatcherCancel) and
@@ -75,15 +70,12 @@ func (a *sessionAgent) QueueMessage(call SessionAgentCall) {
 	a.getMailbox(call.SessionID).Queue(call)
 }
 
-// InterruptAndReplace is the coordinator's single entry point for "interrupt
-// and replace" (design §4), replacing the QueueMessage+Cancel two-step that
-// P0-2 made self-defeating: Cancel deterministically wiped the very message
-// QueueMessage had just queued the line before. It atomically records call
-// as the replacement the current owner must run next, and cancels ONLY the
-// in-flight generation — leaving the dispatcher (Run's turn loop) alive to
-// drain the replacement via drainAfterCancel. Returns true when a turn was
-// actually interrupted; false when the session was idle (nothing to cancel —
-// the caller should queue call for the next Run itself).
+// InterruptAndReplace is the coordinator's single entry point for
+// "interrupt and replace" (design §4), replacing the QueueMessage+Cancel
+// two-step that P0-2 made self-defeating. It atomically records call as the
+// replacement the current owner must run next and cancels ONLY the
+// in-flight generation. Returns true when a turn was actually interrupted;
+// false when the session was idle (queue call for the next Run itself).
 func (a *sessionAgent) InterruptAndReplace(sessionID string, call SessionAgentCall) bool {
 	cancelFn, hadOwner := a.getMailbox(sessionID).InterruptAndReplace(call)
 	if !hadOwner {
@@ -110,10 +102,32 @@ func (a *sessionAgent) ActiveCallState(sessionID string) (SessionAgentCall, bool
 }
 
 // ActiveCallStateWithToken is the internal compare-and-act snapshot used by
-// coordinator interrupt delivery. ActiveCallState remains unchanged for
-// compatibility with existing control implementations and test doubles.
+// coordinator interrupt delivery.
 func (a *sessionAgent) ActiveCallStateWithToken(sessionID string) (SessionAgentCall, mailboxpkg.ActiveCallToken, bool, bool) {
 	return a.getMailbox(sessionID).CurrentCallStateWithToken()
+}
+
+// InterruptAndCancelIfCurrent (branch 6, web queue plan 2.3b) runs the SAME
+// exact mailbox compare-and-act as InterruptAndReplaceIfCurrent — including
+// the FromDurableQueue no-Replacement guard — but CONFIRMS only when a live
+// generation cancel was found AND invoked: matched-with-nil-cancel (the
+// Submit-before-BeginGeneration window, the inter-turn drain) is a lost
+// CAS, never a confirmed interrupt. Legacy InterruptAndReplaceIfCurrent
+// semantics are unchanged.
+func (a *sessionAgent) InterruptAndCancelIfCurrent(sessionID string, call SessionAgentCall, token mailboxpkg.ActiveCallToken) bool {
+	cancelFn, matched := a.getMailbox(sessionID).InterruptAndReplaceIfCurrent(token, call)
+	if !matched || cancelFn == nil {
+		return false
+	}
+	cancelFn()
+	return true
+}
+
+// InstallTokenObserver (branch 6, web queue plan 2.3a) installs callback as
+// sessionID's mailbox token transition hook (SetTokenHook publishes the
+// current state synchronously under mb.Mu).
+func (a *sessionAgent) InstallTokenObserver(sessionID string, callback mailboxpkg.TokenTransitionFunc) {
+	a.getMailbox(sessionID).SetTokenHook(callback)
 }
 
 // InterruptAndReplaceIfCurrent delivers an interrupt only when token still
@@ -131,32 +145,25 @@ func (a *sessionAgent) InterruptAndReplaceIfCurrent(sessionID string, call Sessi
 }
 
 // InjectMessage — see SessionAgent interface comment. Persists immediately
-// (UI updates via the same pubsub path that handleSendMessage uses) and, if
-// the session is currently running, atomically queues the persisted row into
-// the mailbox's injects list (stamped with the current generation id) so the
-// next PrepareStep splices it into prepared.Messages without duplicating the
-// DB write. The atomic busy-check + inject (mailbox.injectIfBusy, design §5
-// stage 2.4) replaces the old non-atomic IsSessionBusy + injectQueue.Append
-// pair.
+// and, if the session is currently running, atomically queues the persisted
+// row into the mailbox's injects list (stamped with the current generation
+// id) so the next PrepareStep splices it into prepared.Messages. The atomic
+// busy-check + inject (mailbox.injectIfBusy, design §5 stage 2.4) replaces
+// the old non-atomic IsSessionBusy + injectQueue.Append pair.
 func (a *sessionAgent) InjectMessage(ctx context.Context, call SessionAgentCall) (message.Message, error) {
 	msg, err := a.createUserMessage(ctx, call)
 	if err != nil {
 		return message.Message{}, err
 	}
 	// Atomic busy-check + inject under one mb.Mu hold (design §5, stage 2.4):
-	// replaces the non-atomic IsSessionBusy + injectQueue.Append pair that
-	// had a window between check and append where the owner could finish and
-	// release to mbIdle. When the session is idle, the message lives only in
-	// the DB and is picked up by the next Run's preamble naturally.
+	// closes the check-then-append window; idle leaves the message DB-only.
 	a.getMailbox(call.SessionID).InjectIfBusy(msg)
 	return msg, nil
 }
 
 // tryAdmitRunWg atomically checks shuttingDown and registers one unit of
-// work in runWg — see admitMu's doc for why the check and the Add must be
-// one operation relative to CancelAll's own critical section (closes a
-// real "Add concurrently with Wait" race, P1-1). Returns false (does NOT
-// call Add) if shutdown has already begun.
+// work in runWg — one operation relative to CancelAll's critical section
+// (P1-1). Returns false (does NOT Add) if shutdown has already begun.
 func (a *sessionAgent) tryAdmitRunWg() bool {
 	a.admitMu.Lock()
 	defer a.admitMu.Unlock()
@@ -175,32 +182,20 @@ func (a *sessionAgent) ShuttingDown() bool {
 
 func (a *sessionAgent) CancelAll() (stillBusy bool) {
 	// Refuse all FUTURE Run() calls before touching anything else (closing
-	// review, blocker 1). This must come first and must live on the agent
-	// rather than the mailboxes: the sweep below can only latch mailboxes
-	// that already exist, and mailboxes are created lazily, so a Run for a
-	// session id the sweep never saw would otherwise get a fresh mailbox
-	// with stopped == false and run a full turn nothing will cancel.
+	// review, blocker 1). This must live on the agent, not the mailboxes:
+	// mailboxes are created lazily, so a Run for a session id the sweep
+	// never saw would otherwise get a fresh, unstopped mailbox and run a
+	// full turn nothing will cancel.
 	a.admitMu.Lock()
 	a.shuttingDown.Store(true)
 	a.admitMu.Unlock()
 
 	// Latch EVERY mailbox closed FIRST, before cancelling anything (round
-	// 14 review, P0-C). Ordering is what makes the shutdown terminal: a
-	// turn cancelled below immediately runs its cancel-handling branch,
-	// and that branch drains replacement/submitted and starts the NEXT
-	// turn. With `stopped` already latched, every drain refuses instead —
-	// so no new provider request can begin while we are trying to exit.
-	//
-	// This is also why it hard-stops rather than reusing Cancel(): Cancel
-	// deliberately targets only the current generation, leaving the
-	// dispatcher (runCancel, the whole-Run() context) alive precisely so a
-	// turn loop survives to run a replacement. Shutdown needs the opposite,
-	// so hardStop hands back the DISPATCHER cancel too and we fire it.
-	//
-	// Latching is unconditional rather than gated on the mailbox currently
-	// being owned: a Run() sitting between turns, or one that reaches its
-	// drain in the window between this sweep and process exit, must be
-	// refused as well.
+	// 14 review, P0-C): with `stopped` latched, every drain refuses instead
+	// of starting the NEXT turn, so no new provider request can begin while
+	// we are trying to exit. Hard-stop (not Cancel): shutdown needs the
+	// dispatcher cancel fired too, not a surviving turn loop. Latching is
+	// unconditional: a Run between turns must be refused as well.
 	for _, mb := range a.mailboxes.Seq2() {
 		dispatcherCancel, genCancel := mb.HardStop()
 		// Generation first, then dispatcher: the generation cancel is what
@@ -875,4 +870,9 @@ func (a batchStopPort) StopOwnersStore() *batchsession.BatchStore {
 func (a batchStopPort) RuntimeRunner() (batchcore.RunnerHandle, string) {
 	r, host, _ := batchRerunRuntime(a.c)
 	return r, host
+}
+
+// InstallWebInjectDrain arms sessionID's web-queue inject drain (plan 2.3b).
+func (a *sessionAgent) InstallWebInjectDrain(sessionID string, drain mailboxpkg.WebInjectDrain) {
+	a.getMailbox(sessionID).SetWebInjectDrain(drain)
 }

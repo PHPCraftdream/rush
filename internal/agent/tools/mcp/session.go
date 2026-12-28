@@ -11,6 +11,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent/tools/mcp/mcpdial"
 	"github.com/PHPCraftdream/rush/internal/config"
+	cfgmodel "github.com/PHPCraftdream/rush/internal/config/model"
 	"github.com/PHPCraftdream/rush/internal/kit/diag/version"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -29,28 +30,27 @@ func parseLevel(level mcp.LoggingLevel) slog.Level { //nolint:staticcheck // MCP
 	}
 }
 
-// ClientSession wraps an mcp.ClientSession with a context cancel function so
-// that the context created during session establishment is properly cleaned up
-// on close.
+// ClientSession wraps an SDK session and owns its connection context.
 type ClientSession struct {
 	*mcp.ClientSession
-	cancel         context.CancelFunc
-	promote        func() bool
-	terminal       func()
-	cleanup        func()
-	cancelOnce     sync.Once
-	closeOnce      sync.Once
-	closeDoneOnce  sync.Once
-	closeDone      chan struct{}
-	closeErr       error
-	closeStateMu   sync.Mutex
-	closeFinished  bool
-	afterClose     []func()
-	closeOwnerOnce sync.Once
-	closeQueueOnce sync.Once
-	closeStarted   bool
-	closeName      string
-	owner          *Owner
+	launchAdmission cfgmodel.MCPLaunchAdmission // immutable gate used to connect
+	cancel          context.CancelFunc
+	promote         func() bool
+	terminal        func()
+	cleanup         func()
+	cancelOnce      sync.Once
+	closeOnce       sync.Once
+	closeDoneOnce   sync.Once
+	closeDone       chan struct{}
+	closeErr        error
+	closeStateMu    sync.Mutex
+	closeFinished   bool
+	afterClose      []func()
+	closeOwnerOnce  sync.Once
+	closeQueueOnce  sync.Once
+	closeStarted    bool
+	closeName       string
+	owner           *Owner
 
 	operationMu   sync.Mutex
 	operationRefs int
@@ -802,12 +802,12 @@ func createSessionWithAdmission(ctx context.Context, name string, m config.MCPCo
 		return nil, err
 	}
 
-	// Keep the context live for the published SDK connection. The caller's
-	// operation context is intentionally not its lifetime context.
+	// Keep the published SDK connection independent of the caller's operation context.
 	slog.Debug("MCP client initialized", "name", name)
 	cleanup := mcpdial.Cleanup(transport)
 	return &ClientSession{
-		ClientSession: session,
+		ClientSession:   session,
+		launchAdmission: m.LaunchAdmission(),
 		cancel: func() {
 			stopInitTimer()
 			cancelSession(context.Canceled)

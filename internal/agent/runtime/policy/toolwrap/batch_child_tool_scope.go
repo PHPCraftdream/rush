@@ -208,6 +208,13 @@ func (d *driverDisposer) CancelAll() bool {
 	return busy
 }
 
+// DrainLiveTurns forwards the consent drain through the retained-scope wrapper.
+func (d *driverDisposer) DrainLiveTurns(ctx context.Context) {
+	if dr, ok := d.SessionAgent.(interface{ DrainLiveTurns(context.Context) }); ok {
+		dr.DrainLiveTurns(ctx)
+	}
+}
+
 func ReleaseScopeRefs(releases []func()) {
 	for _, release := range releases {
 		if release != nil {

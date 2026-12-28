@@ -171,7 +171,7 @@ func (p *modelsComponent) ResolveSessionModelsInternal(ctx context.Context, sess
 		if err != nil {
 			return nil, fmt.Errorf("failed to build models: %w", err)
 		}
-		p.host.setCachedModelPairIfCurrent(pairCacheKey, CachedModelPair{Smart: smartModel, Fast: fastModel}, cacheEpoch)
+		p.host.setCachedModelPairIfCurrent(ctx, pairCacheKey, CachedModelPair{Smart: smartModel, Fast: fastModel}, cacheEpoch)
 	}
 
 	resolved := &ResolvedOverrides{

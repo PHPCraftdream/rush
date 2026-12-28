@@ -772,15 +772,20 @@ func (o coordinatorCacheOps) GetCachedModelPair(key modelkit.ModelPairCacheKey) 
 	return modelkit.CachedModelPair{}, false, epoch
 }
 
-func (o coordinatorCacheOps) SetCachedModelPairIfCurrent(key modelkit.ModelPairCacheKey, pair modelkit.CachedModelPair, epoch uint64) {
+func (o coordinatorCacheOps) SetCachedModelPairIfCurrent(ctx context.Context, key modelkit.ModelPairCacheKey, pair modelkit.CachedModelPair, epoch uint64) {
 	o.c.modelCacheMu.Lock()
-	defer o.c.modelCacheMu.Unlock()
-
-	if o.c.modelCache == nil || o.c.modelCacheEpoch != epoch {
+	if cache, ok := o.c.modelCache.(*modelkit.BoundedModelPairCache); ok {
+		o.c.modelCacheMu.Unlock()
+		publish := cache.ConsentPublication(ctx, key, pair)
+		o.c.modelCacheMu.Lock()
+		defer o.c.modelCacheMu.Unlock()
+		if o.c.modelCache == cache && o.c.modelCacheEpoch == epoch {
+			publish()
+		}
 		return
 	}
-	if cache, ok := o.c.modelCache.(*modelkit.BoundedModelPairCache); ok {
-		cache.Set(key, pair)
+	defer o.c.modelCacheMu.Unlock()
+	if o.c.modelCache == nil || o.c.modelCacheEpoch != epoch {
 		return
 	}
 	if cache, ok := o.c.modelCache.(interface {
@@ -801,7 +806,7 @@ func (c *coordinator) getCachedModelPair(key modelkit.ModelPairCacheKey) (modelk
 }
 
 func (c *coordinator) setCachedModelPairIfCurrent(key modelkit.ModelPairCacheKey, pair modelkit.CachedModelPair, epoch uint64) {
-	coordinatorCacheOps{c: c}.SetCachedModelPairIfCurrent(key, pair, epoch)
+	coordinatorCacheOps{c: c}.SetCachedModelPairIfCurrent(context.Background(), key, pair, epoch)
 }
 
 func (h coordinatorModelsHost) Cfg() *config.ConfigStore   { return h.coordinator.cfg }

@@ -49,11 +49,11 @@ func toolNameSuggestion(missing string, available []string) string {
 	for _, candidate := range available {
 		lower := strings.ToLower(candidate)
 		if strings.HasPrefix(lower, missing) || strings.HasPrefix(missing, lower) {
-			if abs(len(lower)-len(missing)) <= 2 {
+			if d := len(lower) - len(missing); max(d, -d) <= 2 {
 				return candidate
 			}
 		}
-		dist := levenshtein(missing, lower)
+		dist := turnstep.EditDistance(missing, lower)
 		if dist <= 2 && (bestDist == -1 || dist < bestDist) {
 			best = candidate
 			bestDist = dist
@@ -88,36 +88,6 @@ func (a *sessionAgent) augmentUnknownToolResult(result message.ToolResult) messa
 		missing, strings.Join(available, ", "),
 	)
 	return result
-}
-
-func abs(n int) int {
-	if n < 0 {
-		return -n
-	}
-	return n
-}
-
-func levenshtein(a, b string) int {
-	if a == b {
-		return 0
-	}
-	prev := make([]int, len(b)+1)
-	curr := make([]int, len(b)+1)
-	for j := range prev {
-		prev[j] = j
-	}
-	for i := 1; i <= len(a); i++ {
-		curr[0] = i
-		for j := 1; j <= len(b); j++ {
-			cost := 1
-			if a[i-1] == b[j-1] {
-				cost = 0
-			}
-			curr[j] = min(prev[j]+1, curr[j-1]+1, prev[j-1]+cost)
-		}
-		prev, curr = curr, prev
-	}
-	return prev[len(b)]
 }
 
 // compositionPhase replaces runTurn's original bare bool sawToolBoundary.
@@ -434,8 +404,12 @@ func (ts *turnStream) streamCall(history []fantasy.Message, files []fantasy.File
 	} else if _, present := ts.historyIDs[ts.call.ExistingMessageID]; ts.call.ExistingMessageID != "" && present {
 		prompt = ""
 	}
+	maxRetries := agentcall.ProviderMaxRetries // branch 5 §2.2 no-repeat: a marked web execution settles once — zero provider retries
+	if ts.call.WebExecutionDone != nil {
+		maxRetries = 0
+	}
 	return fantasy.AgentStreamCall{
-		MaxRetries:       &agentcall.ProviderMaxRetries,
+		MaxRetries:       &maxRetries,
 		Prompt:           prompt,
 		Files:            files,
 		Messages:         history,

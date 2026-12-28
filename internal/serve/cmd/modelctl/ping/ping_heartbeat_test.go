@@ -39,7 +39,7 @@ func TestPingProviderRecordsHeartbeat(t *testing.T) {
 		SessionID: "ping-hb-test", Purpose: heartbeat.PurposePing, Role: "ping", Source: "per-call",
 	})
 
-	p, err := buildPingProvider(ctx, store, providerCfg, modelCfg, t.TempDir())
+	p, err := buildPingProvider(ctx, store, store.Config(), providerCfg, modelCfg, t.TempDir())
 	require.NoError(t, err)
 	lm, err := p.LanguageModel(ctx, "ping-model")
 	require.NoError(t, err)

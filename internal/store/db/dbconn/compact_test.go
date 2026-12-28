@@ -196,7 +196,9 @@ func TestCheckpointTruncateReaderSnapshotDoesNotBlockWriterForLongTimeout(t *tes
 	start := time.Now()
 	checkpointErr := CheckpointTruncate(ctx, conn)
 	require.Error(t, checkpointErr)
-	require.Less(t, time.Since(start), 2*time.Second, "busy checkpoint should not inherit the 30-second timeout")
+	// The bound separates the 100ms checkpoint wait from the 30s writer one; a
+	// loaded Windows runner took 3.6s for the short one.
+	require.Less(t, time.Since(start), 10*time.Second, "busy checkpoint should not inherit the 30-second timeout")
 	writer := make(chan error, 1)
 	go func() {
 		_, writeErr := conn.ExecContext(ctx, "INSERT INTO checkpoint_probe VALUES (2)")
@@ -205,7 +207,7 @@ func TestCheckpointTruncateReaderSnapshotDoesNotBlockWriterForLongTimeout(t *tes
 	select {
 	case err := <-writer:
 		require.NoError(t, err, "checkpoint must restore its connection timeout and not pin the writer")
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("writer blocked behind checkpoint")
 	}
 }

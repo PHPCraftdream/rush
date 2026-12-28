@@ -49,6 +49,12 @@ type CreateMessageParams struct {
 	// Origin marks the entry channel this message arrived through
 	// (message.OriginCLI/Web/SDK); empty = unspecified.
 	Origin Origin
+	// ProvidedID, when non-empty, becomes the row's id instead of a freshly
+	// minted UUID. The web queue's Phase E boundary uses it to insert the
+	// deterministic per-execution user row (plan 1.3:
+	// user_message_id = hash(execution_id)) inside its own marker
+	// transaction; every other caller leaves it empty.
+	ProvidedID string
 }
 
 type Service interface {

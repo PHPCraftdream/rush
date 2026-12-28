@@ -128,3 +128,19 @@ func TestStreamExitReason(t *testing.T) {
 	require.Equal(t, ExitIncompleteStream, StreamExitReason(&IncompleteStreamError{}, ""))
 	require.Empty(t, StreamExitReason(errors.New("x"), "Provider Error"))
 }
+
+// MUTATION: dropping !g.once from Run's retry condition sends the request twice.
+func TestToolInputGuardForbiddenReissueRunsOnce(t *testing.T) {
+	t.Parallel()
+	g, _ := newTestGuard()
+	g.ForbidReissue()
+	runaway := &RunawayToolInputError{Tool: "write", Reason: "too much"}
+	attempts, reissues := 0, 0
+	err := g.Run(func() (*fantasy.AgentResult, error) {
+		attempts++
+		return nil, runaway
+	}, func(*RunawayToolInputError) {}, func() { reissues++ })
+	require.ErrorIs(t, err, runaway)
+	require.Equal(t, 1, attempts)
+	require.Zero(t, reissues)
+}

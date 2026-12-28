@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -181,6 +182,10 @@ type Client struct {
 	// controlBytes is the analogous retained charge for control-plane
 	// dispatches, against its own budget.
 	controlBytes int
+	// queueNegotiated marks a connection whose queue-wire handshake (plan
+	// 2.0: the queue_snapshot probe) the server confirmed. Sticky for the
+	// connection's lifetime; read by the queue handlers only.
+	queueNegotiated atomic.Bool
 }
 
 // newClient constructs a Client with its per-connection handler queue/
@@ -197,6 +202,12 @@ func newClient(hub *Hub, conn *websocket.Conn) *Client {
 	c.startWorkers()
 	return c
 }
+
+// MarkQueueNegotiated confirms the queue-wire handshake on this connection.
+func (c *Client) MarkQueueNegotiated() { c.queueNegotiated.Store(true) }
+
+// QueueNegotiated reports the confirmed queue-wire handshake.
+func (c *Client) QueueNegotiated() bool { return c.queueNegotiated.Load() }
 
 // startWorkers launches the fixed pool of goroutines that drain workQueue.
 // Called once from newClient. Each worker loops for the connection's

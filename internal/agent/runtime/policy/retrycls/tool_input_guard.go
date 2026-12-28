@@ -69,6 +69,14 @@ type ToolInputGuard struct {
 	calls map[string]*toolInput
 	last  string // the call started last, for the messages
 	hint  string // set by the turn's one retry
+	once  bool   // the request must not be sent again
+}
+
+// ForbidReissue ends the turn on a hit instead of retrying it.
+func (g *ToolInputGuard) ForbidReissue() {
+	if g != nil {
+		g.once = true
+	}
 }
 
 // NewToolInputGuard builds one turn's guard.
@@ -171,7 +179,7 @@ func (g *ToolInputGuard) Run(attempt func() (*fantasy.AgentResult, error), disca
 		} else if !errors.As(err, &hit) {
 			return err
 		}
-		retry := hit != nil && g.hint == ""
+		retry := hit != nil && g.hint == "" && !g.once
 		if hit == nil || (!retry && err == nil) {
 			return err
 		}
