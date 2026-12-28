@@ -194,7 +194,8 @@ func TestSessionsInjectDurableQuestionGuard(t *testing.T) {
 	child, err := a.Sessions.CreateTaskSession(ctx, "call-inject-durable", owner.ID, "child")
 	require.NoError(t, err)
 
-	host, store := cmdtest.BatchSeedHost(t, a)
+	host, _ := cmdtest.BatchSeedHost(t, a)
+	store := cmdtest.OwnerBatchStore(t, a, owner.ID)
 	const token int64 = 7
 	res, err := store.Reserve(ctx, session.BatchReservation{
 		Owner: owner.ID, Host: host, RunnerID: "inject-durable-runner",
@@ -214,7 +215,10 @@ func TestSessionsInjectDurableQuestionGuard(t *testing.T) {
 		Parts: []message.ContentPart{message.ToolCall{ID: "call-q", Name: "ask_question", Input: "{}", Finished: true}},
 	})
 	require.NoError(t, err)
-	published, err := resume.Publish(ctx, a.DB(), resume.Ask{
+	ownerWriter, releaseOwner, err := cmdtest.RoutedBatchStore(a).OwnerWriter(ctx, owner.ID, a.DB())
+	require.NoError(t, err)
+	defer releaseOwner()
+	published, err := resume.Publish(ctx, ownerWriter, resume.Ask{
 		RootID: res.Snapshot.Root.RootID, NodeID: res.Snapshot.Nodes[1].NodeID,
 		OwnerSessionID: owner.ID, Token: token, AttemptOrdinal: 1,
 		ChildSessionID: child.ID, AssistantMessageID: askMsg.ID, ToolCallID: "call-q",
@@ -227,8 +231,10 @@ func TestSessionsInjectDurableQuestionGuard(t *testing.T) {
 	a.Shutdown()
 	conn, err := cmdtest.DBConnectForTest(t, dataDir)
 	require.NoError(t, err)
-	messages := message.NewService(db.New(conn))
-	sessions := coresession.NewService(db.New(conn), conn)
+	treeConn, releaseTree := routedSessionDBForTest(t, dataDir, conn, child.ID)
+	defer releaseTree()
+	messages := message.NewService(db.New(treeConn))
+	sessions := coresession.NewService(db.New(treeConn), treeConn)
 
 	runInjectErr := func() error {
 		cmd := NewSessionsInjectCmd()
@@ -248,12 +254,12 @@ func TestSessionsInjectDurableQuestionGuard(t *testing.T) {
 	}
 	messageCount := func() int {
 		var n int
-		require.NoError(t, conn.QueryRowContext(ctx, `SELECT count(*) FROM messages WHERE session_id = ?`, child.ID).Scan(&n))
+		require.NoError(t, treeConn.QueryRowContext(ctx, `SELECT count(*) FROM messages WHERE session_id = ?`, child.ID).Scan(&n))
 		return n
 	}
 	pendingCount := func() int {
 		var n int
-		require.NoError(t, conn.QueryRowContext(ctx, `SELECT count(*) FROM pending_injects WHERE session_id = ?`, child.ID).Scan(&n))
+		require.NoError(t, treeConn.QueryRowContext(ctx, `SELECT count(*) FROM pending_injects WHERE session_id = ?`, child.ID).Scan(&n))
 		return n
 	}
 
@@ -261,7 +267,7 @@ func TestSessionsInjectDurableQuestionGuard(t *testing.T) {
 	require.Zero(t, pendingCount(), "W: no pending inject row created")
 	require.Equal(t, 1, messageCount(), "W: only the original assistant ask message exists")
 
-	_, err = resume.Accept(ctx, conn, resume.AnswerInput{
+	_, err = resume.Accept(ctx, treeConn, resume.AnswerInput{
 		Ref: ref, Text: "8080", ActorSessionID: "answerer", ActorKind: "human",
 		RouteRevision: 1, AcceptedRevision: 1, AcceptedAt: time.Now().Unix(),
 	})
@@ -275,7 +281,7 @@ func TestSessionsInjectDurableQuestionGuard(t *testing.T) {
 		Parts: []message.ContentPart{message.ToolResult{ToolCallID: "call-q", Name: "ask_question", Content: "8080"}},
 	})
 	require.NoError(t, err)
-	_, err = resume.Consume(ctx, conn, ref, toolMsg.ID, 5)
+	_, err = resume.Consume(ctx, treeConn, ref, toolMsg.ID, 5)
 	require.NoError(t, err)
 	require.NoError(t, runInjectErr(), "consumed: allowed: consumption clears the durable block")
 	require.Equal(t, 1, pendingCount(), "consumed: legacy pending inject row created")
@@ -470,7 +476,9 @@ func TestSessionsInjectStatusCLI(t *testing.T) {
 	a.Shutdown()
 	conn, err := cmdtest.DBConnectForTest(t, dataDir)
 	require.NoError(t, err)
-	messages := message.NewService(db.New(conn))
+	treeConn, releaseTree := routedSessionDBForTest(t, dataDir, conn, sess.ID)
+	defer releaseTree()
+	messages := message.OnHandles(message.NewService(db.New(treeConn)), treeConn, treeConn)
 
 	runStatus := func(args []string, setFlags func(t *testing.T, cmd *cobra.Command)) (string, error) {
 		cmd := NewSessionsInjectCmd()

@@ -156,7 +156,8 @@ func SeedAuditRulesMigratedDB(t *testing.T, dataDir string, fixture AuditRulesFi
 // deletes the original).
 func SeedCmdBatchRootFor(t *testing.T, a *app.App, owner, host, callID string) string {
 	t.Helper()
-	res, err := session.NewBatchStore(a.DB()).Reserve(context.Background(), session.BatchReservation{
+	bs := OwnerBatchStore(t, a, owner)
+	res, err := bs.Reserve(context.Background(), session.BatchReservation{
 		Owner: owner, Host: host, RunnerID: "cmd-fixture-runner",
 		ToolCallID: callID, InputHash: "cmd-fixture-hash-" + callID, Sequence: 1,
 		Root: session.BatchReservationNode{Values: db.ReserveBatchNodeParams{
