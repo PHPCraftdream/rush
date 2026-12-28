@@ -13,6 +13,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/stretchr/testify/require"
 )
 
@@ -73,6 +74,7 @@ func TestBatchCommitDiagnosticsDoesNotAcquireExhaustedPool(t *testing.T) {
 	require.Equal(t, 1, values["pool_max_open"])
 	require.Equal(t, 1, values["pool_in_use"])
 	require.NotContains(t, fmt.Sprint(attrs), secret.Error())
+	require.Equal(t, "*errors.errorString", values["commit_error_type"], "an unclassified cause is still told apart by type")
 	require.Equal(t, diagnostic.Baseline.WaitCount, writer.Stats().WaitCount, "diagnostics must never enter the pool queue")
 	require.Equal(t, []any{"commit_kind", "unknown", "commit_phase", "unknown", "commit_error_class", "unknown"},
 		(appbatch.BatchCommitDiagnostics{}).Snapshot(batchDiagnosticPoisonError{}))
@@ -132,4 +134,34 @@ func TestBatchCommitDiagnosticsClassifiesOnlyObservedSQLiteBusy(t *testing.T) {
 	require.Equal(t, jobbatch.CommitPhaseAcquire, values["commit_phase"])
 	require.NotContains(t, fmt.Sprint(attrs), "SQLITE_BUSY", "raw driver text is not diagnostic metadata")
 	require.ErrorIs(t, runner.Close(ctx), jobbatch.ErrCommitFailed)
+}
+
+// A fault that never reached SQLite names its cause. MUTATION: dropping the
+// treestore.ErrClosed case leaves the class "unknown".
+func TestBatchCommitDiagnosticsNamesAClosedStoreAndAnEndedContext(t *testing.T) {
+	for want, cause := range map[string]error{
+		"tree_store_closed": treestore.ErrClosed,
+		"context_canceled":  context.Canceled,
+		"context_deadline":  context.DeadlineExceeded,
+	} {
+		t.Run(want, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			runner, err := jobbatch.NewRunner(ctx, jobbatch.RunnerConfig{
+				Limits:   jobbatch.Limits{MaxConcurrent: 1, MaxDepth: 2, MaxNodes: 4},
+				Executor: subprocessExecutor{}, ControlTimeout: time.Second, RecordRetention: 8,
+				CommitTimeout: time.Second,
+				CommitHook:    func(context.Context, jobbatch.Transition) error { return cause },
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer closeCancel()
+				_ = runner.Close(closeCtx)
+			})
+			_, fault := runner.Submit(ctx, jobbatch.SubmitRequest{Root: "r", Spec: jobbatch.OneItem(jobbatch.TaskSpec{Kind: "test"})})
+			require.ErrorIs(t, fault, jobbatch.ErrCommitFailed)
+			require.Contains(t, (appbatch.BatchCommitDiagnostics{}).Snapshot(fault), want)
+		})
+	}
 }
