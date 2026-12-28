@@ -308,6 +308,7 @@ func (ts *turnStream) onStepFinish(stepResult fantasy.StepResult) error {
 
 	updatedSession, err := ts.applyStepUsage(stepResult)
 	if err != nil {
+		ts.recordPersistError(err)
 		return err
 	}
 	// The step's reaction is recorded BEFORE the abort checks: a step the
@@ -316,6 +317,7 @@ func (ts *turnStream) onStepFinish(stepResult fantasy.StepResult) error {
 	// reaction turn repeats without bound).
 	ts.stall.SetPhase("internal", "persist", "")
 	persistErr := ts.persistStepFinish()
+	ts.recordPersistError(errors.Join(finishErr, persistErr))
 	ts.a.getMailbox(ts.call.SessionID).ConfirmWebInjects() // the step was answered
 	if err := ts.enforceRunawayCaps(updatedSession); err != nil {
 		if persistErr != nil {
