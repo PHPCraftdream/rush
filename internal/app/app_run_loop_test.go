@@ -29,7 +29,10 @@ import (
 	stopctl "github.com/PHPCraftdream/rush/internal/kit/fs/stopcontrol"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/writescope"
 	"github.com/PHPCraftdream/rush/internal/session"
+	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/stretchr/testify/require"
 )
 
@@ -486,15 +489,22 @@ func TestRunNonInteractive_FormerDelegationChildReacts(t *testing.T) {
 		loopText(w, "a", "first answer", 11, 3)
 	})
 	ctx := loopCtx(t)
-	rootOwner := h.sessionID
-	child, err := h.app.Sessions.CreateTaskSession(ctx, "former-child", rootOwner, "former-child")
-	require.NoError(t, err)
-	h.sessionID = child.ID
 	h.afterFirstTurn(func() {
-		// The harness-created task session and its parent share one tree;
-		// the delegation row is owned by that parent and targets this session.
-		f6ClaimDelegation(t, ctx, h.app, rootOwner, "deleg-1", h.sessionID)
-		f6CompleteDelegation(t, ctx, h.app, rootOwner, "deleg-1", "done", false)
+		// Between the turns a parent's delegation names the loop's session as
+		// its (finished) child: the sessions-table parent link plus a live,
+		// announced batch delegation that is then completed WITHOUT a wake
+		// notice (the child's own debt already drives the loop). A child shares
+		// its parent's database, so the parent is created in the loop's one.
+		conn := ownerDB(t, h.app, h.sessionID)
+		parent, err := coresession.NewService(db.New(conn), conn).CreateWithID(ctx, "former-parent", "former-parent")
+		require.NoError(t, err)
+		if routed, ok := h.app.Sessions.(interface{ Trees() *treestore.Store }); ok {
+			require.NoError(t, routed.Trees().AddChild(ctx, parent.ID, h.sessionID))
+		}
+		_, err = conn.ExecContext(ctx, `UPDATE sessions SET parent_session_id = ? WHERE id = ?`, parent.ID, h.sessionID)
+		require.NoError(t, err)
+		f6ClaimDelegation(t, ctx, h.app, parent.ID, "deleg-1", h.sessionID)
+		f6CompleteDelegation(t, ctx, h.app, parent.ID, "deleg-1", "done", false)
 		h.seedDebt()
 	})
 

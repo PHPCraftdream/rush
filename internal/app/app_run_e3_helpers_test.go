@@ -114,7 +114,6 @@ func e3BatchNoticeDeliveries(t *testing.T, application *App, owner string) []str
 func e3ReserveDelegationWithToken(t *testing.T, application *App, owner, toolCallID, childID string) (root, node string) {
 	t.Helper()
 	ctx := context.Background()
-	store := batchFixtureStore(t, application, owner)
 	res := reserveBatch(t, application, session.BatchReservation{
 		Owner: owner, Host: f6HostID(t, application), RunnerID: f6BatchRunner, ToolCallID: toolCallID,
 		InputHash: "e3-hash-" + toolCallID, Sequence: 1,
@@ -127,7 +126,7 @@ func e3ReserveDelegationWithToken(t *testing.T, application *App, owner, toolCal
 		}}}},
 	})
 	root, node = res.Snapshot.Root.RootID, res.Snapshot.Nodes[1].NodeID
-	start, err := store.BatchAnnounceStarted(ctx, application.Messages, owner, root,
+	start, err := session.NewBatchStore(application.DB()).Routed(application.Sessions).BatchAnnounceStarted(ctx, application.Messages, owner, root,
 		message.CreateMessageParams{
 			Role:  message.User,
 			Parts: []message.ContentPart{message.TextContent{Text: "e3 fixture delegation started"}},

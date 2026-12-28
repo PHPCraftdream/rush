@@ -219,10 +219,7 @@ func pp4SelectedNoticeCount(t *testing.T, application *App, sessionID string) in
 func pp4PullNotices(t *testing.T, application *App, owner string) int {
 	t.Helper()
 	ctx := context.Background()
-	writer, release, err := session.NewBatchStore(application.DB()).Routed(application.Sessions).OwnerWriter(ctx, owner, application.DB())
-	require.NoError(t, err)
-	defer release()
-	pulled, err := session.NewBatchStore(writer).BatchPullNotices(
+	pulled, err := session.NewBatchStore(application.DB()).Routed(application.Sessions).BatchPullNotices(
 		ctx, application.Messages, owner, pp4BuildBatchNoticeParams)
 	require.NoError(t, err)
 	return len(pulled)
