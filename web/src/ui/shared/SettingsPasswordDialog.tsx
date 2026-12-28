@@ -49,7 +49,7 @@ export class SettingsPasswordDialog extends AntiHookComponent<Record<string, nev
   protected useEffects(): void {
     super.useEffects();
     this.useEffect(listen, []);
-    this.useEffect("focusInput", this.focusInput);
+    this.useEffect("focusInput", this.focusInput, [settingsLock.getData().open]);
   }
 
   /** Puts the caret into the password field. */
