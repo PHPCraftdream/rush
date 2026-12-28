@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Per-tree store: `rush sessions reindex` rebuilds a missing or damaged tree registry from the tree folders and restores lost index entries and work pointers; before, such sessions could not be opened although their data was intact.
+
 - Per-tree store: one damaged tree database no longer stops `rush sessions gc` and `rush sessions purge`; they name it in a warning and clean the rest.
 
 - Per-tree store: several running processes no longer keep reopening each other's idle trees every ten seconds, and a passing failure to open a tree while a batch step is saved is retried instead of ending the process with exit code 70.

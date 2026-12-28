@@ -25,8 +25,13 @@ files of the data directory by hand.
 
 It drops all summaries and reads every tree again, without a time limit. No
 session data is changed. It is safe while other rush processes run: a tree one
-of them has open is left to that process. A tree that cannot be read stays
-unsummarized, is named, and makes the command fail.`,
+of them has open is left to that process. A tree that cannot be read is named
+and makes the command fail.
+
+It also registers tree folders the registry does not know, and rebuilds a
+registry that is missing or damaged; the damaged files are kept under another
+name. Stop every other rush process of the data directory before such a rebuild:
+the command refuses it otherwise.`,
 		Args: cobra.NoArgs,
 		Example: `
 rush sessions reindex
