@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Web queue: a message whose execution keeps failing before it starts is reported as failed with the reason after ten attempts; before, it was retried forever without a visible cause.
+
 - Per-tree store: a forced shutdown keeps the tree databases open like the shared one, so work that has not finished can still be written; `rush run` names the kind of the work it waits for.
 
 - Web queue: the durable server queue now also serves sessions of the per-tree store: admission, execution, interrupt, inject and recovery after a restart, without opening idle trees.
