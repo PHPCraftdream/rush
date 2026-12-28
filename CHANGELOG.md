@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Per-tree store: a forced shutdown keeps the tree databases open like the shared one, so work that has not finished can still be written; `rush run` names the kind of the work it waits for.
+
 - Web queue: the durable server queue now also serves sessions of the per-tree store: admission, execution, interrupt, inject and recovery after a restart, without opening idle trees.
 
 - Per-tree store: the session list no longer drops a session with a damaged database while another process is failing to open it.
