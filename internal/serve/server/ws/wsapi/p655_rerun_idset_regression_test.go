@@ -48,6 +48,7 @@ import (
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent"
 	appPkg "github.com/PHPCraftdream/rush/internal/app"
+	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
 )
@@ -503,8 +504,12 @@ func TestHandleRerunMessage_TransientBaselineListFailureDoesNotDuplicatePrompt(t
 	a.AgentCoordinator = mockCoord
 
 	// Install the decorator AFTER all setup rows are created and BEFORE
-	// launching the handler.
-	msgSvc := &listCallFailingMessages{Service: a.Messages, failOnNthList: 2}
+	// launching the handler. Bind the concrete service to the session's
+	// routed handles first; the decorator must preserve that binding.
+	write, read, release, err := routed.SessionHandles(ctx, a.Sessions, sessionID, a.DB(), a.DB())
+	require.NoError(t, err)
+	t.Cleanup(release)
+	msgSvc := &listCallFailingMessages{Service: message.OnHandles(a.Messages, write, read), failOnNthList: 2}
 	a.Messages = msgSvc
 
 	hub := newHub()
@@ -644,8 +649,12 @@ func TestHandleRerunMessage_SeedContentPinsEarlierIdenticalPromptOnFailedListPat
 	a.AgentCoordinator = mockCoord
 
 	// Install the decorator AFTER all setup rows are created and BEFORE
-	// launching the handler.
-	msgSvc := &listCallFailingMessages{Service: a.Messages, failOnNthList: 2}
+	// launching the handler. Bind the concrete service to the session's
+	// routed handles first; the decorator must preserve that binding.
+	write, read, release, err := routed.SessionHandles(ctx, a.Sessions, sessionID, a.DB(), a.DB())
+	require.NoError(t, err)
+	t.Cleanup(release)
+	msgSvc := &listCallFailingMessages{Service: message.OnHandles(a.Messages, write, read), failOnNthList: 2}
 	a.Messages = msgSvc
 
 	hub := newHub()

@@ -4,12 +4,13 @@ import (
 	"context"
 	"testing"
 
-	session "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/session"
+	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/stretchr/testify/require"
 )
 
 type effortCallSpy struct {
-	session.Service
+	coresession.Service
 	pairCalls []string
 	slotCalls []string
 }
@@ -101,7 +102,11 @@ func TestHandleSetSessionModels_EffortUpdatesOnlySentSlots(t *testing.T) {
 	})
 	require.Equal(t, EventResponse, reply.Type)
 	var smartNull, workerNull bool
-	require.NoError(t, a.DB().QueryRowContext(ctx, `SELECT smart_model_reasoning_effort IS NULL, worker_model_reasoning_effort IS NULL FROM sessions WHERE id = ?`, sess.ID).Scan(&smartNull, &workerNull))
+	ownerDB, release, err := session.NewBatchStore(a.DB()).Routed(spy.Service).
+		OwnerWriter(ctx, sess.ID, a.DB())
+	require.NoError(t, err)
+	defer release()
+	require.NoError(t, ownerDB.QueryRowContext(ctx, `SELECT smart_model_reasoning_effort IS NULL, worker_model_reasoning_effort IS NULL FROM sessions WHERE id = ?`, sess.ID).Scan(&smartNull, &workerNull))
 	require.True(t, smartNull)
 	require.True(t, workerNull)
 }
