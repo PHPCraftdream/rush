@@ -77,7 +77,6 @@ func TestEveryBatchStoreMethodHasARoute(t *testing.T) {
 // Older builds are shut out before a tree holds a durable root. Fails without
 // the FenceOlderWritersSQL call in byTree.
 func TestDurableSubmitFencesSharedBeforeTheTreeWrite(t *testing.T) {
-	t.Setenv(treestore.SwitchEnv, "1")
 	ctx := context.Background()
 	data := t.TempDir()
 	shared, err := db.Connect(ctx, data)

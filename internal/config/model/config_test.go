@@ -30,3 +30,11 @@ func TestTestConnectionGoogleKeyStaysOutOfURL(t *testing.T) {
 	require.Error(t, err)
 	require.NotContains(t, err.Error(), "google-key")
 }
+
+// Fails if an unset layout means anything but per_tree, or an explicit one is
+// overridden.
+func TestStoreEffectiveLayout(t *testing.T) {
+	require.Equal(t, "per_tree", StoreOptions{}.EffectiveLayout())
+	require.Equal(t, "single", StoreOptions{Layout: "single"}.EffectiveLayout())
+	require.Equal(t, "per_tree", StoreOptions{Layout: "per_tree"}.EffectiveLayout())
+}

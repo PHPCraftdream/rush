@@ -211,6 +211,11 @@ func reset(w http.ResponseWriter, r *http.Request, a *app.App) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"root": id, "owner": owner})
 }
 
+// ownerDB is the writer of the database holding the owner session.
+func ownerDB(ctx context.Context, a *app.App) (*sql.DB, func(), error) {
+	return session.NewBatchStore(a.DB()).Routed(a.Sessions).OwnerWriter(ctx, owner, a.DB())
+}
+
 // notices makes delayed and suppressed batch notices observable through the
 // PUBLIC session batch store projection: noticeNode (root.2) is completed with a
 // completed selected notice (delayed), suppressedNode (root.3) is completed without a notice
@@ -227,7 +232,13 @@ func notices(w http.ResponseWriter, r *http.Request, a *app.App) {
 		return
 	}
 	ctx := r.Context()
-	store := session.NewBatchStore(a.DB())
+	writer, release, err := ownerDB(ctx, a)
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	defer release()
+	store := session.NewBatchStore(writer)
 	host := a.BatchHostStore().HostID()
 	project := func(id string, withNotice bool) error {
 		node, err := store.BatchCLIGetNode(ctx, owner, rootID, id)
@@ -345,7 +356,13 @@ func seedQuestion(w http.ResponseWriter, r *http.Request, a *app.App) {
 	// lane never ran for this seeded ask, so write the park_published image
 	// the served answer's live fence reads (mirrors seedExactQuestionRouted
 	// keepMarker).
-	if _, err := a.DB().ExecContext(ctx,
+	writer, release, err := ownerDB(ctx, a)
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	defer release()
+	if _, err := writer.ExecContext(ctx,
 		`INSERT INTO batch_park_images (root_id, node_id, owner_session_id, logical_token, question_seq, kind, phase, question_token, charged, quiesced, projection_sequence, created_at)
 VALUES (?, ?, ?, ?, 1, 'park_published', 'waiting_for_answer', ?, 1, 0, 1, 1)`,
 		rootID, leaf.NodeID, owner, leaf.Token, leaf.Token); err != nil {

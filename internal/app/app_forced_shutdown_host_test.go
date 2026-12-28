@@ -54,7 +54,7 @@ func TestForcedShutdown_PinsHostLockAndRowsStayRunning(t *testing.T) {
 	// The live rows of a forced-shutdown host stay running until the process
 	// exits: no recovery may interrupt them through the still-alive lock.
 	var state string
-	require.NoError(t, h.app.DB().QueryRowContext(ctx,
+	require.NoError(t, ownerDB(t, h.app, h.sessionID).QueryRowContext(ctx,
 		`SELECT state FROM batch_nodes WHERE node_id = ?`, root).Scan(&state))
 	require.Equal(t, "running", state, "rows of a forced-shutdown host stay running until the process exits")
 }

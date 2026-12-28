@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
 )
@@ -73,8 +74,15 @@ func TestRunNonInteractiveRootKillsOwnBatchJobByStop(t *testing.T) {
 		// finish. (Checking the DB row as well makes the ordering
 		// production-proof, not stub-proof.)
 		case strings.HasPrefix(lastUser, "Async job call-bash () was stopped (batch_stop)"):
+			owner := liveSession.Load().(string)
+			writer, release, routeErr := session.NewBatchStore(liveApp.Load().DB()).Routed(liveApp.Load().Sessions).OwnerWriter(r.Context(), owner, liveApp.Load().DB())
+			if routeErr != nil {
+				http.Error(w, routeErr.Error(), http.StatusServiceUnavailable)
+				return
+			}
+			defer release()
 			var state string
-			err := liveApp.Load().DB().QueryRowContext(r.Context(), `SELECT state FROM batch_nodes WHERE owner_session_id = ? AND root_id = ? AND task_kind = 'shell'`, liveSession.Load().(string), extractedRootID.Load().(string)).Scan(&state)
+			err := writer.QueryRowContext(r.Context(), `SELECT state FROM batch_nodes WHERE owner_session_id = ? AND root_id = ? AND task_kind = 'shell'`, owner, extractedRootID.Load().(string)).Scan(&state)
 			if err != nil || state != "cancelled" {
 				http.Error(w, "terminal notice before the command row was cancelled: "+state, http.StatusServiceUnavailable)
 				return

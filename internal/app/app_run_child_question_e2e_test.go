@@ -42,6 +42,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
 )
@@ -159,15 +160,21 @@ func TestRunNonInteractive_ChildQuestionRoundTrip(t *testing.T) {
 					}
 					var held e3NodeRow
 					var heldChild sql.NullString
-					heldErr := application.DB().QueryRowContext(r.Context(),
-						`SELECT token, child_session_id, root_id FROM batch_nodes
-						 WHERE node_id = ?1 AND owner_session_id = ?2`, m[1], sessionID).
-						Scan(&held.token, &heldChild, &held.rootID)
-					if heldErr != nil {
-						t.Errorf("the held question's node row must exist at answer time: %v", heldErr)
+					writer, release, routeErr := session.NewBatchStore(application.DB()).Routed(application.Sessions).OwnerWriter(r.Context(), sessionID, application.DB())
+					if routeErr != nil {
+						t.Errorf("route held question owner: %v", routeErr)
 					} else {
-						held.childSessionID = heldChild.String
-						e3HeldRow.Store(held)
+						heldErr := writer.QueryRowContext(r.Context(),
+							`SELECT token, child_session_id, root_id FROM batch_nodes
+							 WHERE node_id = ?1 AND owner_session_id = ?2`, m[1], sessionID).
+							Scan(&held.token, &heldChild, &held.rootID)
+						release()
+						if heldErr != nil {
+							t.Errorf("the held question's node row must exist at answer time: %v", heldErr)
+						} else {
+							held.childSessionID = heldChild.String
+							e3HeldRow.Store(held)
+						}
 					}
 					// Requires package I (inject_agent -> held Ask bridge):
 					// non-interrupt inject_agent against a child with a committed
@@ -276,7 +283,7 @@ func TestRunNonInteractive_ChildQuestionRoundTrip(t *testing.T) {
 	// (token/child/root all frozen; mutation caught: any relaunch or cutover
 	// re-arms a new token or rebinds the child session).
 	var rootRows int
-	require.NoError(t, application.DB().QueryRowContext(context.Background(),
+	require.NoError(t, ownerDB(t, application, sessionID).QueryRowContext(context.Background(),
 		`SELECT COUNT(*) FROM batch_nodes
 		 WHERE owner_session_id = ? AND tool_call_id = 'call-agent' AND node_id = root_id`,
 		sessionID).Scan(&rootRows))
@@ -286,7 +293,7 @@ func TestRunNonInteractive_ChildQuestionRoundTrip(t *testing.T) {
 	var afterToken int64
 	var afterChild sql.NullString
 	var afterRoot string
-	require.NoError(t, application.DB().QueryRowContext(context.Background(),
+	require.NoError(t, ownerDB(t, application, sessionID).QueryRowContext(context.Background(),
 		`SELECT token, child_session_id, root_id FROM batch_nodes
 		 WHERE node_id = ? AND owner_session_id = ?`,
 		e3QuestionNode.Load(), sessionID).Scan(&afterToken, &afterChild, &afterRoot),
@@ -297,14 +304,14 @@ func TestRunNonInteractive_ChildQuestionRoundTrip(t *testing.T) {
 	require.Equal(t, e3QuestionToken.Load(), afterToken,
 		"the persisted token must equal the marker's token")
 	var questionRows, resolvedRows int
-	require.NoError(t, application.DB().QueryRowContext(context.Background(),
+	require.NoError(t, ownerDB(t, application, sessionID).QueryRowContext(context.Background(),
 		`SELECT COUNT(*), COALESCE(SUM(CASE WHEN delivery = 'void' AND wake = 0 THEN 1 ELSE 0 END), 0)
 		 FROM session_notices WHERE owner = ? AND kind = 'child_question'`,
 		sessionID).Scan(&questionRows, &resolvedRows))
 	require.Equal(t, 1, questionRows, "exactly one committed held-question notice")
 	require.Equal(t, 1, resolvedRows, "accepted answer closes the committed question notice")
 	var questionText string
-	require.NoError(t, application.DB().QueryRowContext(context.Background(),
+	require.NoError(t, ownerDB(t, application, sessionID).QueryRowContext(context.Background(),
 		`SELECT text FROM session_notices
 		 WHERE owner = ? AND kind = 'child_question' ORDER BY rowid LIMIT 1`,
 		sessionID).Scan(&questionText))

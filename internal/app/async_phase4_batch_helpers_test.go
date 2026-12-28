@@ -120,7 +120,13 @@ type pp4JobFact struct {
 // safe inside require.Eventually conditions and on helper goroutines. An
 // unreadable store reports ok=false, never a fake fact.
 func pp4JobFactRead(application *App, owner, callID string) (fact pp4JobFact, ok bool) {
-	err := application.DB().QueryRowContext(context.Background(),
+	writer, release, err := session.NewBatchStore(application.DB()).Routed(application.Sessions).
+		OwnerWriter(context.Background(), owner, application.DB())
+	if err != nil {
+		return pp4JobFact{}, false
+	}
+	defer release()
+	err = writer.QueryRowContext(context.Background(),
 		`SELECT state, cause, outcome_code, host_id, announced, wake, reacted
 			 FROM batch_nodes
 			 WHERE owner_session_id = ? AND tool_call_id = ? AND kind = 'batch' AND node_id = root_id
@@ -149,10 +155,14 @@ func pp4JobFactByCall(t *testing.T, application *App, owner, callID string) pp4J
 
 // pp4BatchRowsForRoot counts every batch_nodes row of one root (the subtree
 // deletion oracle: a deleted unannounced root leaves zero rows).
-func pp4BatchRowsForRoot(t *testing.T, application *App, rootID string) int64 {
+func pp4BatchRowsForRoot(t *testing.T, application *App, owner, rootID string) int64 {
 	t.Helper()
 	var rows int64
-	require.NoError(t, application.DB().QueryRowContext(context.Background(),
+	writer, release, err := session.NewBatchStore(application.DB()).Routed(application.Sessions).
+		OwnerWriter(context.Background(), owner, application.DB())
+	require.NoError(t, err)
+	defer release()
+	require.NoError(t, writer.QueryRowContext(context.Background(),
 		`SELECT COUNT(*) FROM batch_nodes WHERE root_id = ?`, rootID).Scan(&rows))
 	return rows
 }
@@ -164,7 +174,7 @@ func pp4BatchRowsForRoot(t *testing.T, application *App, rootID string) int64 {
 // the recovery election sees a dead OWN host after pp4CrashSimulate.
 func pp4ReserveUnannouncedRoot(t *testing.T, application *App, owner, toolCallID string) (root, node string) {
 	t.Helper()
-	res, err := session.NewBatchStore(application.DB()).Reserve(context.Background(), session.BatchReservation{
+	res := reserveBatch(t, application, session.BatchReservation{
 		Owner: owner, Host: f6HostID(t, application), RunnerID: pp4BatchRunner, ToolCallID: toolCallID,
 		InputHash: "pp4-hash-" + toolCallID, Sequence: 1,
 		Root: session.BatchReservationNode{Values: db.ReserveBatchNodeParams{
@@ -174,11 +184,10 @@ func pp4ReserveUnannouncedRoot(t *testing.T, application *App, owner, toolCallID
 			State: "running", ControlState: "none",
 		}}}},
 	})
-	require.NoError(t, err)
 	root, node = res.Snapshot.Root.RootID, res.Snapshot.Nodes[1].NodeID
 	// Pin the fixture's own premise: unannounced, live rows only.
 	var announced int64
-	require.NoError(t, application.DB().QueryRowContext(context.Background(),
+	require.NoError(t, ownerDB(t, application, owner).QueryRowContext(context.Background(),
 		`SELECT announced FROM batch_nodes WHERE node_id = ?`, root).Scan(&announced))
 	require.EqualValues(t, 0, announced, "the fixture root must be unannounced")
 	return root, node
@@ -210,7 +219,7 @@ func pp4SelectedNoticeCount(t *testing.T, application *App, sessionID string) in
 func pp4PullNotices(t *testing.T, application *App, owner string) int {
 	t.Helper()
 	ctx := context.Background()
-	pulled, err := session.NewBatchStore(application.DB()).BatchPullNotices(
+	pulled, err := session.NewBatchStore(application.DB()).Routed(application.Sessions).BatchPullNotices(
 		ctx, application.Messages, owner, pp4BuildBatchNoticeParams)
 	require.NoError(t, err)
 	return len(pulled)

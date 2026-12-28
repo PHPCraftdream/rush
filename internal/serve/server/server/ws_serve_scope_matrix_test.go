@@ -16,6 +16,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	appPkg "github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/config"
+	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
@@ -135,8 +136,12 @@ func TestServeWSCommandScopeMatrix(t *testing.T) {
 			// only new sessions are the explicitly allowed create_session calls.
 			_, err = f.app.Sessions.Get(t.Context(), victim.ID)
 			require.NoError(t, err, "a denied delete_session removed the session")
-			all, err := f.app.Sessions.List(t.Context())
-			require.NoError(t, err)
+			// A late broadcast of an earlier create may answer for a later one.
+			var all []session.Session
+			require.Eventually(t, func() bool {
+				all, err = f.app.Sessions.List(t.Context())
+				return err == nil && len(all) >= 1+created
+			}, 10*time.Second, 20*time.Millisecond, "sessions after the matrix")
 			require.Len(t, all, 1+created, "sessions after the matrix")
 		})
 	}

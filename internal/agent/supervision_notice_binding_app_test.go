@@ -97,6 +97,8 @@ func TestAppSupervisionNoticeStoreBinding(t *testing.T) {
 				diag.helperErrorClass = "config-options"
 				t.Fatalf("configured app options are unavailable")
 			}
+			// The batch below is reserved on the shared database.
+			store.Config().Options.Store.Layout = "single"
 			store.Config().Options.NoRealWorkspace = true
 			store.Config().Options.DisableProviderAutoUpdate = true
 			store.Config().Providers.Set("openaicompat", config.ProviderConfig{

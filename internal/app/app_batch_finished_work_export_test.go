@@ -165,11 +165,12 @@ func TestBatchFinishedWork_ChildLinkTraversalExportsDescendantTasks(t *testing.T
 		loopText(w, "a", "x", 1, 1)
 	})
 	ctx := context.Background()
-	parent, child := "batch-fw-parent", "batch-fw-child"
-	for _, id := range []string{parent, child} {
-		_, err := h.app.Sessions.CreateWithID(ctx, id, id)
-		require.NoError(t, err)
-	}
+	parent := "batch-fw-parent"
+	parentSession, err := h.app.Sessions.CreateWithID(ctx, parent, parent)
+	require.NoError(t, err)
+	childSession, err := h.app.Sessions.CreateTaskSession(ctx, "call-fw-p", parentSession.ID, "batch-fw-child")
+	require.NoError(t, err)
+	child := childSession.ID
 	task := testBatchTask(parent, "root-fw-p", "root-fw-p-t1", "completed", sql.NullString{})
 	task.childSessionID = nullString(child)
 	insertBatchNode(t, h.app, testBatchRoot(parent, "root-fw-p", "call-fw-p", "completed", 1))

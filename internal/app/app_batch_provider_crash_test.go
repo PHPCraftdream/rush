@@ -170,7 +170,7 @@ func newProviderCrashFixture(t *testing.T) *providerCrashFixture {
 		admissionWriteSSE(w, []string{admissionSSEText("cP", "IGNORED"), admissionSSEStop("cP", "stop")})
 	}, f.dataDir)
 	batchInstallDepsHook = previous
-	f.store = session.NewBatchStore(f.observing.batchCutoverWriter())
+	f.store = session.NewBatchStore(f.observing.DB()).Routed(f.observing.Sessions)
 	return f
 }
 
@@ -188,7 +188,7 @@ type providerCrashLeafPayload struct {
 // host's live root carries a leaf payload and returns the row plus its decoded
 // leaf payload (the binding/registry identity the design requires).
 func providerCrashAnnouncedRoot(
-	t *testing.T, store *session.BatchStore, ctx context.Context, host string,
+	t *testing.T, application *App, ctx context.Context, owner, host string,
 ) (db.BatchNode, providerCrashLeafPayload) {
 	t.Helper()
 	var found db.BatchNode
@@ -200,6 +200,7 @@ func providerCrashAnnouncedRoot(
 			t.Logf("last observed live roots for host %s: %v", host, seen.Load())
 		}
 	})
+	store := session.NewBatchStore(ownerDB(t, application, owner))
 	require.Eventually(t, func() bool {
 		roots, err := store.LiveRootsForHost(ctx, host)
 		if err != nil {
@@ -245,11 +246,12 @@ func providerCrashAnnouncedRoot(
 
 // runProviderCrashSweep executes one PRODUCTION recovery pass.
 func runProviderCrashSweep(
-	t *testing.T, store *session.BatchStore, owner string, dataDir string,
+	t *testing.T, application *App, owner string, dataDir string,
 ) map[string]session.BatchRecoveryOutcome {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
+	store := session.NewBatchStore(ownerDB(t, application, owner))
 	out, err := store.BatchSweepDeadHosts(ctx, owner, session.BatchSharedHostProbe(dataDir))
 	require.NoError(t, err)
 	return out
@@ -294,7 +296,7 @@ func TestAppBatchProviderCrashSubprocess(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, session.HostStatusAlive, probe,
 		"the child's host lock must still be held at kill time")
-	root, payload := providerCrashAnnouncedRoot(t, f.store, context.Background(), sig.Host)
+	root, payload := providerCrashAnnouncedRoot(t, f.observing, context.Background(), sig.Session, sig.Host)
 	require.NotEmpty(t, root.RootID)
 	require.NotEmpty(t, payload.RegistryID, "the payload must name the pinned registry identity")
 	require.NotEmpty(t, payload.Policy.DiskBindingID, "the payload must name the disk binding")
@@ -311,7 +313,7 @@ func TestAppBatchProviderCrashSubprocess(t *testing.T) {
 
 	// Step 5/6: production recovery over the SAME data dir, twice; the
 	// second pass must be a no-op and the notices must not duplicate.
-	pass1 := runProviderCrashSweep(t, f.store, sig.Session, f.dataDir)
+	pass1 := runProviderCrashSweep(t, f.observing, sig.Session, f.dataDir)
 	require.Len(t, pass1, 1, "recovery pass 1 must recover exactly the dead child host")
 	out1, ok := pass1[sig.Host]
 	require.True(t, ok)
@@ -328,7 +330,7 @@ func TestAppBatchProviderCrashSubprocess(t *testing.T) {
 	require.Zero(t, f.executor.starts.Load(),
 		"no node may re-execute at recovery time (replays dying at binding lookup still Start)")
 
-	pass2 := runProviderCrashSweep(t, f.store, sig.Session, f.dataDir)
+	pass2 := runProviderCrashSweep(t, f.observing, sig.Session, f.dataDir)
 	require.Empty(t, pass2, "recovery pass 2 must be a no-op")
 	// No app-service accessor exposes a notices count; the once-only
 	// property is asserted as pass1.Notices==0 (unannounced root) + pass2 (empty
@@ -373,8 +375,9 @@ func TestAppBatchProviderCrashAfterCompletionSubprocess(t *testing.T) {
 		return hostID != "" && sessionID != ""
 	}, 90*time.Second, 50*time.Millisecond, "the child must publish its identity info file")
 	var rootID string
+	store := session.NewBatchStore(ownerDB(t, f.observing, sessionID))
 	require.Eventually(t, func() bool {
-		roots, err := f.store.LiveRootsForHost(context.Background(), hostID)
+		roots, err := store.LiveRootsForHost(context.Background(), hostID)
 		if err != nil || len(roots) == 0 {
 			return false
 		}
@@ -383,7 +386,7 @@ func TestAppBatchProviderCrashAfterCompletionSubprocess(t *testing.T) {
 	}, 90*time.Second, 20*time.Millisecond, "the child's root must become live")
 	var committed db.BatchNode
 	require.Eventually(t, func() bool {
-		row, err := db.New(f.observing.batchCutoverWriter()).GetBatchRoot(
+		row, err := db.New(ownerDB(t, f.observing, sessionID)).GetBatchRoot(
 			context.Background(), db.GetBatchRootParams{RootID: rootID, OwnerSessionID: sessionID})
 		if err != nil {
 			return false
@@ -412,7 +415,7 @@ func TestAppBatchProviderCrashAfterCompletionSubprocess(t *testing.T) {
 	witnessBefore := providerCrashWitnessLines(f.witness)
 	require.Positive(t, witnessBefore)
 
-	pass := runProviderCrashSweep(t, f.store, sessionID, f.dataDir)
+	pass := runProviderCrashSweep(t, f.observing, sessionID, f.dataDir)
 	// The inline call completed and its result travelled as the persisted
 	// Tool result, which consumed the root in the same transaction (PDC):
 	// the root is announced/done, so it is no recovery candidate and the
@@ -423,7 +426,7 @@ func TestAppBatchProviderCrashAfterCompletionSubprocess(t *testing.T) {
 	require.Empty(t, pass, "a consumed committed root is not a recovery candidate: recovery has nothing to visit")
 	require.Zero(t, f.executor.starts.Load(), "recovery must not execute anything")
 
-	row, err := db.New(f.observing.batchCutoverWriter()).GetBatchRoot(
+	row, err := db.New(ownerDB(t, f.observing, sessionID)).GetBatchRoot(
 		context.Background(), db.GetBatchRootParams{RootID: rootID, OwnerSessionID: sessionID})
 	require.NoError(t, err, "the consumed committed root must survive recovery (retention reaps it later)")
 	require.NotEmpty(t, committed.State, "the root had reached a committed terminal state before the kill")

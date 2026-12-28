@@ -12,6 +12,7 @@ import (
 	"time"
 
 	session "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/stretchr/testify/require"
 )
 
@@ -23,6 +24,13 @@ type runQueueFaultSessions struct {
 	session.AgentDepthStore
 	armed atomic.Bool
 	calls atomic.Int64
+}
+
+func (f *runQueueFaultSessions) Trees() *treestore.Store {
+	if routed, ok := f.Service.(interface{ Trees() *treestore.Store }); ok {
+		return routed.Trees()
+	}
+	return nil
 }
 
 var errRunQueueFault = errors.New("fx: run queue unreadable")

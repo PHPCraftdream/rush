@@ -26,6 +26,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/sdk"
@@ -152,6 +153,7 @@ func TestOpenLibraryMode_PersistedWorkDirSessionSurvivesReopen(t *testing.T) {
 	conn, err := db.Connect(ctx, dataDir)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Release(dataDir) })
+	conn = cmdtest.FreshOwnerDB(t, dataDir, conn, sessionID)
 	sessions := session.NewService(db.New(conn), conn)
 	_, err = sessions.Get(ctx, sessionID)
 	require.NoError(t, err, "session must have been persisted to the on-disk DB")

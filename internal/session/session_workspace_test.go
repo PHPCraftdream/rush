@@ -475,10 +475,9 @@ func TestBrokenRegistryNeverFailsCreation(t *testing.T) {
 	}
 }
 
-// switchedTree opens the registry of dataDir under the tree data switch.
-func (f *wsFx) switchedTree(dataDir string) *treestore.Store {
+// routedTree opens the per_tree router of dataDir.
+func (f *wsFx) routedTree(dataDir string) *treestore.Store {
 	f.t.Helper()
-	f.t.Setenv(treestore.SwitchEnv, "1")
 	tree := treestore.OpenForLayout(f.ctx, dataDir, "per_tree")
 	require.NotNil(f.t, tree)
 	f.t.Cleanup(func() { require.NoError(f.t, tree.Close()) })
@@ -489,7 +488,7 @@ func (f *wsFx) switchedTree(dataDir string) *treestore.Store {
 // Fails if reserveTree stops indexing before the insert.
 func TestSessionIsReservedBeforeItsRow(t *testing.T) {
 	f := newWsFx(t)
-	tree := f.switchedTree(t.TempDir())
+	tree := f.routedTree(t.TempDir())
 	svc := f.treeService(tree)
 	_, err := svc.CreateWithID(f.ctx, "root", "root")
 	require.NoError(t, err)
@@ -520,7 +519,7 @@ func TestSessionIsReservedBeforeItsRow(t *testing.T) {
 func TestFailedReservationRefusesOnlyANamedID(t *testing.T) {
 	f := newWsFx(t)
 	dataDir := t.TempDir()
-	tree := f.switchedTree(dataDir)
+	tree := f.routedTree(dataDir)
 	svc := f.treeService(tree)
 	_, err := svc.CreateWithID(f.ctx, "root", "root")
 	require.NoError(t, err)
@@ -551,7 +550,7 @@ func TestFailedReservationRefusesOnlyANamedID(t *testing.T) {
 
 func TestRetryLeavesTheIndexCorrect(t *testing.T) {
 	f := newWsFx(t)
-	tree := f.switchedTree(t.TempDir())
+	tree := f.routedTree(t.TempDir())
 	svc, unindexed := f.treeService(tree), f.treeService(nil)
 	_, err := svc.CreateWithID(f.ctx, "root", "root")
 	require.NoError(t, err)
@@ -581,7 +580,7 @@ func TestUnavailableRegistryRefusesOnlyUnknownNamedIDs(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Join(dataDir, "trees"), 0o700))
 	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "trees", "tree_registry.db"),
 		[]byte(strings.Repeat("not a database\n", 512)), 0o600))
-	svc := f.treeService(f.switchedTree(dataDir))
+	svc := f.treeService(f.routedTree(dataDir))
 
 	// Fails if reserveTree stops refusing explicit ids.
 	_, err = svc.CreateWithID(f.ctx, "named", "named")

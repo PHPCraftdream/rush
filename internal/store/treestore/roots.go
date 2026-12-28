@@ -2,6 +2,7 @@ package treestore
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"slices"
@@ -31,22 +32,23 @@ func IsUnreadable(err error) bool {
 
 // ReadTrees calls read for every tree holding session data, one lease at a
 // time. It reads past a tree that fails and reports it in an *UnreadableError.
-func (s *Store) ReadTrees(ctx context.Context, read func(Conns) error) error {
-	_, err := s.ReadTreesAfter(ctx, "", read)
+// With only, it skips a tree whose trusted summary has none of those bits.
+func (s *Store) ReadTrees(ctx context.Context, read func(Conns) error, only ...WorkBits) error {
+	_, err := s.ReadTreesAfter(ctx, "", read, only...)
 	return err
 }
 
 // ReadTreesAfter is ReadTrees starting past the tree after and wrapping around,
 // so callers with a deadline reach every tree over several calls. next is the
 // last tree visited, or after if none was.
-func (s *Store) ReadTreesAfter(ctx context.Context, after string, read func(Conns) error) (next string, err error) {
+func (s *Store) ReadTreesAfter(ctx context.Context, after string, read func(Conns) error, only ...WorkBits) (next string, err error) {
 	if !s.Reserving() {
 		return after, nil
 	}
 	if s.unavailable != nil {
 		return after, &UnreadableError{Err: s.unavailable}
 	}
-	roots, err := s.treeRoots(ctx)
+	roots, err := s.workRoots(ctx, only)
 	if err != nil {
 		return after, &UnreadableError{Err: err}
 	}
@@ -77,13 +79,51 @@ func (s *Store) ReadTreesAfter(ctx context.Context, after string, read func(Conn
 	return next, &UnreadableError{Sessions: failed, Err: errors.Join(errs...)}
 }
 
+// ReadNamed is ReadTrees over the given trees only.
+func (s *Store) ReadNamed(ctx context.Context, treeIDs []string, read func(string, Conns) error) error {
+	var failed []string
+	var errs []error
+	for _, id := range treeIDs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := s.readTree(ctx, id, func(conns Conns) error { return read(id, conns) }); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			failed, errs = append(failed, id), append(errs, err)
+		}
+	}
+	if len(failed) == 0 {
+		return nil
+	}
+	return &UnreadableError{Sessions: failed, Err: errors.Join(errs...)}
+}
+
+// SummaryOf returns the summary of a session without parent, with the work of
+// its tree, if it has one that can be believed.
+func (s *Store) SummaryOf(ctx context.Context, sessionID string) (SessionSummary, bool) {
+	if !s.Reserving() || s.unavailable != nil {
+		return SessionSummary{}, false
+	}
+	out := SessionSummary{SessionID: sessionID}
+	// Any error, a registry without the tables included, means "read the tree".
+	err := s.registry.QueryRowContext(ctx, `SELECT r.workspace_root, r.updated_at, r.active_at, r.spent, r."row", m.work
+		FROM session_summaries r
+		JOIN tree_summaries m ON m.tree_id = r.tree_id AND m.format = ?
+		JOIN trees t ON t.tree_id = r.tree_id AND t.residency = ?
+		WHERE r.session_id = ? AND NOT EXISTS(SELECT 1 FROM tree_dirty d WHERE d.tree_id = r.tree_id)`,
+		summaryFormat, ResidencyTree, sessionID).Scan(&out.WorkspaceRoot, &out.UpdatedAt, &out.ActiveAt, &out.Spent, &out.Row, &out.Work)
+	return out, err == nil
+}
+
 // ReadTreesInTurn is ReadTreesAfter continuing where the previous call of this
 // Store stopped.
-func (s *Store) ReadTreesInTurn(ctx context.Context, read func(Conns) error) error {
+func (s *Store) ReadTreesInTurn(ctx context.Context, read func(Conns) error, only ...WorkBits) error {
 	s.mu.Lock()
 	after := s.turn
 	s.mu.Unlock()
-	next, err := s.ReadTreesAfter(ctx, after, read)
+	next, err := s.ReadTreesAfter(ctx, after, read, only...)
 	s.mu.Lock()
 	s.turn = next
 	s.mu.Unlock()
@@ -95,7 +135,7 @@ func (s *Store) readTree(ctx context.Context, treeID string, read func(Conns) er
 	if err != nil {
 		return err
 	}
-	return errors.Join(read(conns), s.Release(treeID))
+	return errors.Join(read(conns), s.release(treeID, false))
 }
 
 // treeRoots returns the roots whose session data is in their tree database.
@@ -114,4 +154,129 @@ func (s *Store) treeRoots(ctx context.Context) ([]string, error) {
 		roots = append(roots, id)
 	}
 	return roots, rows.Err()
+}
+
+// workRoots are the trees that may hold work of the only kinds: all of
+// treeRoots but those whose trusted summary has none of the bits.
+func (s *Store) workRoots(ctx context.Context, only []WorkBits) ([]string, error) {
+	var mask WorkBits
+	for _, bits := range only {
+		mask |= bits
+	}
+	if mask == 0 {
+		return s.treeRoots(ctx)
+	}
+	if ok, err := s.hasSummaryTables(ctx); err != nil || !ok {
+		if err != nil {
+			return nil, err
+		}
+		return s.treeRoots(ctx)
+	}
+	// One statement, so marks and bits belong to the same moment.
+	return s.registryStrings(ctx, `SELECT tree_id FROM trees t WHERE residency = ? AND (
+		EXISTS(SELECT 1 FROM tree_dirty d WHERE d.tree_id = t.tree_id)
+		OR NOT EXISTS(SELECT 1 FROM tree_summaries m WHERE m.tree_id = t.tree_id AND m.format = ? AND m.work & ? = 0))
+		ORDER BY tree_id`, ResidencyTree, summaryFormat, int64(mask))
+}
+
+// hasSummaryTables is false only for an observer of an older registry, which it
+// does not migrate.
+func (s *Store) hasSummaryTables(ctx context.Context) (bool, error) {
+	if !s.readOnly {
+		return true, nil
+	}
+	var tables int
+	err := s.registry.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'
+		AND name IN ('tree_summaries', 'session_summaries', 'tree_dirty')`).Scan(&tables)
+	return tables == 3, err
+}
+
+// HasTrees reports, from the registry alone, a tree holding session data.
+func (s *Store) HasTrees(ctx context.Context) (bool, error) {
+	if !s.Reserving() {
+		return false, nil
+	}
+	if s.unavailable != nil {
+		return false, s.unavailable
+	}
+	roots, err := s.treeRoots(ctx)
+	return len(roots) > 0, err
+}
+
+// SessionSummary is the registry copy of a session without parent.
+type SessionSummary struct {
+	SessionID     string
+	WorkspaceRoot string
+	UpdatedAt     int64
+	ActiveAt      int64    // newest update of the delegation subtree
+	Spent         float64  // own cost summed over that subtree
+	Row           []byte   // the session, encoded by the SummaryFunc
+	Work          WorkBits // of the whole tree; set by SummaryOf
+}
+
+// TreeSummary is a summary that can be believed: no writer marks the tree.
+type TreeSummary struct {
+	TreeID   string
+	Work     WorkBits
+	Sessions []SessionSummary
+}
+
+// Summaries returns the trusted summaries of the resident trees and the trees
+// that have to be opened instead.
+func (s *Store) Summaries(ctx context.Context) (trusted []TreeSummary, open []string, err error) {
+	if !s.Reserving() {
+		return nil, nil, nil
+	}
+	if s.unavailable != nil {
+		return nil, nil, s.unavailable
+	}
+	if ok, err := s.hasSummaryTables(ctx); err != nil {
+		return nil, nil, err
+	} else if !ok {
+		open, err = s.treeRoots(ctx)
+		return nil, open, err
+	}
+	// One statement, so marks and rows belong to the same moment.
+	rows, err := s.registry.QueryContext(ctx, `SELECT t.tree_id, m.work,
+			EXISTS(SELECT 1 FROM tree_dirty d WHERE d.tree_id = t.tree_id),
+			r.session_id, r.workspace_root, r.updated_at, r.active_at, r.spent, r."row"
+		FROM trees t
+		LEFT JOIN tree_summaries m ON m.tree_id = t.tree_id AND m.format = ?
+		LEFT JOIN session_summaries r ON r.tree_id = m.tree_id
+		WHERE t.residency = ? ORDER BY t.tree_id, r.session_id`, summaryFormat, ResidencyTree)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	last := ""
+	for rows.Next() {
+		var treeID string
+		var work, updated, active sql.NullInt64
+		var dirty bool
+		var id, workspace sql.NullString
+		var spent sql.NullFloat64
+		var row []byte
+		if err := rows.Scan(&treeID, &work, &dirty, &id, &workspace, &updated, &active, &spent, &row); err != nil {
+			return nil, nil, err
+		}
+		first := treeID != last
+		last = treeID
+		if dirty || !work.Valid {
+			if first {
+				open = append(open, treeID)
+			}
+			continue
+		}
+		if first {
+			trusted = append(trusted, TreeSummary{TreeID: treeID, Work: WorkBits(work.Int64)})
+		}
+		if id.Valid {
+			tree := &trusted[len(trusted)-1]
+			tree.Sessions = append(tree.Sessions, SessionSummary{
+				SessionID: id.String, WorkspaceRoot: workspace.String,
+				UpdatedAt: updated.Int64, ActiveAt: active.Int64, Spent: spent.Float64, Row: row,
+			})
+		}
+	}
+	return trusted, open, rows.Err()
 }

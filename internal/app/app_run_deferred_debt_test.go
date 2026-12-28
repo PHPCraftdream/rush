@@ -81,7 +81,7 @@ func runWithBGShellNotice(t *testing.T, autoResume bool, timeout time.Duration) 
 
 func bgShellNotices(t *testing.T, r bgShellRun) []db.SessionNotice {
 	t.Helper()
-	notices, err := db.New(r.app.DB()).ListSessionNoticesForOwner(context.Background(), r.sessionID)
+	notices, err := db.New(ownerDB(t, r.app, r.sessionID)).ListSessionNoticesForOwner(context.Background(), r.sessionID)
 	require.NoError(t, err)
 	return notices
 }

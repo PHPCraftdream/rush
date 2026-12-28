@@ -8,6 +8,15 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Per-tree store: a forced shutdown keeps the tree databases open like the shared one, so work that has not finished can still be written; `rush run` names the kind of the work it waits for.
+
+- Web queue: the durable server queue now also serves sessions of the per-tree store: admission, execution, interrupt, inject and recovery after a restart, without opening idle trees.
+
+- Per-tree store: the session list no longer drops a session with a damaged database while another process is failing to open it.
+
+- `rush sessions gc` names the live run or the batch debt that keeps a session of the per-tree store, and kept sessions no longer use up `--max-sessions`.
+
+- Per-tree store: an interrupted deletion of a session no longer loses its saved permissions and queue records; the deletion is finished by the next run or the session stays whole.
 - A failed write of a turn step (the final answer or its usage) now fails the run with that error; before, the error was dropped and the run could end without an answer or a cause. When only the reaction marker cannot be recorded, the answer is still saved and the cause is logged.
 
 - Security: under a settings lock the web UI now asks for the password before it changes settings; a `--password` given to the server process no longer authorizes web clients.
@@ -147,6 +156,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 - Fixed: `sessions list` and `sessions status` no longer create `-wal`/`-shm` files beside a cleanly closed session database.
 
 - Web: the sitter is saved per session, so a reload restores a tab's own sitter and turning it off no longer erases another session's.
+
+- Breaking: `options.store.layout` is `per_tree` unless set to `single`: each new session tree keeps its data in its own database under `trees/` in the data directory; existing sessions stay in the shared store. It cannot be undone for a data directory: once the first tree holds data, older rush builds can no longer open it. Lists and `rush run --continue` read per-tree summaries from the tree registry; `rush sessions reindex` rebuilds them after a power failure or a manual copy of the data directory. See `docs/session-operations.md`. Stop every rush process using the data directory before the first tree is created: a process already running does not check the barrier again.
 
 - CLI models: a CLI model that orchestrates now has rush's own `agent` tool and only the built-in tools its turn holds; `claude` loses its own `Task` and `Agent` when `agent` is offered, and the CLIs' MCP tool-call limits are raised.
 

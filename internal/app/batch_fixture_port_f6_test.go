@@ -43,8 +43,8 @@ func f6HostID(t *testing.T, application *App) string {
 func f6ReserveDelegation(t *testing.T, application *App, owner, toolCallID, childID, taskKind, state string) (root, node string) {
 	t.Helper()
 	ctx := context.Background()
-	store := session.NewBatchStore(application.DB())
-	res, err := store.Reserve(ctx, session.BatchReservation{
+	store := session.NewBatchStore(application.DB()).Routed(application.Sessions)
+	res := reserveBatch(t, application, session.BatchReservation{
 		Owner: owner, Host: f6HostID(t, application), RunnerID: f6BatchRunner, ToolCallID: toolCallID,
 		InputHash: "f6-hash-" + toolCallID, Sequence: 1,
 		Root: session.BatchReservationNode{Values: db.ReserveBatchNodeParams{
@@ -55,7 +55,6 @@ func f6ReserveDelegation(t *testing.T, application *App, owner, toolCallID, chil
 			State:          state, ControlState: "none",
 		}}}},
 	})
-	require.NoError(t, err)
 	root, node = res.Snapshot.Root.RootID, res.Snapshot.Nodes[1].NodeID
 	start, err := store.BatchAnnounceStarted(ctx, application.Messages, owner, root,
 		message.CreateMessageParams{
@@ -77,10 +76,11 @@ func f6ReserveDelegation(t *testing.T, application *App, owner, toolCallID, chil
 func f6FindDelegationNodes(t *testing.T, application *App, owner, toolCallID string) (root, node string) {
 	t.Helper()
 	ctx := context.Background()
-	require.NoError(t, application.DB().QueryRowContext(ctx,
+	writer := ownerDB(t, application, owner)
+	require.NoError(t, writer.QueryRowContext(ctx,
 		`SELECT node_id FROM batch_nodes WHERE owner_session_id = ? AND tool_call_id = ? AND kind = 'batch' ORDER BY rowid DESC LIMIT 1`,
 		owner, toolCallID).Scan(&root), "fixture delegation root row missing")
-	require.NoError(t, application.DB().QueryRowContext(ctx,
+	require.NoError(t, writer.QueryRowContext(ctx,
 		`SELECT node_id FROM batch_nodes WHERE root_id = ? AND kind = 'task' ORDER BY rowid LIMIT 1`,
 		root).Scan(&node), "fixture delegation child row missing")
 	return root, node
@@ -106,7 +106,7 @@ func f6CompleteDelegationTerminal(t *testing.T, application *App, owner, root, n
 			NoticeOrdinal: sql.NullInt64{Int64: 1, Valid: true}, NoticeCompleted: 1, Wake: 1,
 		}}
 	}
-	require.NoError(t, session.NewBatchStore(application.DB()).Project(context.Background(), proj))
+	require.NoError(t, batchFixtureStore(t, application, proj.Roots[0].Owner).Project(context.Background(), proj))
 }
 
 // f6ClaimDelegation is the running-delegation seed: it reserves and announces
@@ -142,7 +142,7 @@ func f6DelegationRunning(t *testing.T, application *App, owner, toolCallID strin
 	t.Helper()
 	_, node := f6FindDelegationNodes(t, application, owner, toolCallID)
 	var state string
-	require.NoError(t, application.DB().QueryRowContext(context.Background(),
+	require.NoError(t, ownerDB(t, application, owner).QueryRowContext(context.Background(),
 		`SELECT state FROM batch_nodes WHERE node_id = ?`, node).Scan(&state))
 	switch state {
 	case "pending", "starting", "running", "cancelling":

@@ -12,6 +12,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"fmt"
 	"io"
 	"net/http"
@@ -31,20 +32,20 @@ import (
 
 // finalizationE2EOwnerRecord returns how many session_agent_finalizations
 // rows the session owns and, when at least one exists, the phase of the
-// first row. Queries run on application.DB() outside any transaction and
+// first row. Queries run on the routed owner writer outside any transaction and
 // only after the run finished: the database has a single open connection,
 // so a transaction held while the app runs would deadlock it.
 func finalizationE2EOwnerRecord(t *testing.T, application *App, sessionID string) (int, string) {
 	t.Helper()
 	var rows int
-	require.NoError(t, application.DB().QueryRowContext(context.Background(),
+	require.NoError(t, ownerDB(t, application, sessionID).QueryRowContext(context.Background(),
 		`SELECT count(*) FROM session_agent_finalizations WHERE session_id = ?`,
 		sessionID).Scan(&rows))
 	if rows == 0 {
 		return 0, ""
 	}
 	var phase string
-	require.NoError(t, application.DB().QueryRowContext(context.Background(),
+	require.NoError(t, ownerDB(t, application, sessionID).QueryRowContext(context.Background(),
 		`SELECT phase FROM session_agent_finalizations WHERE session_id = ?`,
 		sessionID).Scan(&phase))
 	return rows, phase
@@ -72,7 +73,7 @@ WHERE n.owner_session_id = ? AND n.notice_selected = 1 AND r.announced = 1
 	total := 0
 	for _, predicate := range predicates {
 		var n int
-		require.NoError(t, application.DB().QueryRowContext(context.Background(),
+		require.NoError(t, ownerDB(t, application, sessionID).QueryRowContext(context.Background(),
 			predicate, sessionID).Scan(&n), "debt query failed: %s", predicate)
 		total += n
 	}
@@ -125,6 +126,7 @@ func runFinalizationE2EHold(t *testing.T, moveRevision bool) {
 	defer cancel()
 	var application *App
 	var sessionID string
+	var ownerWriter *sql.DB
 	var moved atomic.Int64
 	application, sessionID = newFinalizationE2EApp(t, func(w http.ResponseWriter, r *http.Request) {
 		totalRequests.Add(1)
@@ -149,7 +151,7 @@ func runFinalizationE2EHold(t *testing.T, moveRevision bool) {
 			if startedYields.Load() == 0 {
 				startedYields.Add(1)
 				if moveRevision {
-					res, err := application.DB().ExecContext(context.Background(),
+					res, err := ownerWriter.ExecContext(context.Background(),
 						`UPDATE session_agent_finalizations SET revision = revision + 1
 						 WHERE session_id = ?`, sessionID)
 					if err == nil {
@@ -183,6 +185,7 @@ func runFinalizationE2EHold(t *testing.T, moveRevision bool) {
 			})
 		}
 	}, true)
+	ownerWriter = ownerDB(t, application, sessionID)
 	// Skip the production 3s inline escape window; inline-window behavior is
 	// not under test here — the candidate is held by the sentinel until the
 	// child result is recorded and release is signaled explicitly.
@@ -217,7 +220,7 @@ func runFinalizationE2EHold(t *testing.T, moveRevision bool) {
 	// would race the run.
 	recorded := assert.Eventually(t, func() bool {
 		var candidateRows int
-		if err := application.DB().QueryRowContext(context.Background(),
+		if err := ownerWriter.QueryRowContext(context.Background(),
 			`SELECT count(*) FROM session_agent_finalizations
 			 WHERE session_id = ? AND candidate_message_id <> ''`,
 			sessionID).Scan(&candidateRows); err != nil {
@@ -228,7 +231,7 @@ func runFinalizationE2EHold(t *testing.T, moveRevision bool) {
 		"the provisional candidate was never durably recorded while the child job was held")
 	// Dump before any cleanup releases the job or shuts the app down.
 	dump := func() {
-		t.Log(describeFinalizationHold(application, sessionID, done, &runErr))
+		t.Log(describeFinalizationHold(t, application, sessionID, done, &runErr))
 	}
 	if !recorded {
 		dump()
@@ -295,7 +298,7 @@ func runFinalizationE2EHold(t *testing.T, moveRevision bool) {
 	// the session shows it. Pinned here so a real compose turn changes this
 	// test knowingly (then the final answer must carry the child's marker).
 	var preserved int
-	require.NoError(t, application.DB().QueryRowContext(context.Background(),
+	require.NoError(t, ownerDB(t, application, sessionID).QueryRowContext(context.Background(),
 		`SELECT count(*) FROM batch_nodes
 		 WHERE owner_session_id = ? AND notice_selected = 1 AND reacted = 1
 		 AND delivery IN ('pending', 'done')`, sessionID).Scan(&preserved))
@@ -305,7 +308,7 @@ func runFinalizationE2EHold(t *testing.T, moveRevision bool) {
 
 // describeFinalizationHold renders the live state of a held run: rush
 // goroutines first, then the run outcome, finalization rows and batch tree.
-func describeFinalizationHold(application *App, sessionID string, done <-chan struct{}, runErr *error) string {
+func describeFinalizationHold(t *testing.T, application *App, sessionID string, done <-chan struct{}, runErr *error) string {
 	var stacks bytes.Buffer
 	_ = pprof.Lookup("goroutine").WriteTo(&stacks, 2)
 	var b strings.Builder
@@ -315,7 +318,7 @@ func describeFinalizationHold(application *App, sessionID string, done <-chan st
 	default:
 		b.WriteString("run still in flight\n")
 	}
-	describeFinalizationRows(&b, application, sessionID)
+	describeFinalizationRows(t, &b, application, sessionID)
 	b.WriteString(describeAdmissionApp(application, application.config, sessionID, newAdmissionTrace()))
 	var keep []string
 	for _, g := range strings.Split(stacks.String(), "\n\n") {
@@ -333,10 +336,10 @@ func describeFinalizationHold(application *App, sessionID string, done <-chan st
 
 // describeFinalizationRows closes its rows before returning: the writer has one
 // connection and the rest of the report reads through it.
-func describeFinalizationRows(b *strings.Builder, application *App, sessionID string) {
+func describeFinalizationRows(t *testing.T, b *strings.Builder, application *App, sessionID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	rows, err := application.DB().QueryContext(ctx,
+	rows, err := ownerDB(t, application, sessionID).QueryContext(ctx,
 		`SELECT logical_call_id, generation, revision, phase, candidate_message_id, candidate_serial,
 		 (SELECT count(*) FROM session_agent_finalization_tickets t
 		  WHERE t.session_id = f.session_id AND t.released = 0)
@@ -594,6 +597,7 @@ func TestFinalizationE2EFlagOnCancelDuringWaitRefusesSeal(t *testing.T) {
 	}, true, finalizationE2ELeakyDataDir())
 	require.True(t, application.Config().Options.AgentFinalizationEnabled(),
 		"the flag-on harness must leave finalization enabled")
+	ownerWriter := ownerDB(t, application, sessionID)
 	// Follow the cancel template: the run's ctx is the CLI's own external
 	// safety valve (--timeout/Ctrl-C cancel exactly this ctx); the outer
 	// watch ctx only bounds the test's selects.
@@ -621,12 +625,12 @@ func TestFinalizationE2EFlagOnCancelDuringWaitRefusesSeal(t *testing.T) {
 	// the active owner record carrying the recorded provisional candidate.
 	require.Eventually(t, func() bool {
 		var active, pending int
-		if err := application.DB().QueryRowContext(context.Background(),
+		if err := ownerWriter.QueryRowContext(context.Background(),
 			`SELECT count(*) FROM session_agent_finalizations WHERE session_id = ?`,
 			sessionID).Scan(&active); err != nil || active != 1 {
 			return false
 		}
-		if err := application.DB().QueryRowContext(context.Background(),
+		if err := ownerWriter.QueryRowContext(context.Background(),
 			`SELECT count(*) FROM session_agent_finalizations
 			 WHERE session_id = ? AND phase IN ('executing', 'waiting_work', 'composing')
 			 AND candidate_message_id <> ''`, sessionID).Scan(&pending); err != nil {

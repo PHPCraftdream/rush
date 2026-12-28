@@ -45,6 +45,7 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -220,6 +221,7 @@ func testRunNonInteractiveRootWaitsForChildOwnedBatchJob(t *testing.T) {
 	var childNoticeCount, parentFinalCount, startedCount atomic.Int32
 	var liveApp atomic.Pointer[App]
 	var liveSession atomic.Value
+	var ownerWriter atomic.Pointer[sql.DB]
 	router := newRBRouter()
 	application, sessionID := newAdmissionRaceApp(t, func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -238,7 +240,7 @@ func testRunNonInteractiveRootWaitsForChildOwnedBatchJob(t *testing.T) {
 		case "child:bash":
 			order.add("child:bash")
 			var id string
-			err := liveApp.Load().DB().QueryRowContext(r.Context(), `
+			err := ownerWriter.Load().QueryRowContext(r.Context(), `
 SELECT t.child_session_id
 FROM batch_nodes r
 JOIN batch_nodes t
@@ -308,7 +310,7 @@ ORDER BY t.ordinal LIMIT 1`, liveSession.Load().(string)).Scan(&id)
 			}
 			childNoticeCount.Add(1)
 			var state string
-			err := liveApp.Load().DB().QueryRowContext(r.Context(), `SELECT state FROM batch_nodes WHERE owner_session_id = ? AND root_id = ? AND task_kind = 'shell'`, childID.Load().(string), rootID.Load().(string)).Scan(&state)
+			err := ownerWriter.Load().QueryRowContext(r.Context(), `SELECT state FROM batch_nodes WHERE owner_session_id = ? AND root_id = ? AND task_kind = 'shell'`, childID.Load().(string), rootID.Load().(string)).Scan(&state)
 			if err != nil || state != "cancelled" {
 				http.Error(w, fmt.Sprintf("selected child notice before terminal state: %s (%v)", state, err), http.StatusServiceUnavailable)
 				return
@@ -327,7 +329,7 @@ ORDER BY t.ordinal LIMIT 1`, liveSession.Load().(string)).Scan(&id)
 		case "root:final":
 			parentFinalCount.Add(1)
 			var state string
-			err := liveApp.Load().DB().QueryRowContext(r.Context(), `SELECT state FROM batch_nodes WHERE owner_session_id = ? AND root_id = ? AND task_kind = 'shell'`, childID.Load().(string), rootID.Load().(string)).Scan(&state)
+			err := ownerWriter.Load().QueryRowContext(r.Context(), `SELECT state FROM batch_nodes WHERE owner_session_id = ? AND root_id = ? AND task_kind = 'shell'`, childID.Load().(string), rootID.Load().(string)).Scan(&state)
 			if err != nil || state != "cancelled" || childNoticeCount.Load() != 1 {
 				http.Error(w, fmt.Sprintf("parent completion before child terminal notice: %s notices=%d err=%v", state, childNoticeCount.Load(), err), http.StatusServiceUnavailable)
 				return
@@ -348,6 +350,7 @@ ORDER BY t.ordinal LIMIT 1`, liveSession.Load().(string)).Scan(&id)
 			http.Error(w, "unexpected batch root-wait route="+route+" system="+system+" lastUser="+lastUser+" lastTool="+lastTool, http.StatusBadRequest)
 		}
 	})
+	ownerWriter.Store(ownerDB(t, application, sessionID))
 	liveApp.Store(application)
 	liveSession.Store(sessionID)
 	grantChildBackgroundShellTools(t, application)

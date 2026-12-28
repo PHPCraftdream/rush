@@ -416,7 +416,7 @@ func TestTwoAppScenarioC_CtrlCThenRestartInterruptsEveryLiveTask(t *testing.T) {
 	// "interrupted" per task and never duplicates one.
 	appA.Shutdown()
 	for _, id := range []string{"call-1", "call-2"} {
-		fact, ok := pp4JobFactRead(appA, sessionID, id)
+		fact, ok := pp4JobFactRead(appB, sessionID, id)
 		require.True(t, ok)
 		require.True(t, fact.Found, "job %s row must survive the graceful close", id)
 		require.Equal(t, "interrupted", fact.State, "graceful HostClosing must commit the confirmed interruption of %s", id)

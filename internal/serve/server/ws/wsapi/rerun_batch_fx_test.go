@@ -16,6 +16,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/serve/server/wire"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 )
@@ -32,7 +33,9 @@ const rerunBatchFxHost = "rerun-handler-fx-host"
 // tests that assert exact voided sets read it from f.batchSnap.
 func seedRerunBatchRoot(t *testing.T, f *rerunHandlerFx) session.BatchSnapshot {
 	t.Helper()
-	res, err := session.NewBatchStore(f.a.DB()).Reserve(context.Background(), session.BatchReservation{
+	ctx := context.Background()
+	store := session.NewBatchStore(rerunOwnerDB(t, f, f.sessionID))
+	res, err := store.Reserve(ctx, session.BatchReservation{
 		Owner: f.sessionID, Host: rerunBatchFxHost, RunnerID: "rerun-handler-test",
 		ToolCallID: rerunCallID, InputHash: "hash-" + rerunCallID, Sequence: 1,
 		Root: session.BatchReservationNode{Values: db.ReserveBatchNodeParams{
@@ -41,8 +44,26 @@ func seedRerunBatchRoot(t *testing.T, f *rerunHandlerFx) session.BatchSnapshot {
 		}},
 	})
 	require.NoError(t, err)
+	if routed, ok := f.a.Sessions.(interface{ Trees() *treestore.Store }); ok {
+		treeID, err := routed.Trees().ResidentTree(ctx, f.sessionID)
+		require.NoError(t, err)
+		if treeID != "" {
+			require.NoError(t, routed.Trees().AddRoot(ctx, res.Snapshot.Root.RootID, treeID))
+		}
+	}
 	f.batchRootID = res.Snapshot.Root.RootID
 	return res.Snapshot
+}
+
+// rerunOwnerDB is the writer for the database holding sessionID. Keep its
+// routed tree lease alive for the fixture lifetime.
+func rerunOwnerDB(t *testing.T, f *rerunHandlerFx, sessionID string) *sql.DB {
+	t.Helper()
+	writer, release, err := session.NewBatchStore(f.a.DB()).Routed(f.a.Sessions).
+		OwnerWriter(context.Background(), sessionID, f.a.DB())
+	require.NoError(t, err)
+	t.Cleanup(release)
+	return writer
 }
 
 // batchStopCoordinator wraps cancellableHoldCoordinator with the optional

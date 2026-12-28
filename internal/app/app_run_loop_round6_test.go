@@ -22,16 +22,17 @@ import (
 
 // logEndedReasonWrites records every write of the session row's ended_reason,
 // in order (SetEndedReason is the only writer of the column).
-func logEndedReasonWrites(t *testing.T, application *App) func() []string {
+func logEndedReasonWrites(t *testing.T, application *App, owner string) func() []string {
 	t.Helper()
 	ctx := context.Background()
-	_, err := application.DB().ExecContext(ctx, `CREATE TABLE fx_ended_log (id INTEGER PRIMARY KEY AUTOINCREMENT, reason TEXT)`)
+	conn := ownerDB(t, application, owner)
+	_, err := conn.ExecContext(ctx, `CREATE TABLE fx_ended_log (id INTEGER PRIMARY KEY AUTOINCREMENT, reason TEXT)`)
 	require.NoError(t, err)
-	_, err = application.DB().ExecContext(ctx, `CREATE TRIGGER fx_ended_log_t AFTER UPDATE OF ended_reason ON sessions
+	_, err = conn.ExecContext(ctx, `CREATE TRIGGER fx_ended_log_t AFTER UPDATE OF ended_reason ON sessions
 		BEGIN INSERT INTO fx_ended_log(reason) VALUES (NEW.ended_reason); END`)
 	require.NoError(t, err)
 	return func() []string {
-		rows, qErr := application.DB().QueryContext(ctx, `SELECT reason FROM fx_ended_log ORDER BY id`)
+		rows, qErr := conn.QueryContext(ctx, `SELECT reason FROM fx_ended_log ORDER BY id`)
 		require.NoError(t, qErr)
 		defer rows.Close()
 		var out []string
@@ -48,7 +49,7 @@ func logEndedReasonWrites(t *testing.T, application *App) func() []string {
 func endedReasonOf(t *testing.T, application *App, sessionID string) string {
 	t.Helper()
 	var reason string
-	require.NoError(t, application.DB().QueryRowContext(context.Background(),
+	require.NoError(t, ownerDB(t, application, sessionID).QueryRowContext(context.Background(),
 		`SELECT COALESCE(ended_reason, '') FROM sessions WHERE id = ?`, sessionID).Scan(&reason))
 	return reason
 }
@@ -69,7 +70,7 @@ func TestRunLoop_ReviewerRefusedByLockKeepsAnswer(t *testing.T) {
 	for name, mode := range map[string]RunMode{"json": RunModeJSON, "terse": RunModeTerse} {
 		t.Run(name, func(t *testing.T) {
 			rh := newReviewerHarness(t, false)
-			writes := logEndedReasonWrites(t, rh.app)
+			writes := logEndedReasonWrites(t, rh.app, rh.sessionID)
 			var stderr syncBuffer
 			cliLoopStderr = &stderr
 			t.Cleanup(func() { cliLoopStderr = nil })
@@ -136,7 +137,7 @@ func r6HeldFirstJobHarness(t *testing.T) *loopHarness {
 // the row empty (since R8A-1 the turns write nothing themselves).
 func TestRunLoop_TimeoutWhileWaitingWritesEnvelopeReason(t *testing.T) {
 	h := r6HeldFirstJobHarness(t)
-	writes := logEndedReasonWrites(t, h.app)
+	writes := logEndedReasonWrites(t, h.app, h.sessionID)
 	ctx, cancel := context.WithCancel(loopCtx(t))
 	stderr := &cancelOnWrite{substr: "still has open work", cancel: cancel}
 	cliLoopStderr = stderr

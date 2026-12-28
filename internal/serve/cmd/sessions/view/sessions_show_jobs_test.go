@@ -54,7 +54,7 @@ func seedShowBatchRoot(t *testing.T, a *app.App, owner string) showBatchFixture 
 	t.Cleanup(func() { _ = store.Close(context.Background()) })
 	host, err := store.EnsureHost(ctx)
 	require.NoError(t, err)
-	reserved, err := session.NewBatchStore(a.DB()).Reserve(ctx, session.BatchReservation{
+	reserved, err := cmdtest.OwnerBatchStore(t, a, owner).Reserve(ctx, session.BatchReservation{
 		Owner: owner, Host: host, RunnerID: "show-batch-runner",
 		ToolCallID: "show-batch-call", InputHash: "show-batch-hash", Sequence: 1,
 		Root: session.BatchReservationNode{Values: db.ReserveBatchNodeParams{
@@ -96,10 +96,12 @@ func TestSessionsShowCmdRun_BatchTaskCounts(t *testing.T) {
 	require.NoError(t, err)
 
 	fixture := seedShowBatchRoot(t, seed, sess.ID)
-	_, err = seed.DB().ExecContext(ctx, `UPDATE batch_nodes SET state = 'completed' WHERE node_id = ?`, fixture.nodeA)
+	ownerDB, releaseOwner, err := cmdtest.RoutedBatchStore(seed).OwnerWriter(ctx, sess.ID, seed.DB())
 	require.NoError(t, err)
-	// The show command counts Running from Tasks.Active (starting/running/cancelling).
-	_, err = seed.DB().ExecContext(ctx, `UPDATE batch_nodes SET state = 'running' WHERE node_id = ?`, fixture.nodeB)
+	defer releaseOwner()
+	_, err = ownerDB.ExecContext(ctx, `UPDATE batch_nodes SET state = 'completed' WHERE node_id = ?`, fixture.nodeA)
+	require.NoError(t, err)
+	_, err = ownerDB.ExecContext(ctx, `UPDATE batch_nodes SET state = 'running' WHERE node_id = ?`, fixture.nodeB)
 	require.NoError(t, err)
 
 	// Keep the fixture host lock alive across Shutdown so the running task

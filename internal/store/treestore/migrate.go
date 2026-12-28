@@ -20,7 +20,16 @@ var treeMigrations embed.FS
 const treeDBName = "tree.db"
 
 func openRegistry(ctx context.Context, dir string) (*sql.DB, error) {
-	return openChain(ctx, filepath.Join(dir, "tree_registry.db"), filepath.Join(dir, "registry.migrate.lock"), registryMigrations, "registry_migrations")
+	conn, err := openChain(ctx, filepath.Join(dir, "tree_registry.db"), filepath.Join(dir, "registry.migrate.lock"), registryMigrations, "registry_migrations")
+	if err != nil {
+		return nil, err
+	}
+	// A dirty mark lost on power failure would leave a stale summary believed.
+	if _, err := conn.ExecContext(ctx, `PRAGMA synchronous = FULL`); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("set registry durability: %w", err)
+	}
+	return conn, nil
 }
 
 func openTreeDB(ctx context.Context, dir string) (*sql.DB, error) {

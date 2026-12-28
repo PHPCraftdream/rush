@@ -42,7 +42,7 @@ func TestRunNonInteractive_LoopCreatedByTheReminderTurnIsCancelledAtTheFinalClos
 
 	require.EqualValues(t, 4, requests, "first turn, its answer, the reminder turn, its answer")
 	require.Equal(t, "finished", res.FinalText)
-	require.Equal(t, "cancelled", wakeScheduleState(t, application, wakeScheduleID(t, application, sessionID)),
+	require.Equal(t, "cancelled", wakeScheduleState(t, application, sessionID, wakeScheduleID(t, application, sessionID)),
 		"the loop the reminder turn created must not outlive the run")
 	require.Equal(t, 1, strings.Count(stderr.String(), "loop schedule(s) cancelled at run end"))
 	var warned bool

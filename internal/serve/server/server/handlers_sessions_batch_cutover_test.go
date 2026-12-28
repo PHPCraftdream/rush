@@ -38,12 +38,12 @@ import (
 // single-use per database).
 func insertBatchCutoverTree(t *testing.T, ctx context.Context, a *appPkg.App, rootID, owner, toolCallID, rootState, childID string) {
 	t.Helper()
-	_, err := a.DB().ExecContext(ctx, `INSERT INTO batch_nodes
+	_, err := ownerDB(t, a, owner).ExecContext(ctx, `INSERT INTO batch_nodes
 		(node_id, root_id, owner_session_id, host_id, ordinal, kind, tool_call_id, input_hash, mode, state, created_at, updated_at)
 		VALUES (?, ?, ?, 'batch-test-host', 0, 'batch', ?, ?, 'parallel', ?, 1700000000, 1700000001)`,
 		rootID, rootID, owner, toolCallID, "hash-"+rootID, rootState)
 	require.NoError(t, err)
-	_, err = a.DB().ExecContext(ctx, `INSERT INTO batch_nodes
+	_, err = ownerDB(t, a, owner).ExecContext(ctx, `INSERT INTO batch_nodes
 		(node_id, root_id, owner_session_id, host_id, parent_id, ordinal, kind, task_kind, task_payload, child_session_id, state, created_at, updated_at)
 		VALUES (?, ?, ?, 'batch-test-host', ?, 0, 'task', 'agent', '{}', ?, 'running', 1700000000, 1700000001)`,
 		rootID+"-1", rootID, owner, rootID, childID)
@@ -55,12 +55,12 @@ func insertBatchCutoverTree(t *testing.T, ctx context.Context, a *appPkg.App, ro
 // delivery='done', wake=1, reacted=0) -- the batch outbox debt predicate.
 func insertBatchCutoverDebt(t *testing.T, ctx context.Context, a *appPkg.App, rootID, owner string) {
 	t.Helper()
-	_, err := a.DB().ExecContext(ctx, `INSERT INTO batch_nodes
+	_, err := ownerDB(t, a, owner).ExecContext(ctx, `INSERT INTO batch_nodes
 		(node_id, root_id, owner_session_id, host_id, ordinal, kind, tool_call_id, input_hash, mode, state, announced, announce_message_id, created_at, updated_at)
 		VALUES (?, ?, ?, 'batch-test-host', 0, 'batch', ?, ?, 'parallel', 'completed', 1, ?, 1700000000, 1700000001)`,
 		rootID, rootID, owner, "call-"+rootID, "hash-"+rootID, "msg-"+rootID)
 	require.NoError(t, err)
-	_, err = a.DB().ExecContext(ctx, `INSERT INTO batch_nodes
+	_, err = ownerDB(t, a, owner).ExecContext(ctx, `INSERT INTO batch_nodes
 		(node_id, root_id, owner_session_id, host_id, parent_id, ordinal, kind, task_kind, state,
 		 notice_selected, notice_kind, notice_state, notice_cause, notice_sequence, notice_ordinal, delivery, wake, reacted, created_at, updated_at)
 		VALUES (?, ?, ?, 'batch-test-host', ?, 0, 'task', 'agent', 'completed',
@@ -155,7 +155,7 @@ func TestBuildSessionLiveWork_BatchAwaitingBadgeRequiresUnreactedPendingNotice(t
 	}
 	insertNotice := func(t *testing.T, ctx context.Context, a *appPkg.App, owner, toolCall, delivery string, reacted int64) {
 		t.Helper()
-		_, err := a.DB().ExecContext(ctx, `INSERT INTO session_notices
+		_, err := ownerDB(t, a, owner).ExecContext(ctx, `INSERT INTO session_notices
 			(owner, kind, text, wake, delivery, reacted, job_tool_call_id, created_at, updated_at)
 			VALUES (?, 'child_question', 'Supervision check-in. SUB-AGENT QUESTION (session c): Should I proceed?
 
@@ -220,7 +220,7 @@ preamble.', 0, ?, ?, ?, 1700000002, 1700000002)`,
 		// input_hash NOT NULL); the session_notices INSERT below asserts its
 		// delivery CHECK ('pending') the same way.
 		insertBatchCutoverTree(t, ctx, a, "rb-badge-batch", sess.ID, "tc-badge-batch", "running", child.ID)
-		_, err = a.DB().ExecContext(ctx, `INSERT INTO session_notices
+		_, err = ownerDB(t, a, sess.ID).ExecContext(ctx, `INSERT INTO session_notices
 			(owner, kind, text, wake, delivery, reacted, job_tool_call_id, created_at, updated_at)
 			VALUES (?, 'child_question', ?, 1, 'pending', 0, NULL, 1700000002, 1700000002)`,
 			sess.ID, "[batch-question node=rb-badge-batch-1 token=1 sequence=1 depth=1 child="+child.ID+"]\nSUB-AGENT QUESTION: Should I proceed?\nAnswer with inject_agent ...")
@@ -243,7 +243,7 @@ preamble.', 0, ?, ?, ?, 1700000002, 1700000002)`,
 		child, err := a.Sessions.CreateTaskSession(ctx, "badge-pending-reacted-child", sess.ID, "child")
 		require.NoError(t, err)
 		insertBatchCutoverTree(t, ctx, a, "rb-badge-pending-reacted", sess.ID, "tc-badge-pending-reacted", "running", child.ID)
-		_, err = a.DB().ExecContext(ctx, `INSERT INTO session_notices
+		_, err = ownerDB(t, a, sess.ID).ExecContext(ctx, `INSERT INTO session_notices
 			(owner, kind, text, wake, delivery, reacted, job_tool_call_id, created_at, updated_at)
 			VALUES (?, 'child_question', ?, 1, 'pending', 1, NULL, 1700000002, 1700000002)`,
 			sess.ID, "[batch-question node=rb-badge-pending-reacted-1 token=1 sequence=1 depth=1 child="+child.ID+"]\nSUB-AGENT QUESTION: Should I proceed?\nAnswer with inject_agent ...")
@@ -265,7 +265,7 @@ preamble.', 0, ?, ?, ?, 1700000002, 1700000002)`,
 		child, err := a.Sessions.CreateTaskSession(ctx, "badge-supervision-child", sess.ID, "child")
 		require.NoError(t, err)
 		insertBatchCutoverTree(t, ctx, a, "rb-badge-supervision", sess.ID, "tc-badge-supervision", "running", child.ID)
-		_, err = a.DB().ExecContext(ctx, `INSERT INTO session_notices
+		_, err = ownerDB(t, a, sess.ID).ExecContext(ctx, `INSERT INTO session_notices
 			(owner, kind, text, wake, delivery, reacted, job_tool_call_id, created_at, updated_at)
 			VALUES (?, 'supervision', 'Supervision check-in.', 1, 'pending', 0, ?, 1700000002, 1700000002)`,
 			sess.ID, "tc-badge-supervision")

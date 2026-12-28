@@ -147,8 +147,11 @@ type App struct {
 	dbReleasesNeeded int
 
 	// global context and cleanup functions
-	globalCtx          context.Context
-	cleanupFuncs       []func(context.Context) error
+	globalCtx    context.Context
+	cleanupFuncs []func(context.Context) error
+	// closeTrees closes the tree databases; like the shared one they stay open
+	// on a forced shutdown.
+	closeTrees         func() error
 	mcpOwner           *mcp.Owner
 	consentWatch       *config.ConsentWatcher
 	agentNotifications *pubsub.Broker[notify.Notification]
@@ -366,7 +369,7 @@ func New(ctx context.Context, conn *sql.DB, store *config.ConfigStore, opts ...O
 		}
 	}
 
-	treeStore := treestore.OpenForLayout(ctx, dataDir, cfg.Options.Store.Layout)
+	treeStore := treestore.OpenForLayout(ctx, dataDir, cfg.Options.Store.EffectiveLayout())
 	defer func() {
 		if retErr != nil {
 			_ = treeStore.Close()
@@ -542,7 +545,7 @@ func New(ctx context.Context, conn *sql.DB, store *config.ConfigStore, opts ...O
 		})
 	}
 
-	app.cleanupFuncs = append(app.cleanupFuncs, func(context.Context) error { return treeStore.Close() })
+	app.closeTrees = treeStore.Close
 
 	// Config-only commands (SkipAgentSetup) never touch AgentCoordinator or
 	// RunQueuePump, so both are left nil/zero and construction stops here.
@@ -806,11 +809,24 @@ func NewStoreObserver(conn *sql.DB, dataDir string) *App {
 	return a
 }
 
-// QueueWired reports whether the branch-5 web queue execution path is
-// wired (queue plan): dispatcher scan hook on the pump, plan-3.2
-// reconciliation succeeded before enabling, web rows fail closed into
-// Phase E. Nil unwired; a wired app keeps reads and drain after opt-in is
-// withdrawn (plan §5.2 rollback).
+// QueueWithWork registers per-tree durable work before writing it.
+func (app *App) QueueWithWork(ctx context.Context, sessionID string, write func() error) error {
+	t, ok := app.Sessions.(interface{ Trees() *treestore.Store })
+	if !ok || t.Trees() == nil {
+		return write()
+	}
+	tree := t.Trees()
+	id, err := tree.ResidentTree(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	if id == "" {
+		return write()
+	}
+	return tree.WithWork(ctx, id, treestore.WorkQueue, write)
+}
+
+// QueueWired reports whether the web queue is wired and startup reconciliation completed.
 func (app *App) QueueWired() bool {
 	return app != nil && app.wiredQueue != nil && app.wiredQueue.GateOpen()
 }
@@ -837,22 +853,6 @@ func (app *App) QueueActiveBridge() *queuewire.Wired {
 // or per-tree database) for dispatcher promotions and the Phase E boundary.
 func (app *App) queueDispatchHandles(ctx context.Context, sessionID string) (*sql.DB, func(), error) {
 	return app.BatchOwnerDB(ctx, sessionID, false)
-}
-
-// QueueSessionTreeResident reports whether sessionID's queue rows live in
-// its per-tree database — the supported routing accessor
-// (routed.Service.TreeResident over the sessions service, the same
-// anonymous-interface seam routed.RequireShared uses). False when the
-// session is in the shared store or the service is not tree-routed.
-func (app *App) QueueSessionTreeResident(ctx context.Context, sessionID string) bool {
-	t, ok := app.Sessions.(interface {
-		TreeResident(context.Context, string) (bool, error)
-	})
-	if !ok {
-		return false
-	}
-	resident, err := t.TreeResident(ctx, sessionID)
-	return err == nil && resident
 }
 
 // startConsentWatcher periodically reconciles the admissions pinned to live

@@ -75,6 +75,7 @@ func TestSessionActivityBatch_MatchesSingle(t *testing.T) {
 
 	// deadhost: a marker whose host is provably dead (D5).
 	deadStore := sessionhosts.NewHostStore(h.app.DB(), h.dataDir, 4242, "dead")
+	deadStore.RouteSessions(session.NewBatchStore(h.app.DB()).Routed(h.app.Sessions).TreeWriter)
 	require.NoError(t, deadStore.ClaimSessionDriver(ctx, deadHost))
 	require.NoError(t, deadStore.SimulateCrashForTest())
 	// The crashed store keeps no host handle, so Close is a no-op; it is
@@ -162,9 +163,9 @@ func TestSessionActivityBatch_BindingTests(t *testing.T) {
 	// Debt: batched vs single-owner EXISTS on the same rows.
 	debts, err := h.app.batchCutoverDebtOwners(ctx, []string{withDebt, without})
 	require.NoError(t, err)
-	singleDebt, err := session.NewBatchStore(h.app.DB()).BatchReactionDebtExists(ctx, withDebt)
+	singleDebt, err := session.NewBatchStore(h.app.DB()).Routed(h.app.Sessions).BatchReactionDebtExists(ctx, withDebt)
 	require.NoError(t, err)
-	singleClean, err := session.NewBatchStore(h.app.DB()).BatchReactionDebtExists(ctx, without)
+	singleClean, err := session.NewBatchStore(h.app.DB()).Routed(h.app.Sessions).BatchReactionDebtExists(ctx, without)
 	require.NoError(t, err)
 	require.Equal(t, singleDebt, debts[withDebt])
 	require.Equal(t, singleClean, debts[without])

@@ -248,7 +248,14 @@ func testRunNonInteractiveChildFailedDrainRetriedByTickBatch(t *testing.T) {
 		case "child:bash":
 			order.add("child:bash")
 			var id string
-			err := liveApp.Load().DB().QueryRowContext(r.Context(), `
+			owner := liveSession.Load().(string)
+			ownerDB, release, err := session.NewBatchStore(liveApp.Load().DB()).Routed(liveApp.Load().Sessions).OwnerWriter(r.Context(), owner, liveApp.Load().DB())
+			if err != nil {
+				http.Error(w, "delegation child route failed: "+err.Error(), http.StatusServiceUnavailable)
+				return
+			}
+			defer release()
+			err = ownerDB.QueryRowContext(r.Context(), `
 SELECT t.child_session_id
 FROM batch_nodes r
 JOIN batch_nodes t
@@ -304,8 +311,14 @@ ORDER BY t.ordinal LIMIT 1`, liveSession.Load().(string)).Scan(&id)
 				_, _ = w.Write([]byte(`{"error":{"message":"forbidden by the fronting balancer","type":"x"}}`))
 				return
 			}
+			ownerDB, release, err := session.NewBatchStore(liveApp.Load().DB()).Routed(liveApp.Load().Sessions).OwnerWriter(r.Context(), childID.Load().(string), liveApp.Load().DB())
+			if err != nil {
+				http.Error(w, "child state route failed: "+err.Error(), http.StatusServiceUnavailable)
+				return
+			}
+			defer release()
 			var state string
-			err := liveApp.Load().DB().QueryRowContext(r.Context(), `SELECT state FROM batch_nodes WHERE owner_session_id = ? AND root_id = ? AND task_kind = 'shell'`, childID.Load().(string), commandRoot.Load().(string)).Scan(&state)
+			err = ownerDB.QueryRowContext(r.Context(), `SELECT state FROM batch_nodes WHERE owner_session_id = ? AND root_id = ? AND task_kind = 'shell'`, childID.Load().(string), commandRoot.Load().(string)).Scan(&state)
 			if err != nil || state != "cancelled" {
 				http.Error(w, "reaction succeeded before the child command was terminal: "+state, http.StatusServiceUnavailable)
 				return
@@ -331,8 +344,14 @@ ORDER BY t.ordinal LIMIT 1`, liveSession.Load().(string)).Scan(&id)
 			admissionWriteSSE(w, []string{admissionSSEText("root-yield", "root yielded: delegation parked"), admissionSSEStop("root-yield", "stop")})
 		case "root:final":
 			parentFinalCount.Add(1)
+			ownerDB, release, err := session.NewBatchStore(liveApp.Load().DB()).Routed(liveApp.Load().Sessions).OwnerWriter(r.Context(), childID.Load().(string), liveApp.Load().DB())
+			if err != nil {
+				http.Error(w, "child state route failed: "+err.Error(), http.StatusServiceUnavailable)
+				return
+			}
+			defer release()
 			var state string
-			err := liveApp.Load().DB().QueryRowContext(r.Context(), `SELECT state FROM batch_nodes WHERE owner_session_id = ? AND root_id = ? AND task_kind = 'shell'`, childID.Load().(string), commandRoot.Load().(string)).Scan(&state)
+			err = ownerDB.QueryRowContext(r.Context(), `SELECT state FROM batch_nodes WHERE owner_session_id = ? AND root_id = ? AND task_kind = 'shell'`, childID.Load().(string), commandRoot.Load().(string)).Scan(&state)
 			if err != nil || state != "cancelled" || childNoticeCount.Load() != 1 {
 				http.Error(w, "parent final before the child's retried reaction", http.StatusServiceUnavailable)
 				return

@@ -242,6 +242,7 @@ func TestExecuteRunMailboxCancelAfterLastMutationGateSkipsCleanupWrites(t *testi
 
 	// Stage the ended_reason a PREVIOUS, unrelated run would have left.
 	require.NoError(t, application.Sessions.SetEndedReason(context.Background(), sessionID, "previous-run"))
+	owner := ownerDB(t, application, sessionID) // the spy below hides the trees
 
 	spy := &systemPromptGateSessions{
 		Service:         application.Sessions,
@@ -295,7 +296,7 @@ func TestExecuteRunMailboxCancelAfterLastMutationGateSkipsCleanupWrites(t *testi
 	readEndedReason := func() string {
 		t.Helper()
 		var reason string
-		require.NoError(t, application.DB().QueryRowContext(context.Background(),
+		require.NoError(t, owner.QueryRowContext(context.Background(),
 			`SELECT ended_reason FROM sessions WHERE id = ?`, sessionID).Scan(&reason))
 		return reason
 	}

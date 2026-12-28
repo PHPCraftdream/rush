@@ -48,7 +48,7 @@ func TestBatchDriverStatus_ForeignLockedHostAlive(t *testing.T) {
 	lk, err := sessionlock.TryAcquireFileLock(sessionhosts.HostLockPath(dataDir, foreignHost))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = lk.Release() })
-	_, err = app.DB().ExecContext(ctx,
+	_, err = ownerDB(t, app, sess.ID).ExecContext(ctx,
 		`INSERT INTO session_drivers (session_id, host_id, pid, claimed_at) VALUES (?, ?, ?, ?)`,
 		sess.ID, foreignHost, 5151, 1)
 	require.NoError(t, err)
@@ -77,7 +77,7 @@ func TestBatchDriverStatus_ForeignDeadHostDropped(t *testing.T) {
 	lk, err := sessionlock.TryAcquireFileLock(sessionhosts.HostLockPath(dataDir, foreignHost))
 	require.NoError(t, err)
 	require.NoError(t, lk.Release())
-	_, err = app.DB().ExecContext(ctx,
+	_, err = ownerDB(t, app, sess.ID).ExecContext(ctx,
 		`INSERT INTO session_drivers (session_id, host_id, pid, claimed_at) VALUES (?, ?, ?, ?)`,
 		sess.ID, foreignHost, 5151, 1)
 	require.NoError(t, err)
@@ -102,7 +102,7 @@ func TestBatchDriverStatus_ProbeErrorStaysUnknown(t *testing.T) {
 	sess, err := app.Sessions.Create(ctx, "ph2-foreign-error")
 	require.NoError(t, err)
 	require.NoError(t, os.MkdirAll(sessionhosts.HostLockPath(dataDir, foreignHost), 0o755))
-	_, err = app.DB().ExecContext(ctx,
+	_, err = ownerDB(t, app, sess.ID).ExecContext(ctx,
 		`INSERT INTO session_drivers (session_id, host_id, pid, claimed_at) VALUES (?, ?, ?, ?)`,
 		sess.ID, foreignHost, 5151, 1)
 	require.NoError(t, err)
