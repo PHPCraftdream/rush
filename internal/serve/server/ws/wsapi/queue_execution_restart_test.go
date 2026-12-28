@@ -67,9 +67,12 @@ import (
 	server "github.com/PHPCraftdream/rush/internal/serve/server/server"
 	wire "github.com/PHPCraftdream/rush/internal/serve/server/wire"
 	"github.com/PHPCraftdream/rush/internal/session/run/queueplan"
+	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/stretchr/testify/require"
 )
 
@@ -88,6 +91,29 @@ func TestQueuePerTreeExecution(t *testing.T) {
 	require.Equal(t, queueplan.WebUserMessageID(execID), id)
 	require.Len(t, bodies.containing("per-tree queued hello"), 1)
 	requireNoSharedSessionData(t, f, f.sessionID)
+}
+
+// A session created before the switch stays in the shared store and is still
+// served by an app whose new sessions get their own trees.
+//
+// MUTATION: WebQueueSessions reading only the trees leaves the item pending.
+func TestQueueServesASharedSessionBesideTrees(t *testing.T) {
+	var bodies queueExecBodyLog
+	f, calls := newQueueExecutionWireFixtureLayout(t, "per_tree", func(calls *atomic.Int32) http.HandlerFunc {
+		return queueExecProvider(calls, &bodies)
+	})
+	require.ErrorIs(t, routed.RequireShared(t.Context(), f.app.Sessions, f.sessionID), treestore.ErrNotRouted,
+		"precondition: new sessions live in trees")
+	old, err := coresession.NewService(db.New(f.app.DB()), f.app.DB()).Create(t.Context(), "before the switch")
+	require.NoError(t, err)
+	require.NoError(t, routed.RequireShared(t.Context(), f.app.Sessions, old.ID), "precondition: a shared session")
+	f.sessionID = old.ID
+
+	conn := dialQueueWire(t, f, f.token(t, "old", []string{"read", "run", "admin"}, "auto", config.APITokenBinding{}))
+	negotiateAndEnqueue(t, f, conn, "op-old", "old session queued hello")
+	waitPerTreeSettled(t, f, "done")
+	require.Equal(t, int32(1), calls.Load())
+	require.Len(t, bodies.containing("old session queued hello"), 1)
 }
 
 func TestQueuePerTreeKillPreMarkerReconciles(t *testing.T) {
