@@ -190,7 +190,7 @@ func (f *rerunHandlerFx) exists(t *testing.T, id string) bool {
 // (batch_nodes.delivery='void').
 func (f *rerunHandlerFx) jobDelivery(t *testing.T) string {
 	t.Helper()
-	root, err := db.New(f.a.DB()).GetBatchRoot(t.Context(), db.GetBatchRootParams{RootID: f.batchRootID, OwnerSessionID: f.sessionID})
+	root, err := db.New(rerunOwnerDB(t, f, f.sessionID)).GetBatchRoot(t.Context(), db.GetBatchRootParams{RootID: f.batchRootID, OwnerSessionID: f.sessionID})
 	require.NoError(t, err)
 	return root.Delivery
 }

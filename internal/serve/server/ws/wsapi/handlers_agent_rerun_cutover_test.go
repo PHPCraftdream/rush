@@ -40,7 +40,7 @@ func TestRerun_StopsExactBatchIncarnations(t *testing.T) {
 	// batch_nodes root row — kind 'batch', node_id = root_id, tool_call_id
 	// NOT NULL — read back through session.BatchStore.Read over the real
 	// migrations behind the App's DB.
-	root, err := session.NewBatchStore(f.a.DB()).Read(context.Background(), f.sessionID, snap.Root.RootID)
+	root, err := session.NewBatchStore(rerunOwnerDB(t, f, f.sessionID)).Read(context.Background(), f.sessionID, snap.Root.RootID)
 	require.NoError(t, err)
 	require.Equal(t, "batch", root.Root.Kind)
 	require.Equal(t, snap.Root.RootID, root.Root.NodeID)
