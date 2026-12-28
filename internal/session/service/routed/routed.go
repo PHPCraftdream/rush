@@ -253,3 +253,11 @@ func (s *Service) HasSessionCredentialRequirement(ctx context.Context, id string
 
 // Trees returns the tree store the Service routes through.
 func (s *Service) Trees() *treestore.Store { return s.tree }
+
+// GetSubscriberCount is the wrapped service's: trees publish through its broker.
+func (s *Service) GetSubscriberCount() int {
+	if c, ok := s.store.(interface{ GetSubscriberCount() int }); ok {
+		return c.GetSubscriberCount()
+	}
+	return 0
+}
