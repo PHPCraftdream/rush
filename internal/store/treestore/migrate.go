@@ -19,8 +19,8 @@ var treeMigrations embed.FS
 
 const treeDBName = "tree.db"
 
-func openRegistry(ctx context.Context, dir string) (*sql.DB, error) {
-	conn, err := openChain(ctx, filepath.Join(dir, "tree_registry.db"), filepath.Join(dir, "registry.migrate.lock"), registryMigrations, "registry_migrations")
+func openRegistry(ctx context.Context, dir string, mayMigrate bool) (*sql.DB, error) {
+	conn, err := openChain(ctx, filepath.Join(dir, "tree_registry.db"), filepath.Join(dir, "registry.migrate.lock"), registryMigrations, "registry_migrations", mayMigrate)
 	if err != nil {
 		return nil, err
 	}
@@ -32,11 +32,11 @@ func openRegistry(ctx context.Context, dir string) (*sql.DB, error) {
 	return conn, nil
 }
 
-func openTreeDB(ctx context.Context, dir string) (*sql.DB, error) {
-	return openChain(ctx, filepath.Join(dir, treeDBName), filepath.Join(dir, "tree.migrate.lock"), treeMigrations, "tree_migrations")
+func openTreeDB(ctx context.Context, dir string, mayMigrate bool) (*sql.DB, error) {
+	return openChain(ctx, filepath.Join(dir, treeDBName), filepath.Join(dir, "tree.migrate.lock"), treeMigrations, "tree_migrations", mayMigrate)
 }
 
-func openChain(ctx context.Context, path, lock string, embedded embed.FS, subdir string) (*sql.DB, error) {
+func openChain(ctx context.Context, path, lock string, embedded embed.FS, subdir string, mayMigrate bool) (*sql.DB, error) {
 	fsys, err := fs.Sub(embedded, subdir)
 	if err != nil {
 		return nil, err
@@ -45,7 +45,7 @@ func openChain(ctx context.Context, path, lock string, embedded embed.FS, subdir
 	if err != nil {
 		return nil, err
 	}
-	if err := migrater.ApplyLocked(ctx, conn, path, fsys, migrater.MigrateOptions{MayMigrate: true, MigrationLockPath: lock}); err != nil {
+	if err := migrater.ApplyLocked(ctx, conn, path, fsys, migrater.MigrateOptions{MayMigrate: mayMigrate, MigrationLockPath: lock}); err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("apply isolated store migration: %w", err)
 	}

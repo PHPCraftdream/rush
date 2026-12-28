@@ -56,6 +56,9 @@ func dropDeadWriters(dir string) {
 // missing or damaged; the damaged files are kept under another name. The caller
 // closes the Store, then calls the returned unlock.
 func (s *Store) rebuildRegistry(ctx context.Context, summarize SummaryFunc) (_ *Store, _ func(), err error) {
+	if s.keepSchema {
+		return nil, nil, fmt.Errorf("a development build does not rebuild a shared tree registry: %w", s.unavailable)
+	}
 	missing := errors.Is(s.unavailable, ErrRegistryMissing)
 	if !missing && !damaged(s.unavailable) {
 		return nil, nil, s.unavailable
@@ -93,7 +96,7 @@ func (s *Store) rebuildRegistry(ctx context.Context, summarize SummaryFunc) (_ *
 	if err := setRegistryAside(path); err != nil {
 		return nil, nil, err
 	}
-	registry, err := openRegistry(ctx, s.dir)
+	registry, err := openRegistry(ctx, s.dir, true)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -235,7 +238,7 @@ func (s *Store) restoreTree(ctx context.Context, dirName, treeID string) error {
 		treeID = ids[i]
 	}
 	// As any open of the tree does: an older schema lacks tables read below.
-	current, err := openTreeDB(ctx, filepath.Join(s.dir, dirName))
+	current, err := openTreeDB(ctx, filepath.Join(s.dir, dirName), !s.keepSchema)
 	if err != nil {
 		return err
 	}

@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Per-tree store: a development build run against the shared data directory of a linked worktree neither migrates nor creates tree databases, as it already did not migrate the shared one; its new sessions stay in the shared store.
+
 - Per-tree store: `rush sessions delete <id> --damaged` removes a session whose own database is missing or damaged and keeps its files aside; `rush worktree remove` is no longer blocked by a damaged tree of another worktree.
 
 - Per-tree store: the session list of the web UI reads the tree registry a fixed number of times per refresh instead of several times per session, and opening one tree database no longer delays work in the others.

@@ -50,8 +50,8 @@ type entry struct {
 	closeErr error         // for tests: added to the error of its close
 }
 
-func openConns(ctx context.Context, dir string) (Conns, error) {
-	writer, err := openTreeDB(ctx, dir)
+func openConns(ctx context.Context, dir string, mayMigrate bool) (Conns, error) {
+	writer, err := openTreeDB(ctx, dir, mayMigrate)
 	if err != nil {
 		return Conns{}, err
 	}
@@ -305,14 +305,16 @@ func (s *Store) lease(ctx context.Context, treeID string, marked, locked bool) (
 // openReserved opens the tree of the entry lease has reserved, outside s.mu, and
 // leases it.
 func (s *Store) openReserved(ctx context.Context, treeID string, reserved *entry) (Conns, error) {
-	open := openConns
-	if s.readOnly {
-		open = openReadConns
-	}
 	if s.onOpening != nil {
 		s.onOpening(treeID)
 	}
-	conns, err := open(ctx, s.treeDir(treeID))
+	var conns Conns
+	var err error
+	if s.readOnly {
+		conns, err = openReadConns(ctx, s.treeDir(treeID))
+	} else {
+		conns, err = openConns(ctx, s.treeDir(treeID), !s.keepSchema)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	close(reserved.opening)

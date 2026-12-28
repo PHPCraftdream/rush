@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 )
@@ -26,8 +27,20 @@ const ResidencyShared = "shared"
 // says; only per_tree creates one and puts new roots in trees. A registry that
 // cannot be opened, or is missing while tree folders exist, is reported by
 // Unavailable instead of being ignored.
-func OpenForLayout(ctx context.Context, dataDir, layout string) *Store {
-	perTree := layout == "per_tree"
+func OpenForLayout(ctx context.Context, dataDir, layout string, opts ...Option) *Store {
+	return openForLayout(ctx, dataDir, layout, slices.Contains(opts, KeepSchema))
+}
+
+// Option narrows OpenForLayout.
+type Option int
+
+// KeepSchema is for a process that may not migrate the shared store of the data
+// directory: it migrates no registry and no tree, and makes none, since a tree of
+// its own schema would be closed to the installed build.
+const KeepSchema Option = 1
+
+func openForLayout(ctx context.Context, dataDir, layout string, keepSchema bool) *Store {
+	perTree := layout == "per_tree" && !keepSchema
 	if dataDir == "" {
 		return nil
 	}
@@ -38,13 +51,15 @@ func OpenForLayout(ctx context.Context, dataDir, layout string) *Store {
 	if !fileMayExist(path) {
 		// Where the data is depends on the folders, not on this process's layout.
 		if orphans {
-			return unavailableStore(dir, fmt.Errorf("%w: %s", ErrRegistryMissing, path))
+			s := unavailableStore(dir, fmt.Errorf("%w: %s", ErrRegistryMissing, path))
+			s.keepSchema = keepSchema
+			return s
 		}
 		if !perTree {
 			return nil
 		}
 	}
-	s, err := New(ctx, dataDir, DefaultMaxOpen)
+	s, err := newWritable(ctx, dataDir, DefaultMaxOpen, keepSchema)
 	if err == nil {
 		s.reserve, s.sharedRoots = true, !perTree
 		return s
@@ -53,7 +68,9 @@ func OpenForLayout(ctx context.Context, dataDir, layout string) *Store {
 		slog.Warn("Per-tree registry is unavailable, sessions stay unindexed", "error", err)
 		return nil
 	}
-	return unavailableStore(dir, fmt.Errorf("tree registry %s cannot be opened: %w", path, err))
+	s = unavailableStore(dir, fmt.Errorf("tree registry %s cannot be opened: %w", path, err))
+	s.keepSchema = keepSchema
+	return s
 }
 
 // unavailableStore stands for a registry that must exist and cannot be used.

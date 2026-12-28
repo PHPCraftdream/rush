@@ -369,7 +369,11 @@ func New(ctx context.Context, conn *sql.DB, store *config.ConfigStore, opts ...O
 		}
 	}
 
-	treeStore := treestore.OpenForLayout(ctx, dataDir, cfg.Options.Store.EffectiveLayout())
+	var treeOpts []treestore.Option
+	if !store.MayMigrateData() {
+		treeOpts = append(treeOpts, treestore.KeepSchema)
+	}
+	treeStore := treestore.OpenForLayout(ctx, dataDir, cfg.Options.Store.EffectiveLayout(), treeOpts...)
 	defer func() {
 		if retErr != nil {
 			_ = treeStore.Close()

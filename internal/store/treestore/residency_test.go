@@ -3,6 +3,7 @@ package treestore
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -46,7 +47,7 @@ func TestTreeSchemaMatchesSharedStore(t *testing.T) {
 	require.NoError(t, err)
 	defer shared.Close()
 	require.NoError(t, migrater.Migrate(ctx, shared))
-	tree, err := openTreeDB(ctx, t.TempDir())
+	tree, err := openTreeDB(ctx, t.TempDir(), true)
 	require.NoError(t, err)
 	defer tree.Close()
 
@@ -161,4 +162,42 @@ func TestReportsAnUnopenableRegistry(t *testing.T) {
 		require.ErrorContains(t, err, registryName)
 		require.NoError(t, s.Close())
 	}
+}
+
+// Fails if KeepSchema does not reach openRegistry, openConns or the choice of new
+// roots.
+func TestKeepSchemaMigratesAndCreatesNothing(t *testing.T) {
+	ctx := context.Background()
+	empty := t.TempDir()
+	require.Nil(t, OpenForLayout(ctx, empty, "per_tree", KeepSchema))
+	require.NoDirExists(t, filepath.Join(empty, "trees"))
+
+	dataDir := newSummarized(t)
+	latest, err := latestTreeMigrationVersion()
+	require.NoError(t, err)
+	unapply := func(path, version string) {
+		t.Helper()
+		conn, err := migrater.OpenWriter(ctx, path)
+		require.NoError(t, err)
+		_, err = conn.ExecContext(ctx, `DELETE FROM goose_db_version WHERE version_id = `+version)
+		require.NoError(t, errors.Join(err, conn.Close()))
+	}
+
+	s := OpenForLayout(ctx, dataDir, "per_tree", KeepSchema)
+	require.NoError(t, s.Unavailable())
+	require.False(t, s.NewRootsInTrees())
+	_, err = s.Open(ctx, "root")
+	require.NoError(t, err, "a tree of the same schema is used as always")
+	require.NoError(t, s.Release("root"))
+	unapply(filepath.Join(s.treeDir("root"), treeDBName), fmt.Sprint(latest))
+	require.NoError(t, s.evict(ctx, "root"))
+	_, err = s.Open(ctx, "root")
+	var barred *migrater.SchemaMigrationNotAllowedError
+	require.ErrorAs(t, err, &barred)
+	require.NoError(t, s.Close())
+
+	unapply(filepath.Join(dataDir, "trees", registryName), "20261224000001")
+	s = OpenForLayout(ctx, dataDir, "per_tree", KeepSchema)
+	t.Cleanup(func() { _ = s.Close() })
+	require.ErrorAs(t, s.Unavailable(), &barred)
 }
