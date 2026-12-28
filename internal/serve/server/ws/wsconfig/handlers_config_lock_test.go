@@ -2,12 +2,20 @@ package wsconfig
 
 import (
 	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/config"
+	wirePkg "github.com/PHPCraftdream/rush/internal/serve/server/wire"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func TestLockedConfigHandlersRefuseWithoutMutation(t *testing.T) {
@@ -88,4 +96,78 @@ func TestLockedConfigHandlersRefuseWithoutMutation(t *testing.T) {
 			require.Equal(t, beforeDisk, afterDisk)
 		})
 	}
+}
+
+// A stored password is verified again on every write. Fails if
+// admitSettingsWrite trusts it.
+func TestSettingsPasswordIsVerifiedOnEveryWrite(t *testing.T) {
+	restore := config.SetKtavAutoMigrateForTest(false)
+	t.Cleanup(restore)
+	isolateAllGlobalConfigPaths(t)
+	a := newAttachmentsTestApp(t, t.TempDir(), t.TempDir())
+	config.SetProcessPassword("")
+	t.Cleanup(func() { config.SetProcessPassword("") })
+	require.NoError(t, a.Store().LockSettings(config.ScopeGlobal, "locked"))
+	client := newTestClient()
+	write := WSMessage{ID: "x", Type: wirePkg.CmdSetDebug}
+
+	client.SetSettingsPassword("stale")
+	require.False(t, admitSettingsWrite(a, client, write))
+	var reply WSMessage
+	select {
+	case raw := <-client.SendChan():
+		require.NoError(t, json.Unmarshal(raw, &reply))
+	default:
+		t.Fatal("no refusal was sent")
+	}
+	require.Equal(t, wirePkg.SettingsPasswordWrong, gjson.GetBytes(reply.Payload, "code").String())
+
+	client.SetSettingsPassword("locked")
+	require.True(t, admitSettingsWrite(a, client, write))
+}
+
+// Every Dispatch command is a settings write or an open one, never both. Fails
+// when a new case is added to neither map.
+func TestEveryDispatchCommandIsClassified(t *testing.T) {
+	values := map[string]string{}
+	for _, name := range []string{"protocol.go", "snapshots.go"} {
+		file, err := parser.ParseFile(token.NewFileSet(), filepath.Join("..", "..", "wire", name), nil, 0)
+		require.NoError(t, err)
+		ast.Inspect(file, func(n ast.Node) bool {
+			spec, ok := n.(*ast.ValueSpec)
+			if !ok {
+				return true
+			}
+			for i, ident := range spec.Names {
+				if i >= len(spec.Values) || !strings.HasPrefix(ident.Name, "Cmd") {
+					continue
+				}
+				if literal, ok := spec.Values[i].(*ast.BasicLit); ok {
+					value, err := strconv.Unquote(literal.Value)
+					require.NoError(t, err)
+					values[ident.Name] = value
+				}
+			}
+			return true
+		})
+	}
+	dispatch, err := parser.ParseFile(token.NewFileSet(), "dispatch.go", nil, 0)
+	require.NoError(t, err)
+	cases := 0
+	ast.Inspect(dispatch, func(n ast.Node) bool {
+		clause, ok := n.(*ast.CaseClause)
+		if !ok {
+			return true
+		}
+		for _, expr := range clause.List {
+			selector, ok := expr.(*ast.SelectorExpr)
+			require.True(t, ok, "a case is not a wire command")
+			command, ok := values[selector.Sel.Name]
+			require.True(t, ok, selector.Sel.Name)
+			require.NotEqual(t, settingsWrites[command], openCommands[command], command)
+			cases++
+		}
+		return true
+	})
+	require.Equal(t, len(settingsWrites)+len(openCommands), cases, "a map entry has no case")
 }

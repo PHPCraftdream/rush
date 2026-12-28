@@ -89,7 +89,7 @@ var sessionResolutionTable = map[string]sessionResolution{
 	wire.CmdBatchAdd: {"sessionID", "deny"}, wire.CmdBatchDrain: {"sessionID", "deny"},
 	wire.CmdBatchAnswer:        {"sessionID", "deny"},
 	wire.CmdCancelWakeSchedule: {"sessionID", "work"}, wire.CmdShutdownServer: {"", "deny"},
-	"set_debug": {"", "deny"}, "remove_context_path": {"", "deny"},
+	"set_debug": {"", "deny"}, "unlock_settings": {"", "deny"}, "remove_context_path": {"", "deny"},
 	"get_skills": {"", "deny"}, "add_skills_path": {"", "deny"},
 	"remove_skills_path": {"", "deny"}, "remove_custom_provider": {"", "deny"},
 	"set_provider_peak_hours": {"", "deny"}, "update_todos": {"sessionID", "work"},

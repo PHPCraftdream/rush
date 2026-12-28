@@ -5,6 +5,7 @@ import { WsConnector } from "./WsConnector";
 import { Sidebar } from "../ui/sidebar/Sidebar";
 import { Chat } from "../ui/chat/Chat";
 import { Login } from "../ui/Login";
+import { SettingsPasswordDialog } from "../ui/shared/SettingsPasswordDialog";
 import { PowerOff } from "lucide-react";
 
 /** Main shell shown after login: socket wiring, banners, sidebar and chat. */
@@ -42,6 +43,7 @@ class AuthedApp extends AntiHookComponent {
         <div className="flex-1 flex flex-col overflow-hidden">
           <Chat />
         </div>
+        <SettingsPasswordDialog />
         <WsConnector />
       </div>
     );
