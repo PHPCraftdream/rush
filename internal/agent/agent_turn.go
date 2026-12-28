@@ -695,6 +695,10 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 		if fatal := fatalTools.Take(); fatal != nil {
 			streamErr = fatal
 		}
+		// The last step has no next PrepareStep to surface it.
+		if streamErr == nil {
+			streamErr = ts.persistFailure()
+		}
 		return result, streamErr
 	}
 	reissue := func(retry int) {

@@ -667,7 +667,40 @@ func TestHandleWSGrantsTrustedSettingsOnlyOnUIListener(t *testing.T) {
 	require.NoError(t, err, "cookie-authenticated UI dial failed (%v)", dialResp)
 	defer conn.Close()
 
-	// 3. Apply set_debug over the socket while the settings lock is held.
+	// 3. The connection has to prove the password first. A process --password
+	// authorizes the server's own writes, never a client.
+	// Fails if Dispatch runs a settings write without admitSettingsWrite, or if
+	// an empty password unlocks.
+	config.SetProcessPassword("locked")
+	answer := func(id, command, payload string) WSMessage {
+		t.Helper()
+		require.NoError(t, conn.WriteJSON(WSMessage{ID: id, Type: command, Payload: json.RawMessage(payload)}))
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+		for {
+			var envelope WSMessage
+			require.NoError(t, conn.ReadJSON(&envelope))
+			if envelope.ID == id {
+				return envelope
+			}
+		}
+	}
+	refused := func(id, command, payload, code string) {
+		t.Helper()
+		envelope := answer(id, command, payload)
+		require.Equal(t, EventError, envelope.Type, id)
+		require.Equal(t, code, gjson.GetBytes(envelope.Payload, "code").String(), id)
+		require.NotContains(t, envelope.Error+string(envelope.Payload), "guess")
+	}
+	refused("no-password", "set_debug", `{"debug":true}`, "settings_password_required")
+	refused("wrong-password", "unlock_settings", `{"password":"guess"}`, "settings_password_wrong")
+	refused("empty-password", "unlock_settings", `{"password":""}`, "settings_password_wrong")
+	refused("still-locked", "set_debug", `{"debug":true}`, "settings_password_required")
+	refusedDisk, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, beforeDisk, refusedDisk, "a refused client changed the disk")
+	require.Equal(t, EventResponse, answer("unlock", "unlock_settings", `{"password":"locked"}`).Type)
+
+	// Apply set_debug over the socket while the settings lock is held.
 	msg, err := json.Marshal(WSMessage{ID: "t1", Type: "set_debug", Payload: json.RawMessage(`{"debug":true}`)})
 	require.NoError(t, err)
 	require.NoError(t, conn.WriteMessage(websocket.TextMessage, msg))

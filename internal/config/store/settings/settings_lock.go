@@ -171,13 +171,18 @@ func (s *Store) SettingsLocked() (bool, error) {
 	return state.Global || state.Local, err
 }
 
-func (s *Store) CheckProcessPassword() error {
-	process := processPassword()
+func (s *Store) CheckProcessPassword() error { return s.checkPassword(processPassword(), true) }
+
+// VerifyLockPassword checks a password someone else supplied against the lock
+// in force. Unlike the process password, an empty one is wrong under a lock.
+func (s *Store) VerifyLockPassword(password string) error { return s.checkPassword(password, false) }
+
+func (s *Store) checkPassword(password string, emptyPasses bool) error {
 	global, local, err := s.currentLockHashes()
 	if err != nil {
 		return settingsLockReadError(err)
 	}
-	if process == "" {
+	if password == "" && emptyPasses {
 		return nil
 	}
 	checks := global
@@ -185,7 +190,7 @@ func (s *Store) CheckProcessPassword() error {
 		checks = local
 	}
 	for _, hash := range checks {
-		if !VerifyPassword(process, hash) {
+		if !VerifyPassword(password, hash) {
 			return ErrWrongPassword
 		}
 	}
