@@ -28,7 +28,7 @@ func pt2ReserveLiveRoot(t *testing.T, application *App, owner, host, toolCallID 
 			Kind: "task", TaskKind: sql.NullString{String: kind, Valid: true}, State: "running", ControlState: "none",
 		}})
 	}
-	res, err := session.NewBatchStore(application.DB()).Reserve(ctx, session.BatchReservation{
+	res, err := session.NewBatchStore(application.DB()).Routed(application.Sessions).Reserve(ctx, session.BatchReservation{
 		Owner: owner, Host: host, RunnerID: f6BatchRunner, ToolCallID: toolCallID,
 		InputHash: "pt2-hash-" + toolCallID, Sequence: 1,
 		Root: session.BatchReservationNode{Values: db.ReserveBatchNodeParams{

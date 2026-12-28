@@ -43,7 +43,7 @@ func f6HostID(t *testing.T, application *App) string {
 func f6ReserveDelegation(t *testing.T, application *App, owner, toolCallID, childID, taskKind, state string) (root, node string) {
 	t.Helper()
 	ctx := context.Background()
-	store := session.NewBatchStore(application.DB())
+	store := session.NewBatchStore(application.DB()).Routed(application.Sessions)
 	res, err := store.Reserve(ctx, session.BatchReservation{
 		Owner: owner, Host: f6HostID(t, application), RunnerID: f6BatchRunner, ToolCallID: toolCallID,
 		InputHash: "f6-hash-" + toolCallID, Sequence: 1,
@@ -106,7 +106,7 @@ func f6CompleteDelegationTerminal(t *testing.T, application *App, owner, root, n
 			NoticeOrdinal: sql.NullInt64{Int64: 1, Valid: true}, NoticeCompleted: 1, Wake: 1,
 		}}
 	}
-	require.NoError(t, session.NewBatchStore(application.DB()).Project(context.Background(), proj))
+	require.NoError(t, session.NewBatchStore(application.DB()).Routed(application.Sessions).Project(context.Background(), proj))
 }
 
 // f6ClaimDelegation is the running-delegation seed: it reserves and announces

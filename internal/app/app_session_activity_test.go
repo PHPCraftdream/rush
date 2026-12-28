@@ -162,9 +162,9 @@ func TestSessionActivityBatch_BindingTests(t *testing.T) {
 	// Debt: batched vs single-owner EXISTS on the same rows.
 	debts, err := h.app.batchCutoverDebtOwners(ctx, []string{withDebt, without})
 	require.NoError(t, err)
-	singleDebt, err := session.NewBatchStore(h.app.DB()).BatchReactionDebtExists(ctx, withDebt)
+	singleDebt, err := session.NewBatchStore(h.app.DB()).Routed(h.app.Sessions).BatchReactionDebtExists(ctx, withDebt)
 	require.NoError(t, err)
-	singleClean, err := session.NewBatchStore(h.app.DB()).BatchReactionDebtExists(ctx, without)
+	singleClean, err := session.NewBatchStore(h.app.DB()).Routed(h.app.Sessions).BatchReactionDebtExists(ctx, without)
 	require.NoError(t, err)
 	require.Equal(t, singleDebt, debts[withDebt])
 	require.Equal(t, singleClean, debts[without])

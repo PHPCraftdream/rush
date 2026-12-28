@@ -32,7 +32,7 @@ func f6a2FindDelegationNodes(t *testing.T, application *App, owner, toolCallID s
 		 ORDER BY rowid DESC LIMIT 1`,
 		owner, toolCallID).Scan(&rootID),
 		"fixture delegation root row missing for tool call %s", toolCallID)
-	snap, err := session.NewBatchStore(application.DB()).Read(context.Background(), owner, rootID)
+	snap, err := session.NewBatchStore(application.DB()).Routed(application.Sessions).Read(context.Background(), owner, rootID)
 	require.NoError(t, err)
 	for _, n := range snap.Nodes {
 		if n.NodeID != rootID {
@@ -67,7 +67,7 @@ func f6a2CompleteDelegationErr(ctx context.Context, application *App, owner, too
 	if err != nil {
 		return fmt.Errorf("fixture delegation root row missing for tool call %s: %w", toolCallID, err)
 	}
-	snap, err := session.NewBatchStore(application.DB()).Read(ctx, owner, rootID)
+	snap, err := session.NewBatchStore(application.DB()).Routed(application.Sessions).Read(ctx, owner, rootID)
 	if err != nil {
 		return fmt.Errorf("fixture delegation snapshot read failed: %w", err)
 	}
@@ -95,7 +95,7 @@ func f6a2CompleteDelegationErr(ctx context.Context, application *App, owner, too
 			NoticeOrdinal: sql.NullInt64{Int64: 1, Valid: true}, NoticeCompleted: 1, Wake: 1,
 		}}
 	}
-	return session.NewBatchStore(application.DB()).Project(ctx, proj)
+	return session.NewBatchStore(application.DB()).Routed(application.Sessions).Project(ctx, proj)
 }
 
 // f6a2ClaimOwnCommandJob is the own command job seed: it reserves and

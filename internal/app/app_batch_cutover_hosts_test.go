@@ -576,7 +576,7 @@ func TestBatchHostStore_LockedHostFaultThenRecovery(t *testing.T) {
 	// (batch_recovery.go:74-75) and the announced root takes the
 	// terminal-interruption arm (batch_recovery.go:77+ via
 	// BatchRecoveryInterrupt, batch_recovery.sql:18-26).
-	stopStore := session.NewBatchStore(app.DB())
+	stopStore := session.NewBatchStore(app.DB()).Routed(app.Sessions)
 	targetUnannounced := session.BatchControlTarget{
 		Owner: "r12f-parent", Host: hostID, Root: rootID, Node: rootID,
 	}

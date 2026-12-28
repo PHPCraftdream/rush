@@ -308,7 +308,7 @@ func testCLIQuotaLiveChildAndBash(t *testing.T, question bool) {
 		// notice, and a child still inside its held Ask (no finished
 		// assistant message). No cross-host continuation is claimed: the
 		// design requires interruption after host shutdown.
-		facts := agent.NewBatchCutoverNodeFacts(session.NewBatchStore(application.DB()), nil, application.DB())
+		facts := agent.NewBatchCutoverNodeFacts(session.NewBatchStore(application.DB()).Routed(application.Sessions), nil, application.DB())
 		held, heldErr := facts.LiveHeldQuestions(ctx, sid)
 		require.NoError(t, heldErr)
 		require.Len(t, held, 1)

@@ -210,7 +210,7 @@ func TestRunLoop_AwaitTasksMaxWait_ChildHostLostReleasesRun(t *testing.T) {
 			die := sync.OnceValue(lock.Release)
 			t.Cleanup(func() { _ = die() })
 			root, _ := pt2ReserveLiveRoot(t, h.app, h.sessionID, host, "deleg-lost", "agent")
-			_, err = session.NewBatchStore(h.app.DB()).BatchAnnounceStarted(ctx, h.app.Messages, h.sessionID, root,
+			_, err = session.NewBatchStore(h.app.DB()).Routed(h.app.Sessions).BatchAnnounceStarted(ctx, h.app.Messages, h.sessionID, root,
 				message.CreateMessageParams{
 					Role: message.User, Parts: []message.ContentPart{message.TextContent{Text: "started"}},
 					BackgroundJobNotice: true,
@@ -223,7 +223,7 @@ func TestRunLoop_AwaitTasksMaxWait_ChildHostLostReleasesRun(t *testing.T) {
 				require.Equal(t, "active", rows[0].State)
 				require.NoError(t, die())
 				if tc.maintenance {
-					out, err := session.NewBatchStore(h.app.DB()).BatchRecoverDeadHost(context.Background(), host,
+					out, err := session.NewBatchStore(h.app.DB()).Routed(h.app.Sessions).BatchRecoverDeadHost(context.Background(), host,
 						session.BatchSharedHostProbe(h.dataDir))
 					require.NoError(t, err)
 					require.Positive(t, out.Interrupted)
