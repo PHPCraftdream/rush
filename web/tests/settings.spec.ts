@@ -278,3 +278,27 @@ test("File drop shows attachment badge", async ({ page }) => {
   await page.evaluate(dropTextFileOnInput);
   await expect(page.getByText("test.txt")).toBeVisible({ timeout: 3000 });
 });
+
+// Mutation: drop the SettingsPasswordDialog from App, or do not send the typed
+// password.
+test("a locked settings change asks for the password and unlocks", async ({ page }) => {
+  await page.goto("/");
+  await sendMockWSMessage(page, { type: "config", payload: makeConfig() });
+  const dialog = page.getByTestId("settings-password-dialog");
+  await expect(dialog).toBeHidden();
+
+  await sendMockWSMessage(page, {
+    type: "error",
+    id: "write-1",
+    payload: { code: "settings_password_required" },
+    error: "settings are locked: a password is required",
+  });
+  await expect(dialog).toBeVisible({ timeout: 3000 });
+  await page.getByTestId("settings-password-input").fill("secret");
+  await page.getByTestId("settings-password-submit").click();
+
+  const unlock = await waitForWSSend(page, "unlock_settings", 3000);
+  expect((unlock.payload as { password: string }).password).toBe("secret");
+  await sendMockWSMessage(page, { type: "response", id: unlock.id, payload: { status: "ok" } });
+  await expect(dialog).toBeHidden({ timeout: 3000 });
+});
