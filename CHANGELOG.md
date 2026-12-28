@@ -8,7 +8,7 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
-- A failed write of a turn step (the final answer or its usage) now fails the run with that error; before, the error was dropped and the run could end without an answer or a cause.
+- A failed write of a turn step (the final answer or its usage) now fails the run with that error; before, the error was dropped and the run could end without an answer or a cause. When only the reaction marker cannot be recorded, the answer is still saved and the cause is logged.
 
 - Security: under a settings lock the web UI now asks for the password before it changes settings; a `--password` given to the server process no longer authorizes web clients.
 
