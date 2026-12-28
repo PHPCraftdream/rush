@@ -1,25 +1,36 @@
 // Package B (docs/plans/2026-10-15-role-models-hot-reload.md §3.4/§4): the
 // App-owned config disk-sync poller starts with New and stops with shutdown;
 // the models-changed fan-out coalesces and unsubscribes on ctx cancel.
+// The App-owned consent watcher drains only project-derived live work.
 
 package app
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"charm.land/catwalk/pkg/catwalk"
+	"charm.land/fantasy"
 	"charm.land/fantasy/providers/openaicompat"
+	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
+	"github.com/PHPCraftdream/rush/internal/agent/tools/mcp"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/config/domains/oauth"
 	"github.com/PHPCraftdream/rush/internal/config/store/cfgstore"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/message"
+	modelmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 )
@@ -422,5 +433,273 @@ func TestAppShutdownJoinsConfigDiskSyncBeforeCleanupBatch(t *testing.T) {
 	case <-batchStarted:
 	default:
 		t.Fatal("the cleanup batch must run after the poller is joined")
+	}
+}
+
+// TestConsentWatcherRevokeDrainsTurnStopsServerKeepsGlobalsAlive drives the
+// watcher installed by App.New against a real consent record and live work.
+// Revert-checks: moving the watcher start below IsConfigured (or removing
+// it) fails the provider-less watcher assertion. An unconditional drain or
+// retiring global MCP servers fails the respective keep-alive assertions.
+// Removing the per-request admission wrap fails the pinned client's denial
+// and lets the post-revoke probe reach the project server.
+func TestConsentWatcherRevokeDrainsTurnStopsServerKeepsGlobalsAlive(t *testing.T) {
+	ignoreCurrent := goleak.IgnoreCurrent()
+	t.Cleanup(func() { goleak.VerifyNone(t, ignoreCurrent) })
+	isolationTmp := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", isolationTmp)
+	t.Setenv("RUSH_GLOBAL_DATA", isolationTmp)
+	isolationConfigDir := filepath.Join(isolationTmp, "config")
+	require.NoError(t, os.MkdirAll(isolationConfigDir, 0o755))
+	t.Setenv("XDG_CONFIG_HOME", isolationConfigDir)
+	t.Setenv("RUSH_GLOBAL_CONFIG", isolationConfigDir)
+	t.Setenv("RUSH_PROVIDER_CACHE_ONLY", "1")
+	t.Cleanup(config.SetProjectConsentRequired(true))
+
+	ctx := context.Background()
+	const within = 10 * time.Second
+	newSSE := func(modelID string) (*httptest.Server, <-chan struct{}, func(), *atomic.Int64) {
+		started, release := make(chan struct{}), make(chan struct{})
+		var startedOnce, releaseOnce sync.Once
+		var requests atomic.Int64
+		unblock := func() { releaseOnce.Do(func() { close(release) }) }
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprintf(w, "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":%q,\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":null}]}\n\n", modelID)
+			w.(http.Flusher).Flush()
+			startedOnce.Do(func() { close(started) })
+			<-release
+			_, _ = fmt.Fprintf(w, "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":%q,\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\n\n", modelID)
+			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		}))
+		t.Cleanup(srv.Close)
+		t.Cleanup(unblock)
+		return srv, started, unblock, &requests
+	}
+	const projModel, globModel = "proj-model", "glob-model"
+	project, projectStarted, releaseProject, projectRequests := newSSE(projModel)
+	global, globalStarted, releaseGlobal, _ := newSSE(globModel)
+	const projMCPName, globMCPName = "projmcp", "globmcp"
+	globalMCPServer := modelmcp.NewServer(&modelmcp.Implementation{Name: globMCPName}, nil)
+	globalMCP := httptest.NewServer(modelmcp.NewStreamableHTTPHandler(func(*http.Request) *modelmcp.Server {
+		return globalMCPServer
+	}, nil))
+	t.Cleanup(globalMCP.Close)
+	// The server side of a client session outlives the client's close: end it
+	// before the leak check.
+	t.Cleanup(func() {
+		for session := range globalMCPServer.Sessions() {
+			_ = session.Close()
+		}
+		globalMCP.CloseClientConnections()
+	})
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	projectRoot, dataDir := t.TempDir(), t.TempDir()
+	fixture, err := config.Init(projectRoot, dataDir, false)
+	require.NoError(t, err)
+	require.NoError(t, fixture.PersistMCPConfig(config.ScopeGlobal, globMCPName, config.MCPConfig{
+		Type: config.MCPHttp, URL: globalMCP.URL, Timeout: 60,
+	}))
+	doc := fmt.Sprintf(`{
+  "disable_default_providers": true,
+  "providers": {"proj": {
+    "id": "proj", "type": "openai-compat", "base_url": %q,
+    "api_key": "k", "discover_models": false,
+    "models": [{"id": %q, "context_window": 200000, "default_max_tokens": 1000}]
+  }},
+  "mcp": {"projmcp": {"type": "stdio", "command": %q,
+    "args": ["-test.run=^TestConsentWatcherStdioHelper$"],
+    "env": {"RUSH_TEST_CONSENT_WATCHER_STDIO": "1"}, "timeout": 60}}
+}`, project.URL, projModel, filepath.ToSlash(exe))
+	require.NoError(t, os.WriteFile(filepath.Join(projectRoot, "rush.json"), []byte(doc), 0o644))
+	pending, err := config.PendingProjectCommands(projectRoot, dataDir)
+	require.NoError(t, err)
+	require.NotEmpty(t, pending)
+	require.NoError(t, config.ApproveProjectCommands(projectRoot, dataDir, pending))
+	store, err := config.Load(projectRoot, dataDir, false)
+	require.NoError(t, err)
+	projectProvider, ok := store.Config().Providers.Get("proj")
+	require.True(t, ok)
+	for name, gated := range map[string]bool{projMCPName: true, globMCPName: false} {
+		definition, exists := store.MCPConfig(name)
+		require.True(t, exists, name)
+		require.Equal(t, gated, definition.LaunchAdmission() != nil, name)
+	}
+
+	// Exercise the IsConfigured early return with the same approved project.
+	// This phase would fail even if the configured app below armed its watcher.
+	func() {
+		disabled := projectProvider
+		disabled.Disable = true
+		store.SetProviderRuntimeConfig("proj", disabled)
+		require.False(t, store.Config().IsConfigured())
+		conn, connectErr := db.Connect(ctx, dataDir)
+		require.NoError(t, connectErr)
+		defer func() { _ = db.Release(dataDir) }()
+		providerless, newErr := New(ctx, conn, store)
+		require.NoError(t, newErr)
+		defer providerless.Shutdown()
+		require.Nil(t, providerless.AgentCoordinator)
+		require.NotNil(t, providerless.consentWatch, "a provider-less MCP app must arm consent watching")
+		result := providerless.ShutdownWithResult()
+		require.False(t, result.Forced)
+		require.Empty(t, result.CleanupErrors)
+	}()
+	store.SetProviderRuntimeConfig("proj", projectProvider)
+	store.Config().Providers.Set("glob", config.ProviderConfig{
+		ID: "glob", Type: openaicompat.Name, BaseURL: global.URL, APIKey: "k",
+		Models: []catwalk.Model{{ID: globModel, Name: globModel, ContextWindow: 200000, DefaultMaxTokens: 1000}},
+	})
+	store.SetSelectedModelRuntime(config.SelectedModelTypeSmart, config.SelectedModel{Provider: "proj", Model: projModel})
+	store.SetSelectedModelRuntime(config.SelectedModelTypeFast, config.SelectedModel{Provider: "glob", Model: globModel})
+	store.SetupAgents()
+	require.NotNil(t, store.Config().ProviderAdmission("proj"))
+	require.Nil(t, store.Config().ProviderAdmission("glob"))
+	// Pin a real provider transport before revoke, so the probe below bypasses
+	// the build-time gate and specifically checks the per-request boundary.
+	pinnedClient, err := modelkit.ResolveProviderHTTPClient(store.Config(), projectProvider)
+	require.NoError(t, err)
+	if pinnedClient == nil {
+		pinnedClient = http.DefaultClient
+	}
+
+	conn, err := db.Connect(ctx, dataDir)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Release(dataDir) })
+	ticks := make(chan time.Time, 1)
+	application, err := New(ctx, conn, store, func(o *newOptions) { o.consentTicks = ticks })
+	require.NoError(t, err)
+	t.Cleanup(application.Shutdown)
+	t.Cleanup(releaseProject)
+	t.Cleanup(releaseGlobal)
+	require.NotNil(t, application.AgentCoordinator)
+	require.NotNil(t, application.consentWatch)
+
+	sess1, err := application.Sessions.Create(ctx, "Project turn")
+	require.NoError(t, err)
+	sess2, err := application.Sessions.Create(ctx, "Global turn")
+	require.NoError(t, err)
+	// A titled session with existing history suppresses background title
+	// generation, so each started signal belongs to the actual smart turn.
+	for _, id := range []string{sess1.ID, sess2.ID} {
+		_, err := application.Messages.Create(ctx, id, message.CreateMessageParams{
+			Role: message.User, Parts: []message.ContentPart{message.TextContent{Text: "seed"}},
+		})
+		require.NoError(t, err)
+	}
+	require.Eventually(t, func() bool {
+		p, pok := mcp.GetState(projMCPName)
+		g, gok := mcp.GetState(globMCPName)
+		return pok && p.State == mcp.StateConnected && gok && g.State == mcp.StateConnected
+	}, within, 10*time.Millisecond)
+
+	projectDone := make(chan error, 1)
+	type globalOutcome struct {
+		result *fantasy.AgentResult
+		err    error
+	}
+	globalDone := make(chan globalOutcome, 1)
+	// Keep the unrelated config disk poller from reconciling MCP during
+	// this test: the consent watcher alone must retire the project server.
+	store.StopConfigDiskSync()
+	waitStarted := func(name string, started <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-started:
+		case <-time.After(within):
+			t.Fatalf("%s turn did not dispatch", name)
+		}
+	}
+	go func() {
+		_, err := application.AgentCoordinator.Run(ctx, sess1.ID, "hi")
+		projectDone <- err
+	}()
+	waitStarted("project", projectStarted)
+	go func() {
+		result, err := application.AgentCoordinator.RunWithOverrides(ctx, sess2.ID, "hi", &agent.ModelOverride{Provider: "glob", Model: globModel}, nil)
+		globalDone <- globalOutcome{result: result, err: err}
+	}()
+	waitStarted("global", globalStarted)
+	generation := store.Generation()
+
+	removed, err := config.RevokeProjectCommands(projectRoot, dataDir)
+	require.NoError(t, err)
+	require.Positive(t, removed)
+	// Drive the production worker after both requests and the revoke.
+	ticks <- time.Now()
+	select {
+	case <-projectDone:
+		// Cancellation may preserve partial output; assert that Run returned
+		// while its HTTP handler was still blocked, not a particular error.
+	case <-time.After(within):
+		t.Fatal("watcher did not drain the project turn")
+	}
+	require.Eventually(t, func() bool {
+		state, ok := mcp.GetState(projMCPName)
+		return ok && state.State == mcp.StateDisabled && state.Client == nil
+	}, within, 10*time.Millisecond, "watcher must retire the project MCP session")
+	globalState, ok := mcp.GetState(globMCPName)
+	require.True(t, ok)
+	require.Equal(t, mcp.StateConnected, globalState.State)
+	require.NotNil(t, globalState.Client)
+
+	// The same-generation default pair was cached by the first Run. A
+	// cache hit could only deny at dispatch, not during model resolution.
+	require.Equal(t, generation, store.Generation(), "reload must not invalidate the pair")
+	cacheCtx, cancelCache := context.WithTimeout(ctx, within)
+	defer cancelCache()
+	_, err = application.AgentCoordinator.Run(cacheCtx, sess1.ID, "after revoke")
+	require.True(t, modelkit.IsProviderAdmissionDenied(err), "rebuild must deny: %v", err)
+	require.ErrorContains(t, err, "failed to resolve session models: failed to build models:")
+
+	select {
+	case outcome := <-globalDone:
+		t.Fatalf("global turn returned before release: %v", outcome.err)
+	default:
+	}
+	releaseGlobal()
+	select {
+	case outcome := <-globalDone:
+		require.NoError(t, outcome.err)
+		require.NotNil(t, outcome.result)
+		require.Equal(t, fantasy.FinishReasonStop, outcome.result.Response.FinishReason)
+	case <-time.After(within):
+		t.Fatal("global turn did not finish after release")
+	}
+
+	probeCtx, cancelProbe := context.WithTimeout(ctx, within)
+	defer cancelProbe()
+	probe, err := http.NewRequestWithContext(probeCtx, http.MethodGet, project.URL, nil)
+	require.NoError(t, err)
+	response, err := pinnedClient.Do(probe)
+	if response != nil {
+		_ = response.Body.Close()
+	}
+	require.True(t, modelkit.IsProviderAdmissionDenied(err), "pinned transport must reject the revoked request: %v", err)
+	require.EqualValues(t, 1, projectRequests.Load(), "no new request may reach the project server after revoke")
+
+	releaseProject()
+	result := application.ShutdownWithResult()
+	require.False(t, result.Forced)
+	require.Empty(t, result.CleanupErrors)
+}
+
+// TestConsentWatcherStdioHelper is re-executed as the real project MCP child.
+func TestConsentWatcherStdioHelper(t *testing.T) {
+	if os.Getenv("RUSH_TEST_CONSENT_WATCHER_STDIO") != "1" {
+		return
+	}
+	server := modelmcp.NewServer(&modelmcp.Implementation{Name: "projmcp"}, nil)
+	modelmcp.AddTool(server, &modelmcp.Tool{Name: "echo"}, func(context.Context, *modelmcp.CallToolRequest, any) (*modelmcp.CallToolResult, any, error) {
+		return &modelmcp.CallToolResult{Content: []modelmcp.Content{&modelmcp.TextContent{Text: "ok"}}}, nil, nil
+	})
+	if err := server.Run(context.Background(), &modelmcp.StdioTransport{}); err != nil && !errors.Is(err, io.EOF) {
+		t.Fatal(err)
 	}
 }

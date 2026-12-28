@@ -228,6 +228,11 @@ func handleDeleteSession(ctx context.Context, a *appPkg.App, c *hub.Client, msg 
 		c.Reply(msg.ID, wire.EventError, nil, err.Error())
 		return
 	}
+	// Branch 6 (web queue plan 2.3a): session deletion invalidates the RAM
+	// active-target registry entry — the token can never be issued again.
+	if bridge := a.QueueActiveBridge(); bridge != nil {
+		bridge.InvalidateTarget(p.SessionID)
+	}
 	c.Reply(msg.ID, wire.EventResponse, map[string]string{"status": "ok"}, "")
 }
 
@@ -291,6 +296,10 @@ func handleDeleteOtherSessions(ctx context.Context, a *appPkg.App, c *hub.Client
 			continue
 		}
 		deletedIDs = append(deletedIDs, s.ID)
+		// Branch 6 (web queue plan 2.3a): deletion invalidates the token.
+		if bridge := a.QueueActiveBridge(); bridge != nil {
+			bridge.InvalidateTarget(s.ID)
+		}
 	}
 	c.Reply(msg.ID, wire.EventResponse, wire.DeleteOtherSessionsResult{DeletedIDs: deletedIDs, FailedIDs: failedIDs}, "")
 }

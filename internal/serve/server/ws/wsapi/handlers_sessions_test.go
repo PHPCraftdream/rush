@@ -32,6 +32,7 @@ import (
 
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
 )
 
@@ -133,4 +134,101 @@ func TestHandleListSessions_TurnStateRidesOnTheRows(t *testing.T) {
 		require.NotNil(t, row.SummarizeQueued)
 		require.False(t, *row.SummarizeQueued)
 	}
+}
+
+// R5C-5, web half: a session a live `rush run` loop drives between turns (a
+// paced Drain retry after a provider 5xx, debt pending) has no lock and no
+// running row; the durable driver marker is the only cross-process fact that
+// its scope is open. The sessions_list reply must not show it as idle.
+
+// Revert-check: dropping the driver FACT (Facts.Driver) from
+// annotateSessionActivity's HasLiveOwnWork mapping fails the "driven"
+// assertion (HasLiveOwnWork stays false).
+func TestHandleListSessions_LiveRunDriverAnnotation(t *testing.T) {
+	// Cannot use t.Parallel() because newAttachmentsTestApp calls t.Setenv.
+	a := newAttachmentsTestApp(t, t.TempDir(), t.TempDir())
+	ctx := t.Context()
+
+	driven, err := a.Sessions.Create(ctx, "driven by a rush run loop")
+	require.NoError(t, err)
+	idle, err := a.Sessions.Create(ctx, "idle")
+	require.NoError(t, err)
+
+	hub := newHub()
+	go hub.Run(ctx)
+	client := newClient(hub, nil)
+	client.ResizeSendChan(100)
+	hub.Register(client)
+
+	list := func() []coresession.Session {
+		handleListSessions(ctx, a, client, WSMessage{ID: "req", Type: CmdListSessions})
+		replies := drainSessionsListReplies(t, client)
+		require.NotEmpty(t, replies, "handleListSessions must reply with a sessions_list event")
+		return replies[len(replies)-1]
+	}
+
+	rows := list()
+	require.False(t, findSessionRow(t, rows, driven.ID).HasLiveOwnWork, "no marker: idle")
+
+	hostStore := a.BatchHostStore()
+	require.NoError(t, hostStore.ClaimSessionDriver(ctx, driven.ID))
+
+	rows = list()
+	require.True(t, findSessionRow(t, rows, driven.ID).HasLiveOwnWork,
+		"a live rush run driver between turns keeps the session from reading as idle")
+	require.False(t, findSessionRow(t, rows, idle.ID).HasLiveOwnWork, "another session is unaffected")
+
+	require.NoError(t, hostStore.ReleaseSessionDriver(ctx, driven.ID))
+	require.False(t, findSessionRow(t, list(), driven.ID).HasLiveOwnWork, "the loop exited: idle again")
+}
+
+// TestHandleUpdateMessageThinkingTargetsPartIndex verifies indexed thinking
+// edits update the selected reasoning part while preserving provider metadata.
+func TestHandleUpdateMessageThinkingTargetsPartIndex(t *testing.T) {
+	workingDir := t.TempDir()
+	dataDir := t.TempDir()
+	a := newAttachmentsTestApp(t, workingDir, dataDir)
+	ctx := t.Context()
+	sess, err := a.Sessions.Create(ctx, "update-thinking-index-test")
+	require.NoError(t, err)
+	m, err := a.Messages.Create(ctx, sess.ID, message.CreateMessageParams{
+		Role: message.Assistant,
+		Parts: []message.ContentPart{
+			message.ReasoningContent{Thinking: "first", Signature: "sig-1"},
+			message.TextContent{Text: "answer"},
+			message.ReasoningContent{Thinking: "second", Signature: "sig-2", ToolID: "tool-2"},
+			message.Finish{Reason: message.FinishReasonEndTurn},
+		},
+	})
+	require.NoError(t, err)
+
+	hub := newHub()
+	go hub.Run(ctx)
+	client := newClient(hub, nil)
+	client.ResizeSendChan(1)
+	hub.Register(client)
+
+	payload, err := json.Marshal(struct {
+		SessionID string `json:"sessionID"`
+		MessageID string `json:"messageID"`
+		Thinking  string `json:"thinking"`
+		PartIndex int    `json:"partIndex"`
+	}{SessionID: m.SessionID, MessageID: m.ID, Thinking: "edited second", PartIndex: 2})
+	require.NoError(t, err)
+	handleUpdateMessageThinking(ctx, a, client, WSMessage{ID: "update-thinking", Payload: payload})
+
+	var reply WSMessage
+	require.NoError(t, json.Unmarshal(<-client.SendChan(), &reply))
+	require.Equal(t, EventResponse, reply.Type)
+	updated, err := a.Messages.Get(ctx, m.SessionID, m.ID)
+	require.NoError(t, err)
+	first, ok := updated.Parts[0].(message.ReasoningContent)
+	require.True(t, ok)
+	require.Equal(t, "first", first.Thinking)
+	require.Equal(t, "sig-1", first.Signature)
+	second, ok := updated.Parts[2].(message.ReasoningContent)
+	require.True(t, ok)
+	require.Equal(t, "edited second", second.Thinking)
+	require.Equal(t, "sig-2", second.Signature)
+	require.Equal(t, "tool-2", second.ToolID)
 }

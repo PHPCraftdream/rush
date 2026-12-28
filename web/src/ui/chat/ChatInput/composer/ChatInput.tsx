@@ -11,6 +11,7 @@ import { busyCarburetor } from "../../../../state/status/busy";
 import { connectionCarburetor } from "../../../../state/link/connection";
 import { myPrompts as myPromptsComputed } from "../../../../state/runtime/myPrompts";
 import { queueCarburetor } from "../../../../state/transcript/queue";
+import { queueSignal, serverQueue } from "../../../../state/queue/live";
 import { sessionsCarburetor } from "../../../../state/sessions/sessions";
 import { skillsCarburetor } from "../../../../state/config/skills";
 import { findSession } from "../../../shared/findSession";
@@ -202,6 +203,15 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
     // (same wire shape as send(): the backend appends "[Attached file:
     // <path>]" to the prompt itself) — without this the badge would stay
     // visible while the file silently never goes out.
+    // Server-owned session: the durable server queue owns the enqueue — even
+    // offline the draft stays in this tab (client-side retention/replay on
+    // reconnect). A false return keeps the draft in the composer.
+    if (serverQueue.owns(sessionID)) {
+      if (!serverQueue.enqueue(sessionID, content, toWireAttachments(attachments))) return;
+      this.setState({ text: "", attachments: [] });
+      this.resetTextareaHeight();
+      return;
+    }
     const payload = buildSendPayload(sessionID, content, toWireAttachments(attachments));
     // Park in the offline outbox when the socket is down; only clear the
     // input once the frame is on the wire or queued for delivery.
@@ -246,6 +256,15 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
     // It goes out as a raw frame with empty content.
     if (!msg && attachments.length === 0) return;
     if (this.trySitterCommand(msg)) return;
+    // Server-owned session: the durable server queue owns the enqueue — even
+    // offline the draft stays in this tab (client-side retention/replay on
+    // reconnect), never persisted server-side from here.
+    // A false return keeps the draft in the composer, never silently swallowed.
+    if (serverQueue.owns(sessionID)) {
+      if (!serverQueue.enqueue(sessionID, msg, toWireAttachments(attachments))) return;
+      this.resetDraft();
+      return;
+    }
     if (busyCarburetor.isBusy(sessionID)) {
       const queuedMessages = queueCarburetor.getData().messageQueue[sessionID] ?? [];
       const aggregateContent = [...queuedMessages.map(contentOf), msg].join("\n\n");
@@ -309,7 +328,11 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
   protected interrupt(): void {
     const sessionID = currentSessionID();
     if (!sessionID) return;
-    const queuedMessages = queueCarburetor.getData().messageQueue[sessionID] ?? [];
+    // Owned session: legacy tab-local rows are never imported into the
+    // server queue — fold the draft alone.
+    const queuedMessages = serverQueue.owns(sessionID)
+      ? []
+      : (queueCarburetor.getData().messageQueue[sessionID] ?? []);
     const { content, atts, hadQueued } = foldQueuedDraft(queuedMessages, this.state.text, this.state.attachments);
     if (!isAttachmentPayloadWithinLimit(content, atts)) {
       this.setState({ attachmentError: PAYLOAD_BUDGET_ERROR });
@@ -320,6 +343,16 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
     // attachment paths to the prompt itself. Without this, relaxing canSend
     // would leave the Interrupt button enabled but dead.
     if (!content && atts.length === 0) return;
+    // Server-owned session: one combined fold op (draft + eligible rows) into
+    // the running turn; a false return keeps the draft. Never also emitted as
+    // a legacy interrupt_and_send frame (§5.4: no dual-path resend).
+    if (serverQueue.owns(sessionID)) {
+      // A fold needs a running turn to target; without one keep the draft.
+      if (!serverQueue.view(sessionID).activeTarget) return;
+      if (!serverQueue.fold(sessionID, "interrupt", content, atts)) return;
+      this.resetDraft();
+      return;
+    }
     const payload = buildSendPayload(sessionID, content, atts);
     // Held in the offline outbox when the socket is down (the local queue
     // was already folded into this payload, so parking the whole frame is
@@ -351,7 +384,11 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
   protected inject(): void {
     const sessionID = currentSessionID();
     if (!sessionID) return;
-    const queuedMessages = queueCarburetor.getData().messageQueue[sessionID] ?? [];
+    // Owned session: legacy tab-local rows are never imported into the
+    // server queue — fold the draft alone.
+    const queuedMessages = serverQueue.owns(sessionID)
+      ? []
+      : (queueCarburetor.getData().messageQueue[sessionID] ?? []);
     const { content, atts, hadQueued } = foldQueuedDraft(queuedMessages, this.state.text, this.state.attachments);
     if (!isAttachmentPayloadWithinLimit(content, atts)) {
       this.setState({ attachmentError: PAYLOAD_BUDGET_ERROR });
@@ -360,6 +397,14 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
     this.setState({ attachmentError: "" });
     // Attachment-only is valid (see send()) — same reasoning as interrupt.
     if (!content && atts.length === 0) return;
+    // Server-owned session: one combined inject fold; a false return keeps the draft.
+    if (serverQueue.owns(sessionID)) {
+      // A fold needs a running turn to target; without one keep the draft.
+      if (!serverQueue.view(sessionID).activeTarget) return;
+      if (!serverQueue.fold(sessionID, "inject", content, atts)) return;
+      this.resetDraft();
+      return;
+    }
     const payload = buildSendPayload(sessionID, content, atts);
     // Same offline-outbox treatment as interrupt: the dequeued local queue
     // lives in this frame now, so it must be parked or sent, never dropped.
@@ -705,6 +750,9 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
     const { activeSessionID, sessions } = this.useCarburetor(sessionsCarburetor);
     const { busySessions } = this.useCarburetor(busyCarburetor);
     const { connected, outboxCount } = this.useCarburetor(connectionCarburetor);
+    // Subscribes the composer to the server queue signal: ownership and the
+    // blocked banner re-evaluate on every snapshot/hint.
+    void this.useCarburetor(queueSignal).version;
     // Subscribes the composer to the last-used skill: the slash-menu effect re-evaluates when it changes.
     void this.useCarburetor(skillsCarburetor).lastUsedSkill;
     const promptCount = this.useComputed(myPromptsComputed).length;
@@ -714,6 +762,10 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
 
     const agentBusy = activeSessionID ? busySessions.includes(activeSessionID) : false;
     const offline = everConnected && !connected;
+    const serverOwned = !!activeSessionID && serverQueue.owns(activeSessionID);
+    // The view is read even when unowned: the blocked gate stays visible for
+    // a session we can't drive; error/refusal banners below are owned-only.
+    const serverView = activeSessionID ? serverQueue.view(activeSessionID) : undefined;
     // A send needs text OR a pending attachment — the backend accepts
     // attachment-only frames (content goes out empty).
     const canSend = (!!text.trim() || attachments.length > 0) && !!activeSessionID;
@@ -726,6 +778,27 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
       <div className="px-5 pt-2 pb-4 bg-canvas shrink-0">
         {offline && <OfflineBanner outboxCount={outboxCount} />}
         {activeSessionID && <UnconfirmedBanner sessionID={activeSessionID} />}
+        {serverOwned && serverView && serverView.pending > 0 && (
+          <div data-test-id="queue-pending-note" className="mb-2 text-xs text-text-subtle">
+            {serverView.pending} queue operation{serverView.pending === 1 ? "" : "s"} in flight
+            {offline ? " (parked with the offline outbox)" : ""}.
+          </div>
+        )}
+        {serverView?.blocked && (
+          <div data-test-id="queue-blocked-banner" className="mb-2 text-xs text-yellow">
+            Resolve queued/unconfirmed messages to switch.
+          </div>
+        )}
+        {serverOwned && serverView?.refusal && (
+          <div role="alert" data-test-id="queue-view-refusal" className="mb-2 text-xs text-red">
+            {serverView.refusal.outcome}: {serverView.refusal.error}
+          </div>
+        )}
+        {serverOwned && serverView?.error && (
+          <div role="alert" data-test-id="queue-view-error" className="mb-2 text-xs text-red">
+            {serverView.error}
+          </div>
+        )}
         {attachmentError && (
           <div role="alert" className="mb-2 text-xs text-red-400">{attachmentError}</div>
         )}
@@ -774,6 +847,7 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
               hasSession={!!activeSessionID}
               agentBusy={agentBusy}
               canSend={canSend}
+              foldDisabled={serverOwned && !serverView?.activeTarget}
               historyOpen={historyOpen}
               historyDisabled={!activeSessionID || promptCount === 0}
               fileInputRef={this.fileInputRef}

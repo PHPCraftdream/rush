@@ -23,6 +23,7 @@ const (
 	OpEdit    OpKind = "queue_edit"
 	OpRemove  OpKind = "queue_remove"
 	OpRetry   OpKind = "queue_retry"
+	OpSend    OpKind = "queue_send"
 )
 
 // Item states (web_queue_items.state vocabulary).
@@ -64,20 +65,23 @@ const (
 
 // Refusal reasons.
 const (
-	ReasonRevisionMismatch = "revision_mismatch" // CAS lost to another writer (sec.3.4)
-	ReasonFrozen           = "frozen"            // row is leased/executing (sec.3.3)
-	ReasonNotRetryable     = "not_retryable"     // retry source is not failed/uncertain
-	ReasonLifetimeCap      = "lifetime_cap"      // accepted-mutation lifetime cap (sec.1.1)
-	ReasonPendingCap       = "pending_cap"       // 64 pending items (sec.4.1)
-	ReasonAttachmentCap    = "attachment_cap"    // 10 attachments per item (sec.4.1)
-	ReasonStagingBudget    = "staging_budget"    // staged blob bytes per session (sec.4.1)
-	ReasonEditBudget       = "edit_budget"       // edit/remove reserve exhausted (sec.1.1)
-	ReasonDigestMismatch   = "digest_mismatch"   // same clientOpId, other payload (sec.3.1)
-	ReasonBlobNotStaged    = "blob_not_staged"   // pre-staged sha256 has no blob row
-	ReasonBlobSHAMismatch  = "blob_sha_mismatch" // inline bytes contradict the given sha256
-	ReasonNotEditable      = "not_editable"      // row is past the pending-edit line (sec.3.3)
-	ReasonNotRemovable     = "not_removable"     // row is done or already canceled (sec.3.3)
-	ReasonSessionNotFound  = "session_not_found" // the session row is gone (sec.4.5)
+	ReasonRevisionMismatch = "revision_mismatch"     // CAS lost to another writer (sec.3.4)
+	ReasonFrozen           = "frozen"                // row is leased/executing (sec.3.3)
+	ReasonNotRetryable     = "not_retryable"         // retry source is not failed/uncertain
+	ReasonLifetimeCap      = "lifetime_cap"          // accepted-mutation lifetime cap (sec.1.1)
+	ReasonPendingCap       = "pending_cap"           // 64 pending items (sec.4.1)
+	ReasonAttachmentCap    = "attachment_cap"        // 10 attachments per item (sec.4.1)
+	ReasonStagingBudget    = "staging_budget"        // staged blob bytes per session (sec.4.1)
+	ReasonEditBudget       = "edit_budget"           // edit/remove reserve exhausted (sec.1.1)
+	ReasonDigestMismatch   = "digest_mismatch"       // same clientOpId, other payload (sec.3.1)
+	ReasonBlobNotStaged    = "blob_not_staged"       // pre-staged sha256 has no blob row
+	ReasonBlobSHAMismatch  = "blob_sha_mismatch"     // inline bytes contradict the given sha256
+	ReasonNotEditable      = "not_editable"          // row is past the pending-edit line (sec.3.3)
+	ReasonNotRemovable     = "not_removable"         // row is done or already canceled (sec.3.3)
+	ReasonSessionNotFound  = "session_not_found"     // the session row is gone (sec.4.5)
+	ReasonEmptySend        = "empty_send"            // send with no refs and no draft (plan 4.3)
+	ReasonNotFoldable      = "not_foldable"          // send ref is failed/uncertain/canceled (plan 3.3)
+	ReasonTokenRequired    = "target_token_required" // active-mode send without a target token (plan 2.3a)
 )
 
 // Refusal is a typed, non-persisted answer for a refused queue operation
@@ -129,6 +133,21 @@ type AttachmentDescriptor struct {
 type Payload struct {
 	Content     string                 `json:"content"`
 	Attachments []AttachmentDescriptor `json:"attachments,omitempty"`
+	// Interrupt is the plan-2.3b intent marker while the priority intent
+	// sits in its nonrunnable leased hold (branch 6); nil elsewhere. The
+	// serialized token is the plan-2.3a opaque wire triple -- never the
+	// RAM Call pointer.
+	Interrupt *InterruptIntent `json:"webQueueInterrupt,omitempty"`
+	// Inject is the plan-2.3b inject intent marker while the inject intent
+	// sits in its nonrunnable reserved hold (branch 7); nil elsewhere (the
+	// marker leaves the payload at the fenced consume, so the retained
+	// history row reads as an ordinary fold). The serialized token is the
+	// plan-2.3a opaque wire triple -- never the RAM Call pointer.
+	Inject *InjectIntent `json:"webQueueInject,omitempty"`
+	// Priority marks a CONFIRMED intent (the marker swap at confirmation,
+	// branch 6): durable, survives restarts, and makes the item the
+	// dispatcher's oldest-priority-first admission (plan 2.3b step 4).
+	Priority bool `json:"webQueuePriority,omitempty"`
 }
 
 // Attachment is one attachment of an enqueue. Data != nil: inline decoded
@@ -203,9 +222,12 @@ type Item struct {
 }
 
 // Result is an accepted mutation: the item after the change and its receipt.
+// Fresh is true only when THIS call committed new state (Interrupt only);
+// a replay settles from the durable receipt and must bypass the signal.
 type Result struct {
 	Item    Item
 	Receipt Receipt
+	Fresh   bool
 }
 
 // Quota is the per-session budget (sec.1.1, sec.4.1). Zero/negative fields fall

@@ -64,6 +64,8 @@ type SummarizeUsagePort interface {
 	RecordMessageUsage(ctx context.Context, sessionID, messageID string, model agentcall.Model, usage fantasy.Usage, costDelta float64, estimated bool)
 	CompactionSessions() session.Service
 	CompactionMessages() message.Service
+	// ConsentGated publishes the model's streams for the revoke sweep.
+	ConsentGated(sessionID string, m agentcall.Model) agentcall.Model
 }
 
 // CompactionHost carries the session/message stores the silent-compaction
@@ -364,7 +366,7 @@ func (t *TurnBudget) RunSummarizeBody(u SummarizeUsagePort, ctx context.Context,
 		UpdateSessionUsage: u.UpdateSessionUsage,
 		RecordMessageUsage: u.RecordMessageUsage,
 		CachedPrefix:       t.cachedPrefix,
-	}, cliprovider.BudgetStopFails(ctx), sessionID, opts, smartModel, systemPromptPrefix)
+	}, cliprovider.BudgetStopFails(ctx), sessionID, opts, u.ConsentGated(sessionID, smartModel), systemPromptPrefix)
 }
 
 type Recovery struct {

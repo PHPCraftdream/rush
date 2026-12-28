@@ -2,6 +2,9 @@ package mailbox
 
 import (
 	"context"
+	"errors"
+	"log/slog"
+	"strings"
 	"sync"
 
 	"charm.land/fantasy"
@@ -116,6 +119,13 @@ type Generation struct {
 	Cancel context.CancelFunc
 }
 
+// ConsentRequest identifies one stream and its captured admission check.
+type ConsentRequest struct {
+	Generation uint64
+	Admit      func(context.Context) error
+	Cancel     context.CancelFunc
+}
+
 // pendingInject is one message queued via mailbox.Inject, stamped with the
 // generation id that was current at Submit time so DrainInjects (design §5)
 // can decide which turns are responsible for splicing it into
@@ -124,6 +134,17 @@ type PendingInject struct {
 	Msg        message.Message
 	AfterGenID uint64
 }
+
+// TokenTransitionFunc observes, under mb.Mu, every token-relevant
+// ownership transition of this mailbox (branch 6, web queue plan 2.3a):
+// idle→owned (Submit), every generation advance (BeginGeneration), every
+// active-call publication/replacement (SetCurrentCall), and every release
+// of the active call (ClearCurrentCall, BeginRelease, HardStop). call is
+// the live published call pointer at the transition (nil when nothing is
+// live); the hook must never call back into the mailbox (the sink only
+// touches its own RAM registry) — no mailbox semantics change, pure
+// observation.
+type TokenTransitionFunc func(epoch, generation uint64, call *agentcall.SessionAgentCall, live bool)
 
 // mailbox holds all per-session ownership/queueing state behind one mutex,
 // ultimately replacing activeRequests, messageQueue, and the former
@@ -144,6 +165,15 @@ type Mailbox struct {
 	// current is the active generation's id+cancel, or the zero value when
 	// state != MbOwned. Interrupt/Cancel target THIS, never dispatcherCancel.
 	Current Generation
+
+	// ActiveConsentRequest is the actual in-flight turn stream, not a selected
+	// model slot. Read and replace it only under Mu.
+	ActiveConsentRequest *ConsentRequest
+
+	// webDrain consumes the web queue's accepted injects for a preparing
+	// step; webSent holds their delivery confirmations until it was sent.
+	webDrain WebInjectDrain
+	webSent  []webInject
 
 	// CurrentCall is the immutable call being executed by the active
 	// generation. It is retained only for in-process control paths that must
@@ -166,6 +196,12 @@ type Mailbox struct {
 	// call at the moment Submit() enqueues it into submitted (Package L
 	// round 2). Set only by sessionAgent.getMailbox; nil for directly
 	// constructed mailboxes (tests), which keeps them retention-free.
+
+	// tokenHook, when non-nil, is fired under Mu at every token transition
+	// (see TokenTransitionFunc). Set via SetTokenHook (sessionowner's
+	// GetMailbox stamps one per session); read at fire time, so installing
+	// it on an already-running mailbox still catches future transitions.
+	tokenHook      TokenTransitionFunc
 	ArmQueuedBuild func(*agentcall.SessionAgentCall)
 
 	// Injects holds messages already persisted to the DB, waiting to be
@@ -298,6 +334,34 @@ type Mailbox struct {
 // ActiveCallToken identifies the exact published call and generation observed
 // under mb.Mu. The call pointer is an identity fence in addition to the
 // monotonic ownership and generation counters.
+// SetTokenHook installs the plan-2.3a transition observer (see
+// TokenTransitionFunc) and publishes the mailbox's CURRENT state
+// synchronously under mb.Mu: installation is itself the first publication
+// (live or not), so no caller-side read ever needs to top up the sink
+// outside the mailbox lock. One hook per mailbox; a later call replaces it.
+func (mb *Mailbox) SetTokenHook(hook TokenTransitionFunc) {
+	mb.Mu.Lock()
+	defer mb.Mu.Unlock()
+	mb.tokenHook = hook
+	mb.fireTokenHook(mb.CurrentCall, mb.State == MbOwned && !mb.Stopped && mb.CurrentCall != nil)
+}
+
+// fireTokenHook runs the installed hook (caller must hold mb.Mu). A
+// hard-stopped mailbox reports non-live forever (no republish after a
+// process shutdown), and an UNARMED generation — Current.Cancel nil, e.g.
+// the Submit-before-BeginGeneration window or the inter-turn drain — never
+// publishes live: no unarmed token is ever served (plan 2.3a/2.3b P1).
+func (mb *Mailbox) fireTokenHook(call *agentcall.SessionAgentCall, live bool) {
+	if mb.tokenHook == nil {
+		return
+	}
+	if mb.Stopped || mb.Current.Cancel == nil {
+		mb.tokenHook(mb.Epoch, mb.Current.ID, nil, false)
+		return
+	}
+	mb.tokenHook(mb.Epoch, mb.Current.ID, call, live)
+}
+
 // BeginGeneration implements design §5: called by Run's loop before each
 // turn (replacing today's activeRequests.Set(call.SessionID, cancel)
 // re-arm). It bumps the per-session generation counter and records cancel
@@ -307,7 +371,12 @@ func (mb *Mailbox) BeginGeneration(cancel context.CancelFunc) (genID uint64) {
 	mb.Mu.Lock()
 	defer mb.Mu.Unlock()
 	mb.Current.ID++
+	mb.ActiveConsentRequest = nil
+	mb.webSent = nil
 	mb.Current.Cancel = cancel
+	// Generation advance (plan 2.3a invalidation): the previously issued
+	// token for the old generation id goes stale the instant this fires.
+	mb.fireTokenHook(mb.CurrentCall, mb.CurrentCall != nil)
 	return mb.Current.ID
 }
 
@@ -315,6 +384,9 @@ func (mb *Mailbox) SetCurrentCall(call agentcall.SessionAgentCall) {
 	mb.Mu.Lock()
 	copy := call
 	mb.CurrentCall = &copy
+	// Call publication/pointer replacement (plan 2.3a): the issued wire
+	// scope rotates on every pointer change.
+	mb.fireTokenHook(mb.CurrentCall, true)
 	mb.Mu.Unlock()
 }
 
@@ -322,6 +394,8 @@ func (mb *Mailbox) ClearCurrentCall(Epoch uint64) {
 	mb.Mu.Lock()
 	if mb.Epoch == Epoch {
 		mb.CurrentCall = nil
+		// Mailbox release of the active call (plan 2.3a invalidation).
+		mb.fireTokenHook(nil, false)
 	}
 	mb.Mu.Unlock()
 }
@@ -403,6 +477,7 @@ func (mb *Mailbox) BeginCompact(cancel context.CancelFunc) (Epoch uint64, ok boo
 	mb.Epoch++
 	mb.DispatcherCancel = cancel
 	mb.Current.ID++
+	mb.ActiveConsentRequest = nil
 	mb.Current.Cancel = cancel
 	return mb.Epoch, true
 }
@@ -444,4 +519,152 @@ func (mb *Mailbox) RebindDispatcher(Epoch uint64, cancel context.CancelFunc) boo
 	mb.DispatcherCancel = cancel
 	mb.Current.Cancel = cancel
 	return true
+}
+
+// ConsentModel publishes each stream of a consent-gated model, while it is
+// consumed, on the generation current now, so a revoke sweep can cancel the
+// turn or compaction that runs it. A nil admit leaves the model as it is.
+func (mb *Mailbox) ConsentModel(model fantasy.LanguageModel, admit func(context.Context) error) fantasy.LanguageModel {
+	if admit == nil {
+		return model
+	}
+	mb.Mu.Lock()
+	defer mb.Mu.Unlock()
+	return &consentModel{LanguageModel: model, mb: mb, generation: mb.Current.ID, admit: admit}
+}
+
+type consentModel struct {
+	fantasy.LanguageModel
+	mb         *Mailbox
+	generation uint64
+	admit      func(context.Context) error
+}
+
+func (m *consentModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.StreamResponse, error) {
+	untrack := m.mb.trackConsent(m.generation, m.admit)
+	stream, err := m.LanguageModel.Stream(ctx, call)
+	if err != nil || stream == nil {
+		untrack()
+		return stream, err
+	}
+	return func(yield func(fantasy.StreamPart) bool) {
+		defer untrack()
+		stream(yield)
+	}, nil
+}
+
+// trackConsent publishes one stream of generation; a late request never
+// attaches to a replacement turn.
+func (mb *Mailbox) trackConsent(generation uint64, admit func(context.Context) error) func() {
+	mb.Mu.Lock()
+	defer mb.Mu.Unlock()
+	req := &ConsentRequest{Generation: generation, Admit: admit, Cancel: mb.Current.Cancel}
+	if mb.Current.ID == generation && req.Cancel != nil {
+		mb.ActiveConsentRequest = req
+	}
+	return func() {
+		mb.Mu.Lock()
+		defer mb.Mu.Unlock()
+		if mb.ActiveConsentRequest == req {
+			mb.ActiveConsentRequest = nil
+		}
+	}
+}
+
+// CancelRevokedStream cancels the tracked stream's generation when its captured
+// admission now denies. It never cancels the dispatcher.
+func (mb *Mailbox) CancelRevokedStream(ctx context.Context) {
+	mb.Mu.Lock()
+	req := mb.ActiveConsentRequest
+	mb.Mu.Unlock()
+	if req == nil {
+		return
+	}
+	err := req.Admit(ctx) // outside Mu: it reads the consent record.
+	if err == nil || ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return
+	}
+	mb.Mu.Lock()
+	defer mb.Mu.Unlock()
+	if ctx.Err() == nil && mb.ActiveConsentRequest == req && mb.Current.ID == req.Generation && mb.Current.Cancel != nil {
+		req.Cancel()
+	}
+}
+
+// WebInjectDrain returns the web queue's inject rows for the step being
+// prepared, with one delivery confirmation per row.
+type WebInjectDrain func(ctx context.Context, sessionID string, genID uint64) ([]message.Message, []func() error)
+
+type webInject struct {
+	text    string
+	confirm func() error
+}
+
+// SetWebInjectDrain arms the inject drain (web queue plan 2.3b).
+func (mb *Mailbox) SetWebInjectDrain(drain WebInjectDrain) {
+	mb.Mu.Lock()
+	defer mb.Mu.Unlock()
+	mb.webDrain = drain
+}
+
+// DrainWebInjects returns the rows to splice into the step being prepared and
+// holds their confirmations until that step was sent.
+func (mb *Mailbox) DrainWebInjects(ctx context.Context, sessionID string, genID uint64) []message.Message {
+	mb.Mu.Lock()
+	drain := mb.webDrain
+	mb.Mu.Unlock()
+	if drain == nil {
+		return nil
+	}
+	msgs, confirms := drain(ctx, sessionID, genID) // outside Mu: it writes the store.
+	mb.Mu.Lock()
+	defer mb.Mu.Unlock()
+	for i, msg := range msgs {
+		if i < len(confirms) {
+			mb.webSent = append(mb.webSent, webInject{text: msg.Content().Text, confirm: confirms[i]})
+		}
+	}
+	return msgs
+}
+
+// KeepSentWebInjects forgets the confirmations of rows the window trim removed
+// from the prompt: an unsent inject is never reported delivered.
+func (mb *Mailbox) KeepSentWebInjects(prompt []fantasy.Message) {
+	mb.Mu.Lock()
+	defer mb.Mu.Unlock()
+	kept := mb.webSent[:0]
+	for _, inject := range mb.webSent {
+		if promptHasUserText(prompt, inject.text) {
+			kept = append(kept, inject)
+		}
+	}
+	mb.webSent = kept
+}
+
+// ConfirmWebInjects runs the held confirmations; call it only after the step
+// that carried them was answered. A failure is logged, never a turn error.
+func (mb *Mailbox) ConfirmWebInjects() {
+	mb.Mu.Lock()
+	sent := mb.webSent
+	mb.webSent = nil
+	mb.Mu.Unlock()
+	for _, inject := range sent {
+		if err := inject.confirm(); err != nil {
+			slog.Warn("Web queue inject confirmation failed", "error", err)
+		}
+	}
+}
+
+func promptHasUserText(prompt []fantasy.Message, text string) bool {
+	for _, msg := range prompt {
+		if msg.Role != fantasy.MessageRoleUser {
+			continue
+		}
+		for _, part := range msg.Content {
+			if body, ok := fantasy.AsMessagePart[fantasy.TextPart](part); ok && strings.Contains(body.Text, text) {
+				return true
+			}
+		}
+	}
+	return false
 }

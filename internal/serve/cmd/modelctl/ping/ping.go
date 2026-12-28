@@ -28,6 +28,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/provider/codexprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/hyper"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/responsesws"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/callbeat"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
@@ -270,7 +271,7 @@ func runPing(cmd *cobra.Command, a *app.App, modelType config.SelectedModelType,
 	cwd, _ := cmdkit.ResolveCwd(cmd)
 
 	// Build the provider
-	provider, err := buildPingProvider(ctx, store, providerCfg, &modelCfg, cwd)
+	provider, err := buildPingProvider(ctx, store, cfg, providerCfg, &modelCfg, cwd)
 	if err != nil {
 		msg := err.Error()
 		result := PingResult{
@@ -488,12 +489,20 @@ func exitForPingStatus(status string) {
 
 // buildPingProvider builds the provider a ping talks to, wrapped so its
 // model calls land in the heartbeat snapshot.
-func buildPingProvider(ctx context.Context, store *config.ConfigStore, providerCfg config.ProviderConfig, modelCfg *config.SelectedModel, cwd string) (fantasy.Provider, error) {
+func buildPingProvider(ctx context.Context, store *config.ConfigStore, cfg *config.Config, providerCfg config.ProviderConfig, modelCfg *config.SelectedModel, cwd string) (fantasy.Provider, error) {
+	// Plan A.2-5 requires consent at the dispatch site. Gate the provider
+	// before the raw builder can start a CLI with project-derived settings.
+	admit := modelkit.ProviderAdmissionFromConfig(cfg, providerCfg.ID)
+	if admit != nil {
+		if err := admit(ctx); err != nil {
+			return nil, err
+		}
+	}
 	p, err := buildPingProviderRaw(ctx, store, providerCfg, modelCfg, cwd)
 	if err != nil {
 		return nil, err
 	}
-	return callbeat.NewHeartbeatProvider(p), nil
+	return callbeat.NewHeartbeatProvider(responsesws.AdmitAndWrapProvider(p, cfg, providerCfg)), nil
 }
 
 // buildPingProviderRaw constructs a provider for the ping request.

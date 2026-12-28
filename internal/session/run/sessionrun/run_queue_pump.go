@@ -336,6 +336,18 @@ type RunQueuePumpConfig struct {
 	// Set to nil for pump instances that only scan/cleanup (no execution).
 	Coordinator Coordinator
 
+	// ScanHook, when set, runs INSIDE every pump tick — after the
+	// expired-lease cleanup, BEFORE the pending-entries scan/admission —
+	// and on every coalesced Kick's tick. This is the dispatcher's
+	// piggyback on the pump's periodic scan (branch 5 of
+	// docs/plans/2026-12-26-web-server-queue-plan.md §2.2):
+	// the hook reconciles and promotes web queue ready prefixes; their
+	// pump rows are picked up by the NEXT tick's own scan. The hook shares
+	// the pump scan's deadline-bound context. nil = no hook (the channel
+	// and Kick are inert). The hook is the ONLY producer-side extension
+	// point: there is deliberately no second ticker or scheduler.
+	ScanHook func(ctx context.Context)
+
 	// PumpInstanceID is a unique identifier for this pump instance (used for leased_by).
 	// Defaults to a generated UUID if empty.
 	PumpInstanceID string
@@ -522,6 +534,13 @@ type RunQueuePump struct {
 	started bool
 	startMu sync.Mutex
 
+	// queueKick coalesces Kick requests into one extra scan: capacity 1
+	// collapses a burst of admission kicks into a single hook run. Built
+	// only when cfg.ScanHook != nil; a nil channel makes the run loop's
+	// kick case never fire (nil channel receive blocks forever, which is
+	// exactly the inert semantics wanted).
+	queueKick chan struct{}
+
 	// workerWg tracks all executeEntry goroutines, ensuring Stop() waits
 	// for them to finish before returning. Critical for P0-3: without this,
 	// Stop() can return while workers are still writing Ack/Nack/TerminalFail
@@ -673,8 +692,18 @@ func NewRunQueuePump(cfg RunQueuePumpConfig) *RunQueuePump {
 	}
 	// execSem must be initialized after p is constructed, so maxConcurrentExecutions() works
 	p.execSem = make(chan struct{}, p.maxConcurrentExecutions())
+	if cfg.ScanHook != nil {
+		p.queueKick = make(chan struct{}, 1)
+	}
 	return p
 }
+
+// Kick requests one coalesced extra scan: the buffered channel collapses
+// concurrent admission kicks (branch 5 WS handlers, plan 2.2) into a single
+// ScanHook run on the pump's own loop — there is no second goroutine, ticker
+// or scheduler. Inert before Start and after Stop (the loop is gone; the
+// buffered send is simply dropped by later kicks), and inert without a
+// ScanHook.
 
 // Time source for the run-queue pump's lease logic.
 

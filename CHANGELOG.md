@@ -8,9 +8,16 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Web queue cutover: for sessions the durable server queue owns, the composer and drawer render server-side work and legacy sessions keep tab-local behavior. Offline drafts are kept in tab memory (retained and replayed on reconnect, never silently lost); the reconnect `queue_status` carries an opt-in `reportMissing` flag so an accepted receipt settles an outstanding op while an explicit `missing` receipt is the only release that replays it with the same op id; sends whose outcome cannot be known are reported uncertain — surfaced as a `queue-uncertain` warning with a confirmation before retry/recover — and never auto-replayed. The composer's Interrupt/Inject disable without a served turn target, the drawer hides the idle send while busy without one, and in-flight operations show a visible pending count.
+
+- Web queue: `queue_send` with mode `inject` adds a message to the running turn at its next step. An unsent inject is returned to the queue; one whose delivery cannot be known is reported uncertain and never replayed.
+- Web: active queue control for the planned durable web run queue (branch 6 of the web-server queue plan). Authorized queue snapshots and `queue_state` events now serve the session's opaque `activeTarget` turn token and advertise the `capActive` capability, and `queue_send` accepts `mode: interrupt` with that `targetToken`: the exact-token cancellation of the active turn is confirmed, the receipt settles `dispatched`, and the interrupt draft becomes the session's next queued work — never as a duplicate mailbox replacement. A stale token is rejected precisely (`expired`, items kept, no transcript row); a crash in the signal window stays `uncertain` and never auto-runs.
+
+- Security: an advisory watcher reacts to observed project consent revocations by cancelling affected live turns, evicting affected cached model pairs, and retiring affected MCP sessions without targeting global-only work. Detection and cleanup have no guaranteed timing; use-time admission, including on reused `rush ping` models, is the enforcement boundary.
+
 - Security: when a reload fails after the project consent record changed, Rush now publishes a global-only fallback built from standby inputs captured while the config was healthy: the revoked project's providers, hooks and MCP servers are dropped, no damaged or edited file is re-read, and every global command substitution still runs exactly as often as before.
 
-- Fixed: project MCP launches recheck project consent at launch time against the captured config, including mutations that would reveal a hidden `.mcp.json`, so a consent rejection takes effect before any substitutions or launch without waiting for a reload; global MCP servers are unaffected. Existing sessions are not killed.
+- Fixed: project MCP launches recheck project consent at launch time against the captured config, including mutations that would reveal a hidden `.mcp.json`, so a consent rejection takes effect before any substitutions or launch without waiting for a reload; global MCP servers are unaffected.
 
 - Fixed: a CLI driver claim now promptly replays the wakes that were held for another session, instead of leaving them parked until the first heartbeat tick.
 
