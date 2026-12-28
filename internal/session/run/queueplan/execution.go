@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	runq "github.com/PHPCraftdream/rush/internal/session/run/sessionrun"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
@@ -250,6 +251,12 @@ func (e *Executor) failPreMarker(ctx context.Context, h *sql.DB, sessionID, exec
 		return fmt.Errorf("commit: %w", err)
 	}
 	return refuse(RefusalInvalid, ReasonMaterializationFailed, "", 0)
+}
+
+// failedAttempt reports a pump row waiting for its next try after an execution
+// that returned an error; an expired lease is a lost executor instead.
+func failedAttempt(entry db.SessionRunQueue) bool {
+	return entry.Status == "pending" && entry.Attempts > 0 && entry.LastError.String != "lease_expired"
 }
 
 // beforeMarkerSeam, when set, runs before the marker transaction.
@@ -490,6 +497,20 @@ func (e *Executor) Reconcile(ctx context.Context, sessionID string) (Reconciliat
 				// authoritative: leave the group untouched (plan 3.2 never
 				// races a valid lease).
 				_ = tx.Rollback() //nolint:errcheck
+				continue
+			}
+			if err == nil && failedAttempt(entry) {
+				// The pump retries this row and counts; a fresh execution would
+				// start the count again and never give up.
+				_ = tx.Rollback() //nolint:errcheck
+				if entry.Attempts < runq.RunQueueMaxAttempts {
+					continue
+				}
+				ferr := e.failPreMarker(ctx, h, sessionID, executionID, fence, entry.LastError.String)
+				if _, refused := RefusalOf(ferr); !refused {
+					return rec, ferr
+				}
+				rec.Settled++
 				continue
 			}
 			n, err := tq.UnfreezeWebQueueExecution(ctx, db.UnfreezeWebQueueExecutionParams{
