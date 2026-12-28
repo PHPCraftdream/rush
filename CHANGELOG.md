@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Per-tree store: `rush sessions delete <id> --damaged` removes a session whose own database is missing or damaged and keeps its files aside; `rush worktree remove` is no longer blocked by a damaged tree of another worktree.
+
 - Per-tree store: the start of `rush run` no longer opens every tree with finished batch work to look for expired rows, only those old enough to hold any; an open web tab no longer keeps idle trees marked as in use.
 
 - Per-tree store: `rush sessions reindex` rebuilds a missing or damaged tree registry from the tree folders and restores lost index entries and work pointers; before, such sessions could not be opened although their data was intact.

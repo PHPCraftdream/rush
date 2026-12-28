@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filelock"
@@ -174,7 +176,7 @@ func (s *Store) restoreTrees(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if skip[dir.Name()] != "" || !dir.IsDir() || !fileMayExist(filepath.Join(s.dir, dir.Name(), treeDBName)) {
+		if strings.Contains(dir.Name(), asideMark) || skip[dir.Name()] != "" || !dir.IsDir() || !fileMayExist(filepath.Join(s.dir, dir.Name(), treeDBName)) {
 			continue
 		}
 		if err := s.restoreTree(ctx, dir.Name(), known[dir.Name()]); err != nil {
@@ -303,8 +305,86 @@ func indexIn(ctx context.Context, tx *sql.Tx, table, column, id, treeID string) 
 	return nil
 }
 
-func readStrings(ctx context.Context, conn *sql.DB, query string) ([]string, error) {
-	rows, err := conn.QueryContext(ctx, query)
+// treeDamaged reports a tree database that is missing or that SQLite finds
+// damaged. A newer schema and any passing failure are errors, not damage.
+func treeDamaged(ctx context.Context, path string) (bool, error) {
+	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+		return true, nil
+	} else if err != nil {
+		return false, err
+	}
+	if err := checkRegistry(ctx, path); err != nil {
+		if damaged(err) {
+			return true, nil
+		}
+		return false, err
+	}
+	conn, err := openReadOnlyDB(ctx, path)
+	if err != nil {
+		return false, err
+	}
+	defer conn.Close() //nolint:errcheck
+	var applied int64
+	if err := conn.QueryRowContext(ctx, `SELECT COALESCE(MAX(version_id), 0) FROM goose_db_version WHERE is_applied = 1`).Scan(&applied); err != nil {
+		return false, err
+	}
+	latest, err := latestTreeMigrationVersion()
+	if err == nil && applied > latest {
+		err = fmt.Errorf("tree database schema version %d is newer than supported version %d", applied, latest)
+	}
+	return false, err
+}
+
+func latestTreeMigrationVersion() (int64, error) {
+	entries, err := treeMigrations.ReadDir("tree_migrations")
+	if err != nil {
+		return 0, err
+	}
+	var latest int64
+	for _, entry := range entries {
+		prefix, _, _ := strings.Cut(entry.Name(), "_")
+		version, err := strconv.ParseInt(prefix, 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("parse tree migration %q: %w", entry.Name(), err)
+		}
+		latest = max(latest, version)
+	}
+	return latest, nil
+}
+
+// Damaged reports whether the tree holding a session is missing or damaged.
+func (s *Store) Damaged(ctx context.Context, sessionID string) (bool, error) {
+	if s.unavailable != nil {
+		return false, s.unavailable
+	}
+	treeID, err := s.treeKnownFor(ctx, sessionID)
+	if err != nil {
+		return false, err
+	}
+	return treeDamaged(ctx, filepath.Join(s.treeDir(treeID), treeDBName))
+}
+
+// treeKnownFor finds the tree of a session by its index entry or its summary.
+func (s *Store) treeKnownFor(ctx context.Context, sessionID string) (string, error) {
+	ids, err := s.registryStrings(ctx, `SELECT t.tree_id FROM trees t WHERE t.residency = ? AND (
+		EXISTS(SELECT 1 FROM session_index i WHERE i.tree_id = t.tree_id AND i.session_id = ?)
+		OR EXISTS(SELECT 1 FROM session_summaries r WHERE r.tree_id = t.tree_id AND r.session_id = ?))`,
+		ResidencyTree, sessionID, sessionID)
+	if err != nil {
+		return "", err
+	}
+	if len(ids) != 1 {
+		return "", fmt.Errorf("%w in a tree database: %q", ErrUnknownSession, sessionID)
+	}
+	return ids[0], nil
+}
+
+type querier interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+func readStrings(ctx context.Context, conn querier, query string, args ...any) ([]string, error) {
+	rows, err := conn.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

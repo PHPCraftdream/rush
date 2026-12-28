@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filelock"
+	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
 	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/stretchr/testify/require"
@@ -321,6 +322,20 @@ func TestSessionsReindexLeavesMismatchedTreeUntouched(t *testing.T) {
 	got, err := os.ReadFile(unknownPath)
 	require.NoError(t, err)
 	require.Equal(t, data, got)
+}
+
+// Fails if RegistrySessionIDs depends on summaries for damaged-tree lookup.
+func TestDeleteDamagedWithoutSummary(t *testing.T) {
+	f := newFixture(t)
+	f.run(t, "unsummarized", "NO-SUMMARY")
+	conn, err := migrater.OpenWriter(context.Background(), reindexRegistryFile(f))
+	require.NoError(t, err)
+	_, err = conn.ExecContext(context.Background(), `DELETE FROM session_summaries WHERE session_id = 'unsummarized'`)
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
+	f.breakTree(t, "unsummarized")
+	f.rush(t, "sessions", "delete", session.HashID("unsummarized")[:8], "--damaged")
+	f.requireUnregistered(t, "unsummarized")
 }
 
 // Fails if refuseRegistryWriters is skipped.

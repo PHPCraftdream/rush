@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 )
 
@@ -69,7 +70,7 @@ func hasTreeDirs(dir string) bool {
 	// A missing or non-directory dir holds none.
 	entries, _ := os.ReadDir(dir)
 	for _, e := range entries {
-		if e.IsDir() && fileMayExist(filepath.Join(dir, e.Name(), treeDBName)) {
+		if e.IsDir() && !strings.Contains(e.Name(), asideMark) && fileMayExist(filepath.Join(dir, e.Name(), treeDBName)) {
 			return true
 		}
 	}
@@ -91,6 +92,14 @@ func (s *Store) NewRootsInTrees() bool {
 
 // Unavailable is why the registry cannot be used, or nil.
 func (s *Store) Unavailable() error { return s.unavailable }
+
+// RegistrySessionIDs are the sessions the registry knows, by index or summary.
+func (s *Store) RegistrySessionIDs(ctx context.Context) ([]string, error) {
+	if s.unavailable != nil {
+		return nil, s.unavailable
+	}
+	return s.registryStrings(ctx, `SELECT session_id FROM session_index UNION SELECT session_id FROM session_summaries ORDER BY session_id`)
+}
 
 // Residency returns where the data of a session's tree lives.
 func (s *Store) Residency(ctx context.Context, sessionID string) (string, error) {

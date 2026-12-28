@@ -3,6 +3,7 @@ package treestore
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -112,6 +113,33 @@ func TestOpensAnExistingRegistry(t *testing.T) {
 	require.NoError(t, single.Create(ctx, "child"))
 	requireUnindexed(t, single, "child")
 	require.NoError(t, single.Close())
+}
+
+func TestDamagedRefusesNewerTreeSchema(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	s := newStore(t, dataDir, 1)
+	defer func() { require.NoError(t, s.Close()) }()
+	require.NoError(t, s.register(ctx, "future", true))
+	dbPath := filepath.Join(s.treeDir("future"), treeDBName)
+	latest, err := latestTreeMigrationVersion()
+	require.NoError(t, err)
+	conns, release, err := s.Lease(ctx, "future")
+	require.NoError(t, err)
+	_, err = conns.Write.ExecContext(ctx, `INSERT INTO goose_db_version(version_id, is_applied) VALUES(?, 1)`, latest+1)
+	require.NoError(t, err)
+	release()
+
+	// Fails if Damaged stops refusing schemas newer than the embedded migrations.
+	damaged, err := s.Damaged(ctx, "future")
+	require.False(t, damaged)
+	require.ErrorContains(t, err, "newer than supported version")
+	require.ErrorContains(t, err, fmt.Sprint(latest+1))
+	resolved, resolveErr := s.Resolve(ctx, "future")
+	require.NoError(t, resolveErr)
+	require.Equal(t, "future", resolved)
+	require.FileExists(t, dbPath)
+	require.DirExists(t, filepath.Dir(dbPath))
 }
 
 // Fails if OpenForLayout returns nil for a registry that exists and cannot be

@@ -5,12 +5,14 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filelock"
+	"github.com/google/uuid"
 )
 
 // Session deletion spans the tree, the shared store and the registry. The
@@ -18,6 +20,97 @@ import (
 // Lock order: delete lock, lease, tree transaction, registry.
 
 const deleteLockWait = 10 * time.Second
+
+// asideMark is in the name of a folder DeleteDamaged keeps: no tree any more.
+const asideMark = ".damaged-"
+
+// DeleteDamaged forgets a tree whose database is missing or damaged and moves its
+// folder aside; the caller holds LockDeletes. ids are its sessions the registry
+// knew. prepare runs once the tree is known to be damaged and unused, before
+// anything changes; everything may be repeated after a failure or a crash.
+func (s *Store) DeleteDamaged(ctx context.Context, sessionID string, prepare func(ids []string) error) (ids []string, aside string, err error) {
+	if s.unavailable != nil {
+		return nil, "", s.unavailable
+	}
+	treeID, err := s.treeKnownFor(ctx, sessionID)
+	if err != nil {
+		return nil, "", err
+	}
+	// Damage inside the file lets this process open it: our handles go first.
+	if err := s.evict(ctx, treeID); err != nil {
+		return nil, "", err
+	}
+	ids, err = s.registryStrings(ctx, `SELECT session_id FROM session_index WHERE tree_id = ? UNION SELECT session_id FROM session_summaries WHERE tree_id = ?`, treeID, treeID)
+	if err != nil {
+		return nil, "", err
+	}
+	unused := func(writers []string) error {
+		for _, writer := range writers {
+			// Without pooled handles a mark of ours is stale.
+			if writer == s.writerID && !s.pooled(treeID) || writer != s.writerID && s.writerDead(writer) {
+				continue
+			}
+			return fmt.Errorf("tree %q has a live or unknown writer: stop the rush process that uses it", treeID)
+		}
+		return nil
+	}
+	const marks = `SELECT writer_id FROM tree_dirty WHERE tree_id = ?`
+	writers, err := s.registryStrings(ctx, marks, treeID)
+	if err == nil {
+		err = unused(writers)
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	dir := s.treeDir(treeID)
+	if broken, err := treeDamaged(ctx, filepath.Join(dir, treeDBName)); err != nil {
+		return nil, "", err
+	} else if !broken {
+		return nil, "", errors.New("its tree database is readable: delete it without --damaged")
+	}
+	if prepare != nil {
+		if err := prepare(ids); err != nil {
+			return nil, "", err
+		}
+	}
+	aside = dir + asideMark + uuid.NewString()
+	switch err := os.Rename(dir, aside); {
+	case errors.Is(err, fs.ErrNotExist):
+		aside = "" // gone, or moved by a call that was cut short
+	case err != nil:
+		return nil, "", fmt.Errorf("move the damaged tree aside: %w", err)
+	}
+	err = s.inRegistry(ctx, func(tx *sql.Tx) error {
+		writers, err := readStrings(ctx, tx, marks, treeID)
+		if err == nil {
+			err = unused(writers)
+		}
+		if err != nil {
+			return err
+		}
+		return forgetTree(ctx, tx, treeID)
+	})
+	if err != nil {
+		if aside != "" {
+			err = errors.Join(err, os.Rename(aside, dir))
+		}
+		return nil, "", err
+	}
+	return ids, aside, nil
+}
+
+// forgetTree removes every registry row of a tree.
+func forgetTree(ctx context.Context, tx *sql.Tx, treeID string) error {
+	for _, table := range []string{
+		"session_index", "root_index", "tree_work", "pending_deletes",
+		"session_summaries", "tree_summaries", "tree_dirty", "trees",
+	} {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE tree_id = ?`, treeID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 // LockDeletes serializes deletions and folder removals across processes.
 func (s *Store) LockDeletes(ctx context.Context) (func(), error) {
@@ -140,21 +233,11 @@ func (s *Store) CommitDelete(ctx context.Context, treeID string, sessionIDs []st
 		if !empty {
 			return nil
 		}
-		for _, query := range []string{
-			`DELETE FROM session_index WHERE tree_id = ?`,
-			`DELETE FROM root_index WHERE tree_id = ?`,
-			`DELETE FROM tree_work WHERE tree_id = ?`,
-			`DELETE FROM pending_deletes WHERE tree_id = ?`,
-			`DELETE FROM session_summaries WHERE tree_id = ?`,
-			`DELETE FROM tree_dirty WHERE tree_id = ?`,
-			`DELETE FROM trees WHERE tree_id = ?`,
-			`INSERT OR IGNORE INTO tree_drops(tree_id) VALUES(?)`,
-		} {
-			if _, err := tx.ExecContext(ctx, query, treeID); err != nil {
-				return err
-			}
+		if err := forgetTree(ctx, tx, treeID); err != nil {
+			return err
 		}
-		return nil
+		_, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO tree_drops(tree_id) VALUES(?)`, treeID)
+		return err
 	})
 }
 

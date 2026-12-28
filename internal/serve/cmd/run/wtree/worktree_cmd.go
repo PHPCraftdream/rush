@@ -139,7 +139,9 @@ func runWorktreeRemove(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	live, err := worktreeLiveSession(ctx, plan.Path, mainRoot)
+	live, err := worktreeLiveSessionIn(plan.Path, mainRoot, func() ([]recordedLiveRun, error) {
+		return recordedLiveRuns(ctx, mainRoot, plan.Path)
+	})
 	if err != nil {
 		return fmt.Errorf("could not probe live sessions for worktree %s: %w",
 			slug, err)

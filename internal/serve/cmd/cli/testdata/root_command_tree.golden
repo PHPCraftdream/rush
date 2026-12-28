@@ -500,6 +500,7 @@ sessions cost|--json||bool|false
 sessions cost|--since||string|
 sessions cost|--top||int|20
 sessions cost|cost
+sessions delete|--damaged||bool|false
 sessions delete|delete <id>
 sessions diff|--json||bool|false
 sessions diff|--stat||bool|false

@@ -242,6 +242,93 @@ func wtSeedTreeSession(t *testing.T, dataDir, id, workspaceRoot string) {
 	require.NoError(t, err)
 }
 
+func TestWorktreeRemoveSkipsUnreadableTreeWithTrustedOtherRoot(t *testing.T) {
+	// Revert-check: remove SummaryOf filtering and an unreadable, unrelated tree blocks removal.
+	main := makeWorktreeTestRepo(t)
+	lane := wtAddWorktree(t, main, "task-a")
+	dataDir := filepath.Join(main, ".rush")
+	wtSeedTreeSession(t, dataDir, "other-tree", filepath.Join(main, "elsewhere"))
+	registry, err := migrater.OpenWriter(t.Context(), filepath.Join(dataDir, "trees", "tree_registry.db"))
+	require.NoError(t, err)
+	_, err = registry.ExecContext(t.Context(), `INSERT INTO tree_summaries(tree_id, format, work, updated_at) VALUES('other-tree', 1, 0, 1)`)
+	require.NoError(t, err)
+	_, err = registry.ExecContext(t.Context(), `INSERT INTO session_summaries(session_id, tree_id, workspace_root, updated_at, active_at, spent, "row") VALUES('other-tree', 'other-tree', ?, 1, 1, 0, x'')`, filepath.Join(main, "elsewhere"))
+	require.NoError(t, err)
+	_, err = registry.ExecContext(t.Context(), `DELETE FROM tree_dirty WHERE tree_id = 'other-tree'`)
+	require.NoError(t, err)
+	require.NoError(t, registry.Close())
+	trees, err := filepath.Glob(filepath.Join(dataDir, "trees", "*", "tree.db"))
+	require.NoError(t, err)
+	require.Len(t, trees, 1)
+	require.NoError(t, os.WriteFile(trees[0], []byte(strings.Repeat("broken database ", 512)), 0o600))
+	_, err = wtRunRemove(t, main, "task-a", nil)
+	require.NoError(t, err)
+	_, statErr := os.Stat(lane)
+	require.True(t, os.IsNotExist(statErr))
+}
+
+func TestWorktreeRemoveRefusesUnreadableTargetTree(t *testing.T) {
+	// Revert-check: drop damaged-session refusal and removal discards a tree whose owner is unknown.
+	main := makeWorktreeTestRepo(t)
+	lane := wtAddWorktree(t, main, "task-a")
+	dataDir := filepath.Join(main, ".rush")
+	wtSeedTreeSession(t, dataDir, "broken-sess", lane)
+	trees, err := filepath.Glob(filepath.Join(dataDir, "trees", "*", "tree.db"))
+	require.NoError(t, err)
+	require.Len(t, trees, 1)
+	require.NoError(t, os.WriteFile(trees[0], []byte(strings.Repeat("broken database ", 512)), 0o600))
+	_, err = wtRunRemove(t, main, "task-a", nil)
+	require.ErrorContains(t, err, "rush sessions delete broken-sess --damaged")
+	require.True(t, wtWorktreeRegistered(t, main, lane))
+}
+
+func TestWorktreeRemoveFailsClosedOnUntrustedTreeSummary(t *testing.T) {
+	// Revert-check: let SummaryOf accept dirty, blank, or target-root summaries and removal proceeds unsafely.
+	for _, tc := range []struct {
+		name  string
+		root  string
+		dirty bool
+	}{
+		{name: "dirty", root: "elsewhere", dirty: true},
+		{name: "blank", root: ""},
+		{name: "same root", root: "target"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			main := makeWorktreeTestRepo(t)
+			lane := wtAddWorktree(t, main, "task-a")
+			dataDir := filepath.Join(main, ".rush")
+			root := tc.root
+			switch root {
+			case "elsewhere":
+				root = filepath.Join(main, "elsewhere")
+			case "target":
+				root = lane
+			}
+			wtSeedTreeSession(t, dataDir, "bad-tree", root)
+			registry, err := migrater.OpenWriter(t.Context(), filepath.Join(dataDir, "trees", "tree_registry.db"))
+			require.NoError(t, err)
+			_, err = registry.ExecContext(t.Context(), `INSERT INTO tree_summaries(tree_id, format, work, updated_at) VALUES('bad-tree', 1, 0, 1)`)
+			require.NoError(t, err)
+			_, err = registry.ExecContext(t.Context(), `INSERT INTO session_summaries(session_id, tree_id, workspace_root, updated_at, active_at, spent, "row") VALUES('bad-tree', 'bad-tree', ?, 1, 1, 0, x'')`, root)
+			require.NoError(t, err)
+			_, err = registry.ExecContext(t.Context(), `DELETE FROM tree_dirty WHERE tree_id = ?`, "bad-tree")
+			require.NoError(t, err)
+			if tc.dirty {
+				_, err = registry.ExecContext(t.Context(), `INSERT INTO tree_dirty(tree_id, writer_id) VALUES('bad-tree', 'writer')`)
+				require.NoError(t, err)
+			}
+			require.NoError(t, registry.Close())
+			trees, err := filepath.Glob(filepath.Join(dataDir, "trees", "*", "tree.db"))
+			require.NoError(t, err)
+			require.Len(t, trees, 1)
+			require.NoError(t, os.WriteFile(trees[0], []byte(strings.Repeat("broken database ", 512)), 0o600))
+			_, err = wtRunRemove(t, main, "task-a", nil)
+			require.ErrorContains(t, err, "rush sessions delete bad-tree --damaged")
+			require.True(t, wtWorktreeRegistered(t, main, lane))
+		})
+	}
+}
+
 // The check made before a worktree is removed sees a live run whose session is
 // in a tree. Revert-check: drop treeRecordedSessions from recordedSessions.
 func TestWorktreeLiveCheckSeesATreeSession(t *testing.T) {
