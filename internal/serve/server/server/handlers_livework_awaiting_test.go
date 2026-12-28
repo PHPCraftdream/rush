@@ -37,7 +37,7 @@ func TestHandleGetSessionLiveWork_AwaitingAnswerBadge(t *testing.T) {
 
 	text := "Supervision summary.\n\nSUB-AGENT QUESTION (session " + child.ID + "): QUESTION: which adapter?" +
 		"\n\nThe sub-agent is paused on this question."
-	_, err = a.DB().ExecContext(ctx, `INSERT INTO session_notices
+	_, err = ownerDB(t, a, root.ID).ExecContext(ctx, `INSERT INTO session_notices
 		(owner, kind, text, wake, delivery, reacted, job_tool_call_id, created_at, updated_at)
 		VALUES (?, ?, ?, 1, 'pending', 0, 'tc-await', 1700000002, 1700000002)`,
 		root.ID, session.NoticeKindChildQuestion, text)

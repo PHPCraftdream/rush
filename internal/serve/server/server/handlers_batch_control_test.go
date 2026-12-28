@@ -41,7 +41,7 @@ func controlFixture(t *testing.T) (*app.App, coresession.Session, string, string
 	a := newAttachmentsTestApp(t, t.TempDir(), t.TempDir())
 	owner, err := a.Sessions.Create(t.Context(), "control owner")
 	require.NoError(t, err)
-	res, err := session.NewBatchStore(a.DB()).Reserve(t.Context(), session.BatchReservation{
+	res := reserveBatch(t, a, session.BatchReservation{
 		Owner: owner.ID, Host: a.BatchHostStore().HostID(), RunnerID: "control-test",
 		ToolCallID: "call", InputHash: "hash", Sequence: 1,
 		Root: session.BatchReservationNode{
@@ -49,7 +49,6 @@ func controlFixture(t *testing.T) (*app.App, coresession.Session, string, string
 			Children: []session.BatchReservationNode{{Values: db.ReserveBatchNodeParams{Kind: "task", TaskKind: sql.NullString{String: "test", Valid: true}, State: "running", ControlState: "none"}}},
 		},
 	})
-	require.NoError(t, err)
 	return a, owner, res.Snapshot.Root.RootID, res.Snapshot.Nodes[1].NodeID
 }
 
@@ -159,7 +158,7 @@ func TestBatchControlStopRejectsForeignSession(t *testing.T) {
 
 func TestBatchOutputReturnsRetainedEnvelopeAndChecksOwner(t *testing.T) {
 	a, owner, root, _ := controlFixture(t)
-	store := session.NewBatchStore(a.DB())
+	store := session.NewBatchStore(ownerDB(t, a, owner.ID))
 	node, err := store.BatchCLIGetNode(t.Context(), owner.ID, root, root)
 	require.NoError(t, err)
 	err = store.Project(t.Context(), session.BatchProjection{Host: node.HostID, RunnerID: node.RunnerID, Sequence: node.ProjectionSequence + 1, Roots: []session.BatchRootProjection{{Owner: owner.ID, Root: root, Updates: []db.ProjectBatchNodeParams{{NodeID: root, State: "completed", ControlState: "none", OutcomeCode: "ok", OutcomeSummary: "finished", ResponseEnvelopeRef: sql.NullString{String: root + "#2", Valid: true}, ResponseEnvelope: sql.NullString{String: `{"state":"completed","summary":"finished","details":{"answer":7}}`, Valid: true}}}}}})
@@ -430,9 +429,9 @@ func controlExactFixture(t *testing.T, opts ...app.Option) (*app.App, coresessio
 	t.Cleanup(a.Shutdown)
 	owner, err := a.Sessions.Create(t.Context(), "exact questions owner")
 	require.NoError(t, err)
-	child, err := a.Sessions.Create(t.Context(), "exact questions child")
+	child, err := a.Sessions.CreateTaskSession(t.Context(), "exact-questions-child", owner.ID, "exact questions child")
 	require.NoError(t, err)
-	res, err := session.NewBatchStore(a.DB()).Reserve(t.Context(), session.BatchReservation{
+	res := reserveBatch(t, a, session.BatchReservation{
 		Owner: owner.ID, Host: a.BatchHostStore().HostID(), RunnerID: "control-test",
 		ToolCallID: "call", InputHash: "hash", Sequence: 1,
 		Root: session.BatchReservationNode{
@@ -443,7 +442,6 @@ func controlExactFixture(t *testing.T, opts ...app.Option) (*app.App, coresessio
 			}}},
 		},
 	})
-	require.NoError(t, err)
 	return a, owner, res.Snapshot.Root.RootID, res.Snapshot.Nodes[1].NodeID, child.ID
 }
 
@@ -473,7 +471,7 @@ func seedExactQuestionWS(t *testing.T, a *app.App, owner, root string, keepMarke
 	callID := "call-wsq-" + root
 	parts := `[{"type":"tool_call","data":{"id":"` + callID +
 		`","name":"ask_question","input":"{}","provider_executed":false,"finished":true}}]`
-	_, err = db.New(a.DB()).CreateMessage(ctx, db.CreateMessageParams{
+	_, err = db.New(ownerDB(t, a, child)).CreateMessage(ctx, db.CreateMessageParams{
 		ID: "assistant-" + callID, SessionID: child, Role: "assistant", Parts: parts,
 	})
 	require.NoError(t, err)
@@ -481,7 +479,7 @@ func seedExactQuestionWS(t *testing.T, a *app.App, owner, root string, keepMarke
 	// tool calls.
 	resultParts := `[{"type":"tool_result","data":{"tool_call_id":"` + callID +
 		`","name":"ask_question","content":"","data":"","mime_type":"","metadata":"","is_error":false}}]`
-	_, err = db.New(a.DB()).CreateMessage(ctx, db.CreateMessageParams{
+	_, err = db.New(ownerDB(t, a, child)).CreateMessage(ctx, db.CreateMessageParams{
 		ID: "tool-result-" + callID, SessionID: child, Role: "tool", Parts: resultParts,
 	})
 	require.NoError(t, err)
@@ -505,16 +503,16 @@ func seedExactQuestionWS(t *testing.T, a *app.App, owner, root string, keepMarke
 	// the seeded question has no engine park record, so write the image the
 	// served answer's live fence reads (mirrors the REST fixture).
 	if keepMarker {
-		_, err = a.DB().ExecContext(ctx,
+		_, err = ownerDB(t, a, owner).ExecContext(ctx,
 			`INSERT INTO batch_park_images (root_id, node_id, owner_session_id, logical_token, question_seq, kind, phase, question_token, charged, quiesced, projection_sequence, created_at)
 VALUES (?, ?, ?, ?, 1, 'park_published', 'waiting_for_answer', ?, 1, 0, 1, 1)`,
 			root, leaf.NodeID, owner, leaf.Token, leaf.Token)
 		require.NoError(t, err)
 	}
 	if !keepMarker {
-		_, err = a.DB().ExecContext(ctx, `UPDATE session_notices SET wake=0 WHERE owner=? AND kind='child_question'`, owner)
+		_, err = ownerDB(t, a, owner).ExecContext(ctx, `UPDATE session_notices SET wake=0 WHERE owner=? AND kind='child_question'`, owner)
 		require.NoError(t, err)
-		_, err = a.DB().ExecContext(ctx, `DELETE FROM session_notices WHERE owner=? AND kind='child_question'`, owner)
+		_, err = ownerDB(t, a, owner).ExecContext(ctx, `DELETE FROM session_notices WHERE owner=? AND kind='child_question'`, owner)
 		require.NoError(t, err)
 	}
 	return leaf
@@ -607,7 +605,7 @@ func TestBatchAnswerExactSavesAndAnswersQuestion(t *testing.T) {
 	require.Equal(t, "saved", result["result"], result)
 	require.Equal(t, true, result["ok"])
 	var phase string
-	require.NoError(t, a.DB().QueryRowContext(t.Context(),
+	require.NoError(t, ownerDB(t, a, owner.ID).QueryRowContext(t.Context(),
 		`SELECT phase FROM batch_questions WHERE root_id=? AND node_id=?`, root, node).Scan(&phase))
 	require.Equal(t, "answered", phase, "the accepted answer flips the durable phase")
 }
@@ -623,7 +621,7 @@ func TestBatchAnswerRefusesForeignSession(t *testing.T) {
 	require.Equal(t, "denied", result["result"], result)
 	require.Equal(t, false, result["ok"])
 	var phase string
-	require.NoError(t, a.DB().QueryRowContext(t.Context(),
+	require.NoError(t, ownerDB(t, a, owner.ID).QueryRowContext(t.Context(),
 		`SELECT phase FROM batch_questions WHERE root_id=? AND node_id=?`, root, node).Scan(&phase))
 	require.Equal(t, "waiting_for_answer", phase, "a refused answer never mutates the question")
 }
@@ -757,7 +755,7 @@ func TestBatchWorkSnapshotReportsAnswerDelivery(t *testing.T) {
 	delivered := snapshotAnswerWire{State: "delivered", Delivered: true}
 	require.Equal(t, delivered, readAnsweredSnapshot(t, a, client, owner.ID).nodeAnswer(t))
 
-	_, err = a.DB().ExecContext(t.Context(), `UPDATE batch_nodes SET state='completed' WHERE root_id=?`, root)
+	_, err = ownerDB(t, a, owner.ID).ExecContext(t.Context(), `UPDATE batch_nodes SET state='completed' WHERE root_id=?`, root)
 	require.NoError(t, err)
 	ended := readAnsweredSnapshot(t, a, client, owner.ID)
 	require.Empty(t, ended.Roots, "the ended root left the live tree")
@@ -800,7 +798,7 @@ func TestBatchWorkSnapshotReportsUnusedAnswer(t *testing.T) {
 	client := controlClient(hub)
 	result := batchAnswerRequest(t, a, client, owner.ID, root, node, leaf.Token, 1, 1, "8080")
 	require.Equal(t, "saved", result["result"], result)
-	_, err := a.DB().ExecContext(t.Context(), `UPDATE batch_nodes SET state='failed' WHERE root_id=?`, root)
+	_, err := ownerDB(t, a, owner.ID).ExecContext(t.Context(), `UPDATE batch_nodes SET state='failed' WHERE root_id=?`, root)
 	require.NoError(t, err)
 
 	ended := readAnsweredSnapshot(t, a, client, owner.ID)
@@ -820,7 +818,7 @@ func TestBatchWorkSnapshotReportsLostAnswer(t *testing.T) {
 	client := controlClient(hub)
 	result := batchAnswerRequest(t, a, client, owner.ID, root, node, leaf.Token, 1, 1, "8080")
 	require.Equal(t, "saved", result["result"], result)
-	_, err := a.DB().ExecContext(t.Context(), `UPDATE batch_nodes SET state='interrupted' WHERE root_id=?`, root)
+	_, err := ownerDB(t, a, owner.ID).ExecContext(t.Context(), `UPDATE batch_nodes SET state='interrupted' WHERE root_id=?`, root)
 	require.NoError(t, err)
 
 	ended := readAnsweredSnapshot(t, a, client, owner.ID)

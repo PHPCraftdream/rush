@@ -459,7 +459,7 @@ func (f *batchFixture) consumeExactAnswer(t *testing.T, owner, root, node, child
 // seedExactQuestionRouted so the engine's shutdown drain stays clean.
 func (f *batchFixture) dropSeededQuestion(t *testing.T, ctx context.Context, owner string, roots ...string) {
 	t.Helper()
-	conn := f.app.DB()
+	conn := ownerDB(t, f.app, owner)
 	for _, root := range roots {
 		_, err := conn.ExecContext(ctx, `DELETE FROM batch_questions WHERE root_id = ?`, root)
 		require.NoError(t, err)
