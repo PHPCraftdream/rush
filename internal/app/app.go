@@ -147,8 +147,11 @@ type App struct {
 	dbReleasesNeeded int
 
 	// global context and cleanup functions
-	globalCtx          context.Context
-	cleanupFuncs       []func(context.Context) error
+	globalCtx    context.Context
+	cleanupFuncs []func(context.Context) error
+	// closeTrees closes the tree databases; like the shared one they stay open
+	// on a forced shutdown.
+	closeTrees         func() error
 	mcpOwner           *mcp.Owner
 	consentWatch       *config.ConsentWatcher
 	agentNotifications *pubsub.Broker[notify.Notification]
@@ -542,7 +545,7 @@ func New(ctx context.Context, conn *sql.DB, store *config.ConfigStore, opts ...O
 		})
 	}
 
-	app.cleanupFuncs = append(app.cleanupFuncs, func(context.Context) error { return treeStore.Close() })
+	app.closeTrees = treeStore.Close
 
 	// Config-only commands (SkipAgentSetup) never touch AgentCoordinator or
 	// RunQueuePump, so both are left nil/zero and construction stops here.

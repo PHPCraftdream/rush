@@ -20,13 +20,16 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
+	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch/logic"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	runq "github.com/PHPCraftdream/rush/internal/session/run/sessionrun"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/stretchr/testify/require"
 )
 
@@ -631,11 +634,16 @@ func TestAppBatchSubmitDurableCapable(t *testing.T) {
 	reopened, err := db.Connect(ctx, a.dataDir)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, db.ReleaseConn(reopened)) }()
-	profile2, found2, err := resume.ReadRootProfileTx(ctx, db.New(reopened), root)
+	trees := treestore.OpenForLayout(ctx, a.dataDir, "")
+	defer func() { require.NoError(t, trees.Close()) }()
+	again, release, err := session.NewBatchStore(reopened).Routed(routed.Trees{Store: trees}).RootWriter(ctx, root, reopened)
+	require.NoError(t, err)
+	defer release()
+	profile2, found2, err := resume.ReadRootProfileTx(ctx, db.New(again), root)
 	require.NoError(t, err)
 	require.True(t, found2)
 	require.Equal(t, profile, profile2)
-	mode2, err := resume.ReadRootMode(ctx, reopened, root)
+	mode2, err := resume.ReadRootMode(ctx, again, root)
 	require.NoError(t, err)
 	require.Equal(t, resume.ModeResumable, mode2)
 }
