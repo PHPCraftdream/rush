@@ -336,15 +336,19 @@ func (f *layoutFixture) trees(t *testing.T) []string {
 }
 
 func TestStoreLayoutSingleCreatesNoTreeFiles(t *testing.T) {
-	for _, layout := range []string{"", "single"} {
-		t.Run("layout="+layout, func(t *testing.T) {
-			f := newLayoutFixture(t)
-			f.layout(t, layout)
-			f.run(t, "plain", "hello")
-			// Fails if OpenForLayout stops checking for per_tree.
-			require.NoDirExists(t, filepath.Join(f.cwd, ".rush", "trees"))
-		})
-	}
+	f := newLayoutFixture(t)
+	f.layout(t, "single")
+	f.run(t, "plain", "hello")
+	// Fails if OpenForLayout stops checking for per_tree.
+	require.NoDirExists(t, filepath.Join(f.cwd, ".rush", "trees"))
+}
+
+// Fails if EffectiveLayout answers "single" for an unset layout.
+func TestStoreLayoutUnsetCreatesATree(t *testing.T) {
+	f := newLayoutFixture(t)
+	f.layout(t, "")
+	f.run(t, "plain", "hello")
+	require.Len(t, f.trees(t), 1)
 }
 
 // The setting alone moves the data: no environment switch. Fails if

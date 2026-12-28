@@ -49,17 +49,16 @@ type queueWireFixture struct {
 // App.QueueWired is true and the production gate serves the queue; pass
 // appPkg.SkipAgentSetup for the flag-off fixture: no queuewire wiring ever
 // installs and the gate refuses every frame.
+// The server queue serves the shared store only, so the layout is explicit.
 func newQueueWireFixture(t *testing.T, opts ...appPkg.Option) *queueWireFixture {
-	return newQueueWireFixtureLayout(t, "", opts...)
+	return newQueueWireFixtureLayout(t, "single", opts...)
 }
 
 // newPerTreeQueueWireFixture is newQueueWireFixture under the per_tree store
-// layout with the treestore switch on (the run-path precedent,
-// app_run_quota_held_question_test.go): the app's sessions service then
+// layout: the app's sessions service then
 // reserves each new root session as a TREE-RESIDENT tree root, so the fixture
 // session exercises the queue gate's per-tree refusal for real.
 func newPerTreeQueueWireFixture(t *testing.T, opts ...appPkg.Option) *queueWireFixture {
-	t.Setenv(treestore.SwitchEnv, "1")
 	return newQueueWireFixtureLayout(t, "per_tree", opts...)
 }
 
