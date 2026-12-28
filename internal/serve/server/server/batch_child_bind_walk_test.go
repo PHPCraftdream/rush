@@ -30,7 +30,7 @@ func TestBatchBindChildSessionReachesLiveWalk(t *testing.T) {
 
 	// Reserve a live root with the child link still NULL — the bind is what
 	// must create it.
-	res, err := session.NewBatchStore(a.DB()).Reserve(ctx, session.BatchReservation{
+	res := reserveBatch(t, a, session.BatchReservation{
 		Owner: parent.ID, Host: host, RunnerID: "walk-runner", ToolCallID: "call-walk", InputHash: "hash-walk", Sequence: 1,
 		Root: session.BatchReservationNode{
 			Values: db.ReserveBatchNodeParams{
@@ -45,11 +45,10 @@ func TestBatchBindChildSessionReachesLiveWalk(t *testing.T) {
 			}},
 		},
 	})
-	require.NoError(t, err)
 	rootID := res.Snapshot.Root.RootID
 	taskNodeID := res.Snapshot.Nodes[1].NodeID
 
-	require.NoError(t, session.NewBatchStore(a.DB()).BatchBindChildSession(
+	require.NoError(t, session.NewBatchStore(a.DB()).Routed(a.Sessions).BatchBindChildSession(
 		ctx, parent.ID, host, "walk-runner", rootID, taskNodeID, 0, child.ID))
 
 	// MUTATION: reverting the durable bind leaves child_session_id NULL →

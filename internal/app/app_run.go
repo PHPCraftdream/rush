@@ -872,7 +872,6 @@ func (app *App) wireQueueExecution(dataDir string) {
 		Handles:       app.queueDispatchHandles,
 		Messages:      app.Messages,
 		DataDir:       func() string { return app.dataDir },
-		TreeResident:  app.QueueSessionTreeResident,
 	})
 	app.RunQueuePump = app.wiredQueue.Pump
 	app.RunQueuePump.Start()

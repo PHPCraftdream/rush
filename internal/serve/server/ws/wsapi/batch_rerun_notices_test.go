@@ -32,6 +32,7 @@ import (
 func TestHandleRerunMessage_BatchRependsSessionNotices(t *testing.T) {
 	f := newRerunHandlerFx(t, "batch-rerun-notices")
 	ctx := t.Context()
+	ownerDB := rerunOwnerDB(t, f, f.sessionID)
 
 	seedDelivered := func(kind, text string) int64 {
 		t.Helper()
@@ -41,7 +42,7 @@ func TestHandleRerunMessage_BatchRependsSessionNotices(t *testing.T) {
 		if kind == session.NoticeKindBGShellDone {
 			attempts, reacted = 2, 1
 		}
-		require.NoError(t, f.a.DB().QueryRowContext(ctx,
+		require.NoError(t, ownerDB.QueryRowContext(ctx,
 			`INSERT INTO session_notices (owner, kind, text, wake, delivery, wake_attempts, reacted, job_tool_call_id, notice_message_id, created_at, updated_at)
 VALUES (?, ?, ?, 1, 'done', ?, ?, NULL, ?, ?, ?) RETURNING id`,
 			f.sessionID, kind, text, attempts, reacted, f.tail.ID, now, now).Scan(&id))
@@ -53,7 +54,7 @@ VALUES (?, ?, ?, 1, 'done', ?, ?, NULL, ?, ?, ?) RETURNING id`,
 	// Establish a non-default baseline so the re-pend reset assertion has a
 	// literal, independent oracle before the handler runs.
 	var baselineAttempts, baselineReacted int64
-	require.NoError(t, f.a.DB().QueryRowContext(ctx,
+	require.NoError(t, ownerDB.QueryRowContext(ctx,
 		`SELECT wake_attempts, reacted FROM session_notices WHERE id = ?`, bgID).
 		Scan(&baselineAttempts, &baselineReacted))
 	require.EqualValues(t, 2, baselineAttempts)
@@ -70,14 +71,14 @@ VALUES (?, ?, ?, 1, 'done', ?, ?, NULL, ?, ?, ?) RETURNING id`,
 
 	var delivery string
 	var wakeAttempts, reacted int64
-	require.NoError(t, f.a.DB().QueryRowContext(ctx,
+	require.NoError(t, ownerDB.QueryRowContext(ctx,
 		`SELECT delivery, wake_attempts, reacted FROM session_notices WHERE id = ?`, bgID).
 		Scan(&delivery, &wakeAttempts, &reacted))
 	require.Equal(t, "pending", delivery, "the delivered completion notice of the deleted tail is re-pended for the new branch (F2)")
 	require.Zero(t, wakeAttempts, "the re-pend resets the attempt counters")
 	require.Zero(t, reacted, "the re-pend resets the reacted marker")
 
-	require.NoError(t, f.a.DB().QueryRowContext(ctx,
+	require.NoError(t, ownerDB.QueryRowContext(ctx,
 		`SELECT delivery FROM session_notices WHERE id = ?`, wfID).Scan(&delivery))
 	require.Equal(t, "void", delivery, "a wake_failed marker of the deleted branch is voided, not re-pended")
 }

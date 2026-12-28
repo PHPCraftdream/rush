@@ -149,6 +149,27 @@ type queueHintPayload struct {
 // only policy, every operation takes the session's own handle.
 func queueStore() *queueplan.Store { return queueplan.NewStore(queueplan.DefaultQuota()) }
 
+func queueWorkResult[T any](ctx context.Context, a *appPkg.App, sessionID string, run func(h *sql.DB) (T, error)) (*sql.DB, func(), T, error) {
+	var (
+		h       *sql.DB
+		release = func() {}
+		result  T
+	)
+	err := a.QueueWithWork(ctx, sessionID, func() error {
+		var err error
+		h, release, err = queueHandles(ctx, a, sessionID, false)
+		if err != nil {
+			return err
+		}
+		result, err = run(h)
+		return err
+	})
+	if h == nil {
+		return nil, func() {}, result, err
+	}
+	return h, release, result, err
+}
+
 // queueHandles resolves the session's own database handle (shared store or
 // per-tree). read selects the reader; mutations need the writer.
 func queueHandles(ctx context.Context, a *appPkg.App, sessionID string, read bool) (*sql.DB, func(), error) {
@@ -156,29 +177,11 @@ func queueHandles(ctx context.Context, a *appPkg.App, sessionID string, read boo
 }
 
 // queueGate refuses queue frames on an App that cannot serve them (branch 5
-// per-app gate, plan §5.2): the frame is served iff the App is WIRED
-// (App.QueueWired -- the reconcile-before-enabling result). A session whose
-// rows are tree-resident under the per_tree layout (App.QueueSessionTreeResident,
-// the same routed.TreeResident seam the app worker's batch paths use) is
-// refused with the machine-readable queue_per_tree_unsupported reason in the
-// event payload: the wire serves the shared store only. The pre-handler workspace
-// authorization (hub AuthorizeIncoming, then RefuseForeignSession) has
-// already run before any queue handler -- and therefore before this gate --
-// executes. A wired App keeps READS available so
-// already-admitted work stays accessible while it drains, and mutations
-// are refused exactly like the rollback window wants; an unwired App is
-// refused outright. Mutating frames additionally require the per-connection
-// plan-2.0 handshake. It returns true when the frame was answered.
+// per-app gate, plan §5.2). Mutating frames additionally require the
+// per-connection plan-2.0 handshake.
 func queueGate(ctx context.Context, a *appPkg.App, c *hub.Client, msg wire.WSMessage, sessionID string, mutate bool) bool {
 	if a == nil || !a.QueueWired() {
 		c.Reply(msg.ID, wire.EventError, map[string]string{"sessionID": sessionID}, "queue wire disabled")
-		return true
-	}
-	if a.QueueSessionTreeResident(ctx, sessionID) {
-		c.Reply(msg.ID, wire.EventError, map[string]string{
-			"sessionID": sessionID,
-			"reason":    "queue_per_tree_unsupported",
-		}, "queue wire: per-tree session not supported")
 		return true
 	}
 	if mutate && !c.QueueNegotiated() {
@@ -488,18 +491,15 @@ func handleQueueEnqueue(ctx context.Context, a *appPkg.App, c *hub.Client, msg w
 	if queueGate(ctx, a, c, msg, p.SessionID, true) {
 		return
 	}
-	h, release, err := queueHandles(ctx, a, p.SessionID, false)
-	if err != nil {
-		c.Reply(msg.ID, wire.EventError, nil, err.Error())
-		return
-	}
-	defer release()
-	res, err := queueStore().Admit(ctx, h, queueplan.Admit{
-		SessionID:   p.SessionID,
-		ClientOpID:  p.ClientOpID,
-		Content:     p.Content,
-		Attachments: queueWireAttachments(p.Attachments),
+	h, release, res, err := queueWorkResult(ctx, a, p.SessionID, func(h *sql.DB) (queueplan.Result, error) {
+		return queueStore().Admit(ctx, h, queueplan.Admit{
+			SessionID:   p.SessionID,
+			ClientOpID:  p.ClientOpID,
+			Content:     p.Content,
+			Attachments: queueWireAttachments(p.Attachments),
+		})
 	})
+	defer release()
 	queueMutateResult(ctx, c, msg, p.SessionID, p.ClientOpID, h, res, err)
 	queueKickOnAccept(a, err)
 }
@@ -534,19 +534,16 @@ func handleQueueEdit(ctx context.Context, a *appPkg.App, c *hub.Client, msg wire
 	if queueGate(ctx, a, c, msg, p.SessionID, true) {
 		return
 	}
-	h, release, err := queueHandles(ctx, a, p.SessionID, false)
-	if err != nil {
-		c.Reply(msg.ID, wire.EventError, nil, err.Error())
-		return
-	}
-	defer release()
-	res, err := queueStore().Edit(ctx, h, queueplan.Edit{
-		SessionID:      p.SessionID,
-		ClientOpID:     p.ClientOpID,
-		ItemID:         p.ItemID,
-		ExpectRevision: p.ExpectRevision,
-		Content:        p.Content,
+	h, release, res, err := queueWorkResult(ctx, a, p.SessionID, func(h *sql.DB) (queueplan.Result, error) {
+		return queueStore().Edit(ctx, h, queueplan.Edit{
+			SessionID:      p.SessionID,
+			ClientOpID:     p.ClientOpID,
+			ItemID:         p.ItemID,
+			ExpectRevision: p.ExpectRevision,
+			Content:        p.Content,
+		})
 	})
+	defer release()
 	queueMutateResult(ctx, c, msg, p.SessionID, p.ClientOpID, h, res, err)
 }
 
@@ -566,18 +563,15 @@ func handleQueueRemove(ctx context.Context, a *appPkg.App, c *hub.Client, msg wi
 	if queueGate(ctx, a, c, msg, p.SessionID, true) {
 		return
 	}
-	h, release, err := queueHandles(ctx, a, p.SessionID, false)
-	if err != nil {
-		c.Reply(msg.ID, wire.EventError, nil, err.Error())
-		return
-	}
-	defer release()
-	res, err := queueStore().Remove(ctx, h, queueplan.Remove{
-		SessionID:      p.SessionID,
-		ClientOpID:     p.ClientOpID,
-		ItemID:         p.ItemID,
-		ExpectRevision: p.ExpectRevision,
+	h, release, res, err := queueWorkResult(ctx, a, p.SessionID, func(h *sql.DB) (queueplan.Result, error) {
+		return queueStore().Remove(ctx, h, queueplan.Remove{
+			SessionID:      p.SessionID,
+			ClientOpID:     p.ClientOpID,
+			ItemID:         p.ItemID,
+			ExpectRevision: p.ExpectRevision,
+		})
 	})
+	defer release()
 	queueMutateResult(ctx, c, msg, p.SessionID, p.ClientOpID, h, res, err)
 }
 
@@ -597,18 +591,15 @@ func handleQueueRetry(ctx context.Context, a *appPkg.App, c *hub.Client, msg wir
 	if queueGate(ctx, a, c, msg, p.SessionID, true) {
 		return
 	}
-	h, release, err := queueHandles(ctx, a, p.SessionID, false)
-	if err != nil {
-		c.Reply(msg.ID, wire.EventError, nil, err.Error())
-		return
-	}
-	defer release()
-	res, err := queueStore().Retry(ctx, h, queueplan.Retry{
-		SessionID:      p.SessionID,
-		ClientOpID:     p.ClientOpID,
-		ItemID:         p.ItemID,
-		ExpectRevision: p.ExpectRevision,
+	h, release, res, err := queueWorkResult(ctx, a, p.SessionID, func(h *sql.DB) (queueplan.Result, error) {
+		return queueStore().Retry(ctx, h, queueplan.Retry{
+			SessionID:      p.SessionID,
+			ClientOpID:     p.ClientOpID,
+			ItemID:         p.ItemID,
+			ExpectRevision: p.ExpectRevision,
+		})
 	})
+	defer release()
 	queueMutateResult(ctx, c, msg, p.SessionID, p.ClientOpID, h, res, err)
 	queueKickOnAccept(a, err)
 }
@@ -637,28 +628,25 @@ func handleQueueSend(ctx context.Context, a *appPkg.App, c *hub.Client, msg wire
 	// A missing active-mode targetToken is the STORE's typed invalid refusal
 	// (invalid{target_token_required}) via the receipt spine below — never
 	// a bare EventError here.
-	h, release, err := queueHandles(ctx, a, p.SessionID, false)
-	if err != nil {
-		c.Reply(msg.ID, wire.EventError, nil, err.Error())
-		return
-	}
-	defer release()
 	if p.Mode == "interrupt" {
-		queueSendInterrupt(ctx, a, c, msg, p, h)
+		queueSendInterrupt(ctx, a, c, msg, p)
 		return
 	}
 	if p.Mode == "inject" {
-		queueSendInject(ctx, a, c, msg, p, h)
+		queueSendInject(ctx, a, c, msg, p)
 		return
 	}
-	res, err := queueStore().Send(ctx, h, queueplan.Send{
-		SessionID:   p.SessionID,
-		ClientOpID:  p.ClientOpID,
-		Mode:        p.Mode,
-		TargetToken: p.TargetToken,
-		Refs:        queueSendRefs(p),
-		Draft:       queueSendDraft(p),
+	h, release, res, err := queueWorkResult(ctx, a, p.SessionID, func(h *sql.DB) (queueplan.Result, error) {
+		return queueStore().Send(ctx, h, queueplan.Send{
+			SessionID:   p.SessionID,
+			ClientOpID:  p.ClientOpID,
+			Mode:        p.Mode,
+			TargetToken: p.TargetToken,
+			Refs:        queueSendRefs(p),
+			Draft:       queueSendDraft(p),
+		})
 	})
+	defer release()
 	queueMutateResult(ctx, c, msg, p.SessionID, p.ClientOpID, h, res, err)
 	queueKickOnAccept(a, err)
 }
@@ -676,20 +664,23 @@ func handleQueueSend(ctx context.Context, a *appPkg.App, c *hub.Client, msg wire
 // (receipt dispatched, refs canceled) and kicks the dispatcher; a stale
 // token expires it (receipt expired{generation_gone}, items kept). The
 // signal callback itself does no DB IO — nothing under the mailbox lock.
-func queueSendInterrupt(ctx context.Context, a *appPkg.App, c *hub.Client, msg wire.WSMessage, p queueSendRequest, h *sql.DB) {
+func queueSendInterrupt(ctx context.Context, a *appPkg.App, c *hub.Client, msg wire.WSMessage, p queueSendRequest) {
 	bridge := a.QueueActiveBridge()
 	if bridge == nil {
 		c.Reply(msg.ID, wire.EventError, map[string]string{"sessionID": p.SessionID}, "queue send: active control unavailable")
 		return
 	}
-	res, err := queueStore().Interrupt(ctx, h, queueplan.Send{
-		SessionID:   p.SessionID,
-		ClientOpID:  p.ClientOpID,
-		Mode:        p.Mode,
-		TargetToken: p.TargetToken,
-		Refs:        queueSendRefs(p),
-		Draft:       queueSendDraft(p),
+	h, release, res, err := queueWorkResult(ctx, a, p.SessionID, func(h *sql.DB) (queueplan.Result, error) {
+		return queueStore().Interrupt(ctx, h, queueplan.Send{
+			SessionID:   p.SessionID,
+			ClientOpID:  p.ClientOpID,
+			Mode:        p.Mode,
+			TargetToken: p.TargetToken,
+			Refs:        queueSendRefs(p),
+			Draft:       queueSendDraft(p),
+		})
 	})
+	defer release()
 	if err != nil {
 		queueMutateResult(ctx, c, msg, p.SessionID, p.ClientOpID, h, res, err)
 		return
@@ -742,20 +733,23 @@ func queueSendInterrupt(ctx context.Context, a *appPkg.App, c *hub.Client, msg w
 // draft retained in the canceled history, receipt
 // expired{generation_gone}. No kick: nothing dispatchable was added —
 // the reserved refs leave pending and the release restores them.
-func queueSendInject(ctx context.Context, a *appPkg.App, c *hub.Client, msg wire.WSMessage, p queueSendRequest, h *sql.DB) {
+func queueSendInject(ctx context.Context, a *appPkg.App, c *hub.Client, msg wire.WSMessage, p queueSendRequest) {
 	bridge := a.QueueActiveBridge()
 	if bridge == nil {
 		c.Reply(msg.ID, wire.EventError, map[string]string{"sessionID": p.SessionID}, "queue send: active control unavailable")
 		return
 	}
-	res, err := queueStore().Inject(ctx, h, queueplan.Send{
-		SessionID:   p.SessionID,
-		ClientOpID:  p.ClientOpID,
-		Mode:        p.Mode,
-		TargetToken: p.TargetToken,
-		Refs:        queueSendRefs(p),
-		Draft:       queueSendDraft(p),
+	h, release, res, err := queueWorkResult(ctx, a, p.SessionID, func(h *sql.DB) (queueplan.Result, error) {
+		return queueStore().Inject(ctx, h, queueplan.Send{
+			SessionID:   p.SessionID,
+			ClientOpID:  p.ClientOpID,
+			Mode:        p.Mode,
+			TargetToken: p.TargetToken,
+			Refs:        queueSendRefs(p),
+			Draft:       queueSendDraft(p),
+		})
 	})
+	defer release()
 	if err != nil {
 		queueMutateResult(ctx, c, msg, p.SessionID, p.ClientOpID, h, res, err)
 		return

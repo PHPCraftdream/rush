@@ -8,11 +8,16 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Web queue: the durable server queue now also serves sessions of the per-tree store: admission, execution, interrupt, inject and recovery after a restart, without opening idle trees.
+
 - Per-tree store: the session list no longer drops a session with a damaged database while another process is failing to open it.
 
 - `rush sessions gc` names the live run or the batch debt that keeps a session of the per-tree store, and kept sessions no longer use up `--max-sessions`.
 
 - Per-tree store: an interrupted deletion of a session no longer loses its saved permissions and queue records; the deletion is finished by the next run or the session stays whole.
+- A failed write of a turn step (the final answer or its usage) now fails the run with that error; before, the error was dropped and the run could end without an answer or a cause. When only the reaction marker cannot be recorded, the answer is still saved and the cause is logged.
+
+- Security: under a settings lock the web UI now asks for the password before it changes settings; a `--password` given to the server process no longer authorizes web clients.
 
 - Web queue cutover: for sessions the durable server queue owns, the composer and drawer render server-side work and legacy sessions keep tab-local behavior. Offline drafts are kept in tab memory (retained and replayed on reconnect, never silently lost); the reconnect `queue_status` carries an opt-in `reportMissing` flag so an accepted receipt settles an outstanding op while an explicit `missing` receipt is the only release that replays it with the same op id; sends whose outcome cannot be known are reported uncertain — surfaced as a `queue-uncertain` warning with a confirmation before retry/recover — and never auto-replayed. The composer's Interrupt/Inject disable without a served turn target, the drawer hides the idle send while busy without one, and in-flight operations show a visible pending count.
 

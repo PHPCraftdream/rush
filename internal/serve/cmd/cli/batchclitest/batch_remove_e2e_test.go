@@ -30,10 +30,9 @@ func (c *durableCLI) ok(t *testing.T, args ...string) string {
 func (c *durableCLI) expireHandoff(t *testing.T, root string) {
 	t.Helper()
 	ctx := context.Background()
-	conn, err := db.Connect(ctx, c.data)
-	require.NoError(t, err)
-	defer func() { require.NoError(t, db.ReleaseConn(conn)) }()
-	_, err = conn.ExecContext(ctx, `UPDATE batch_adoptions SET updated_at = 1 WHERE root_id = ?`, root)
+	shared, conn := batchCLIRootWriter(t, c.data, root)
+	defer func() { require.NoError(t, db.ReleaseConn(shared)) }()
+	_, err := conn.ExecContext(ctx, `UPDATE batch_adoptions SET updated_at = 1 WHERE root_id = ?`, root)
 	require.NoError(t, err)
 	_, err = portable.ExpireHandoffs(ctx, conn, time.Now().Unix(), session.AsyncDataRetentionAge, "", 10)
 	require.NoError(t, err)
