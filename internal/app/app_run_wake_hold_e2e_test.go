@@ -24,14 +24,20 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/session/state/sessionwake"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
 )
 
-func wakeScheduleState(t *testing.T, application *App, id string) string {
+func wakeScheduleStore(t *testing.T, application *App, sessionID string) *sessionwake.WakeScheduleStore {
 	t.Helper()
-	row, err := db.New(application.DB()).GetWakeSchedule(context.Background(), id)
+	return sessionwake.NewWakeScheduleStore(ownerDB(t, application, sessionID))
+}
+
+func wakeScheduleState(t *testing.T, application *App, sessionID, id string) string {
+	t.Helper()
+	row, err := db.New(ownerDB(t, application, sessionID)).GetWakeSchedule(context.Background(), id)
 	require.NoError(t, err)
 	return row.State
 }
@@ -41,7 +47,7 @@ func wakeScheduleState(t *testing.T, application *App, id string) string {
 func wakeScheduleID(t *testing.T, application *App, sessionID string) string {
 	t.Helper()
 	ctx := context.Background()
-	rows, err := application.WakeScheduleStore().ListSchedules(ctx, sessionID)
+	rows, err := wakeScheduleStore(t, application, sessionID).ListSchedules(ctx, sessionID)
 	require.NoError(t, err)
 	require.Len(t, rows, 1, "the scenario creates exactly one schedule")
 	return rows[0].ID
@@ -123,7 +129,7 @@ func TestRunNonInteractive_OnceWakeHoldsLoopAndReacts(t *testing.T) {
 	require.Contains(t, stderr.String(), "wake schedule wake_")
 	require.Equal(t, "woke up", res.FinalText, "the wake reaction is the run's answer")
 	require.Equal(t, "end_turn", res.ExitReason)
-	require.Equal(t, "done", wakeScheduleState(t, application, wakeScheduleID(t, application, sessionID)))
+	require.Equal(t, "done", wakeScheduleState(t, application, sessionID, wakeScheduleID(t, application, sessionID)))
 }
 
 // (b) --timeout while waiting on a far-future wakein: the run ends
@@ -160,7 +166,7 @@ func TestRunNonInteractive_LoopScheduleCancelledAtRunEnd(t *testing.T) {
 	}
 	require.Equal(t, "1 loop schedule(s) cancelled at run end", warn, "the close line is an envelope warning")
 	id := wakeScheduleID(t, application, sessionID)
-	require.Equal(t, "cancelled", wakeScheduleState(t, application, id))
+	require.Equal(t, "cancelled", wakeScheduleState(t, application, sessionID, id))
 }
 
 // (г) A loop schedule PLUS a held background job: the loop waits on the
@@ -192,7 +198,7 @@ func TestRunNonInteractive_LoopBesideRunningJobCancelledAtClose(t *testing.T) {
 	require.Equal(t, 1, strings.Count(stderr.String(), "loop schedule(s) cancelled at run end"))
 	// The once kind is untouched by the close; here none exists, so the
 	// loop row is the cancelled one.
-	rows, err := application.WakeScheduleStore().ListSchedules(context.Background(), sessionID)
+	rows, err := wakeScheduleStore(t, application, sessionID).ListSchedules(context.Background(), sessionID)
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
 	require.Equal(t, "cancelled", rows[0].State)

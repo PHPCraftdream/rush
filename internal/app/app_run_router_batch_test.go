@@ -27,6 +27,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	session "github.com/PHPCraftdream/rush/internal/session"
 )
 
 // closeOnce closes c exactly once through o, so handler branches, helper
@@ -102,6 +104,11 @@ func pr2Excerpt(text string) string {
 // sleeps on the completion path). It returns an error naming the last
 // observed state once the wait elapses.
 func pr2AwaitShellTerminal(app *App, sessionID, rootID string, wait time.Duration) error {
+	writer, release, err := session.NewBatchStore(app.DB()).Routed(app.Sessions).OwnerWriter(context.Background(), sessionID, app.DB())
+	if err != nil {
+		return err
+	}
+	defer release()
 	terminal := map[string]bool{
 		"completed": true, "failed": true, "cancelled": true,
 		"timed_out": true, "interrupted": true, "skipped": true,
@@ -110,7 +117,7 @@ func pr2AwaitShellTerminal(app *App, sessionID, rootID string, wait time.Duratio
 	last := "no row observed"
 	for time.Now().Before(deadline) {
 		var state string
-		err := app.DB().QueryRowContext(context.Background(),
+		err := writer.QueryRowContext(context.Background(),
 			`SELECT state FROM batch_nodes WHERE owner_session_id = ? AND root_id = ? AND task_kind = 'shell'`,
 			sessionID, rootID).Scan(&state)
 		switch {

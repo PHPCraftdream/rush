@@ -76,10 +76,11 @@ func f6ReserveDelegation(t *testing.T, application *App, owner, toolCallID, chil
 func f6FindDelegationNodes(t *testing.T, application *App, owner, toolCallID string) (root, node string) {
 	t.Helper()
 	ctx := context.Background()
-	require.NoError(t, application.DB().QueryRowContext(ctx,
+	writer := ownerDB(t, application, owner)
+	require.NoError(t, writer.QueryRowContext(ctx,
 		`SELECT node_id FROM batch_nodes WHERE owner_session_id = ? AND tool_call_id = ? AND kind = 'batch' ORDER BY rowid DESC LIMIT 1`,
 		owner, toolCallID).Scan(&root), "fixture delegation root row missing")
-	require.NoError(t, application.DB().QueryRowContext(ctx,
+	require.NoError(t, writer.QueryRowContext(ctx,
 		`SELECT node_id FROM batch_nodes WHERE root_id = ? AND kind = 'task' ORDER BY rowid LIMIT 1`,
 		root).Scan(&node), "fixture delegation child row missing")
 	return root, node
@@ -141,7 +142,7 @@ func f6DelegationRunning(t *testing.T, application *App, owner, toolCallID strin
 	t.Helper()
 	_, node := f6FindDelegationNodes(t, application, owner, toolCallID)
 	var state string
-	require.NoError(t, application.DB().QueryRowContext(context.Background(),
+	require.NoError(t, ownerDB(t, application, owner).QueryRowContext(context.Background(),
 		`SELECT state FROM batch_nodes WHERE node_id = ?`, node).Scan(&state))
 	switch state {
 	case "pending", "starting", "running", "cancelling":

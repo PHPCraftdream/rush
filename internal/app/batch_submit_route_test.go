@@ -41,9 +41,9 @@ func TestAppBatchSubmitRouteStampDurablePayload(t *testing.T) {
 		}}}
 	}
 
-	readTaskPayload := func(t *testing.T, root string) string {
+	readTaskPayload := func(t *testing.T, owner, root string) string {
 		t.Helper()
-		row := a.DB().QueryRowContext(ctx, `SELECT task_payload FROM batch_nodes WHERE root_id = ? AND kind = 'task'`, root)
+		row := ownerDB(t, a, owner).QueryRowContext(ctx, `SELECT task_payload FROM batch_nodes WHERE root_id = ? AND kind = 'task'`, root)
 		var payload string
 		require.NoError(t, row.Scan(&payload))
 		return payload
@@ -64,7 +64,7 @@ func TestAppBatchSubmitRouteStampDurablePayload(t *testing.T) {
 		require.NoError(t, err)
 		submitAndWait(t, sess.ID, root)
 		var payload map[string]any
-		require.NoError(t, json.Unmarshal([]byte(readTaskPayload(t, root)), &payload))
+		require.NoError(t, json.Unmarshal([]byte(readTaskPayload(t, sess.ID, root)), &payload))
 		route, ok := payload["question_route"].(bool)
 		require.True(t, ok, "served intake payload must carry question_route")
 		require.True(t, route)
@@ -79,7 +79,7 @@ func TestAppBatchSubmitRouteStampDurablePayload(t *testing.T) {
 		require.NoError(t, err)
 		submitAndWait(t, sess.ID, root)
 		var payload map[string]any
-		require.NoError(t, json.Unmarshal([]byte(readTaskPayload(t, root)), &payload))
+		require.NoError(t, json.Unmarshal([]byte(readTaskPayload(t, sess.ID, root)), &payload))
 		require.NotContains(t, payload, "question_route")
 		require.NoError(t, a.BatchRelease(ctx, sess.ID, root))
 	})

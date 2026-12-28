@@ -362,7 +362,7 @@ func TestRunNonInteractive_PermanentPullFailure_ExitsStuck(t *testing.T) {
 	h := newLoopHarness(t, func(h *loopHarness, w http.ResponseWriter, _ []byte, _ bool, _ int) {
 		loopText(w, "a", "first answer", 11, 3)
 	})
-	_, err := h.app.DB().ExecContext(context.Background(), `CREATE TRIGGER fx_block_pull BEFORE UPDATE OF delivery ON session_notices
+	_, err := ownerDB(t, h.app, h.sessionID).ExecContext(context.Background(), `CREATE TRIGGER fx_block_pull BEFORE UPDATE OF delivery ON session_notices
 		WHEN NEW.delivery = 'done' BEGIN SELECT RAISE(ABORT, 'fx: pull blocked'); END`)
 	require.NoError(t, err)
 	h.afterFirstTurn(func() {
@@ -380,7 +380,7 @@ func TestRunNonInteractive_PermanentPullFailure_ExitsStuck(t *testing.T) {
 	require.Equal(t, "error", res.ExitReason)
 	require.EqualValues(t, 1, h.requests.Load(), "no provider turn for a debt that can never be pulled")
 	var maxCost, maxTokens int64
-	require.NoError(t, h.app.DB().QueryRowContext(context.Background(),
+	require.NoError(t, ownerDB(t, h.app, h.sessionID).QueryRowContext(context.Background(),
 		`SELECT budget_max_cost, budget_max_tokens FROM sessions WHERE id = ?`, h.sessionID).Scan(&maxCost, &maxTokens))
 	require.EqualValues(t, 123, maxCost, "Drain iterations do not rewrite the session budget columns")
 	require.EqualValues(t, 456, maxTokens)
@@ -486,17 +486,15 @@ func TestRunNonInteractive_FormerDelegationChildReacts(t *testing.T) {
 		loopText(w, "a", "first answer", 11, 3)
 	})
 	ctx := loopCtx(t)
-	parent, err := h.app.Sessions.Create(ctx, "former-parent")
+	rootOwner := h.sessionID
+	child, err := h.app.Sessions.CreateTaskSession(ctx, "former-child", rootOwner, "former-child")
 	require.NoError(t, err)
+	h.sessionID = child.ID
 	h.afterFirstTurn(func() {
-		// Between the turns a parent's delegation names the loop's session as
-		// its (finished) child: the sessions-table parent link plus a live,
-		// announced batch delegation that is then completed WITHOUT a wake
-		// notice (the child's own debt already drives the loop).
-		_, err := h.app.DB().ExecContext(ctx, `UPDATE sessions SET parent_session_id = ? WHERE id = ?`, parent.ID, h.sessionID)
-		require.NoError(t, err)
-		f6ClaimDelegation(t, ctx, h.app, parent.ID, "deleg-1", h.sessionID)
-		f6CompleteDelegation(t, ctx, h.app, parent.ID, "deleg-1", "done", false)
+		// The harness-created task session and its parent share one tree;
+		// the delegation row is owned by that parent and targets this session.
+		f6ClaimDelegation(t, ctx, h.app, rootOwner, "deleg-1", h.sessionID)
+		f6CompleteDelegation(t, ctx, h.app, rootOwner, "deleg-1", "done", false)
 		h.seedDebt()
 	})
 

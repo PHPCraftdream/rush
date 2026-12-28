@@ -155,11 +155,11 @@ func pp4JobFactByCall(t *testing.T, application *App, owner, callID string) pp4J
 
 // pp4BatchRowsForRoot counts every batch_nodes row of one root (the subtree
 // deletion oracle: a deleted unannounced root leaves zero rows).
-func pp4BatchRowsForRoot(t *testing.T, application *App, rootID string) int64 {
+func pp4BatchRowsForRoot(t *testing.T, application *App, owner, rootID string) int64 {
 	t.Helper()
 	var rows int64
 	writer, release, err := session.NewBatchStore(application.DB()).Routed(application.Sessions).
-		RootWriter(context.Background(), rootID, application.DB())
+		OwnerWriter(context.Background(), owner, application.DB())
 	require.NoError(t, err)
 	defer release()
 	require.NoError(t, writer.QueryRowContext(context.Background(),
@@ -219,7 +219,10 @@ func pp4SelectedNoticeCount(t *testing.T, application *App, sessionID string) in
 func pp4PullNotices(t *testing.T, application *App, owner string) int {
 	t.Helper()
 	ctx := context.Background()
-	pulled, err := session.NewBatchStore(application.DB()).Routed(application.Sessions).BatchPullNotices(
+	writer, release, err := session.NewBatchStore(application.DB()).Routed(application.Sessions).OwnerWriter(ctx, owner, application.DB())
+	require.NoError(t, err)
+	defer release()
+	pulled, err := session.NewBatchStore(writer).BatchPullNotices(
 		ctx, application.Messages, owner, pp4BuildBatchNoticeParams)
 	require.NoError(t, err)
 	return len(pulled)
