@@ -280,6 +280,8 @@ func reindexBothSessions(t *testing.T, garbage bool) {
 	require.Contains(t, listed, `"id":"first"`)
 	require.Contains(t, listed, `"id":"second"`)
 	require.Equal(t, []string{"first"}, f.wakePointers(t))
+	// A run waits for its wake.
+	f.ageTree(t, "first", `DELETE FROM wake_schedules`)
 	require.Contains(t, f.rush(t, "sessions", "show", "first", "--with-messages"), "FIRST-SESSION")
 	f.rush(t, "run", "--role", "smart", "--json", "--session", "first", "--timeout", "45s", "CONTINUE-FIRST")
 	require.Contains(t, f.rush(t, "sessions", "show", "first", "--with-messages"), "CONTINUE-FIRST")

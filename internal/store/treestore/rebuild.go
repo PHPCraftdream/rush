@@ -53,12 +53,12 @@ func dropDeadWriters(dir string) {
 // rebuildRegistry returns a Store on a new empty registry in place of one that is
 // missing or damaged; the damaged files are kept under another name. The caller
 // closes the Store, then calls the returned unlock.
-func (s *Store) rebuildRegistry(ctx context.Context, summarize SummaryFunc) (_ *Store, unlock func(), err error) {
+func (s *Store) rebuildRegistry(ctx context.Context, summarize SummaryFunc) (_ *Store, _ func(), err error) {
 	missing := errors.Is(s.unavailable, ErrRegistryMissing)
 	if !missing && !damaged(s.unavailable) {
 		return nil, nil, s.unavailable
 	}
-	unlock, err = lockRebuild(ctx, s.dir)
+	unlock, err := lockRebuild(ctx, s.dir)
 	if err != nil {
 		return nil, nil, err
 	}
