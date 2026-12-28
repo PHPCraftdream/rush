@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 )
@@ -48,7 +49,8 @@ func (s *Store) ReadTreesAfter(ctx context.Context, after string, read func(Conn
 	if s.unavailable != nil {
 		return after, &UnreadableError{Err: s.unavailable}
 	}
-	roots, err := s.workRoots(ctx, only)
+	mask := maskOf(only)
+	roots, err := s.workRoots(ctx, mask)
 	if err != nil {
 		return after, &UnreadableError{Err: err}
 	}
@@ -64,6 +66,10 @@ func (s *Store) ReadTreesAfter(ctx context.Context, after string, read func(Conn
 			return next, err
 		}
 		id := roots[(start+i)%len(roots)]
+		if mask != 0 && s.idleElsewhere(ctx, id, mask) {
+			next = id
+			continue
+		}
 		err := s.readTree(ctx, id, read)
 		next = id
 		if err != nil {
@@ -156,13 +162,37 @@ func (s *Store) treeRoots(ctx context.Context) ([]string, error) {
 	return roots, rows.Err()
 }
 
-// workRoots are the trees that may hold work of the only kinds: all of
-// treeRoots but those whose trusted summary has none of the bits.
-func (s *Store) workRoots(ctx context.Context, only []WorkBits) ([]string, error) {
-	var mask WorkBits
+func maskOf(only []WorkBits) (mask WorkBits) {
 	for _, bits := range only {
 		mask |= bits
 	}
+	return mask
+}
+
+// idleElsewhere reports that a tree another writer marks holds none of the mask
+// work. It reads past the pool: Open would mark the tree too, and two live
+// processes whose walks answer each other's marks never let it settle.
+func (s *Store) idleElsewhere(ctx context.Context, treeID string, mask WorkBits) bool {
+	if s.readOnly || s.pooled(treeID) {
+		return false
+	}
+	var marked bool
+	if err := s.registry.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tree_dirty WHERE tree_id = ? AND writer_id != ?)`,
+		treeID, s.writerID).Scan(&marked); err != nil || !marked {
+		return false
+	}
+	// Any failure is left to Open, which reports it.
+	conn, err := openReadOnlyDB(ctx, filepath.Join(s.treeDir(treeID), treeDBName))
+	if err != nil {
+		return false
+	}
+	bits, err := readWorkBits(ctx, conn)
+	return errors.Join(err, conn.Close()) == nil && bits&mask == 0
+}
+
+// workRoots are the trees that may hold work of mask: all of treeRoots but
+// those whose trusted summary has none of the bits.
+func (s *Store) workRoots(ctx context.Context, mask WorkBits) ([]string, error) {
 	if mask == 0 {
 		return s.treeRoots(ctx)
 	}

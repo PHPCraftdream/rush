@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Per-tree store: several running processes no longer keep reopening each other's idle trees every ten seconds, and a passing failure to open a tree while a batch step is saved is retried instead of ending the process with exit code 70.
+
 - Web queue: a message whose execution keeps failing before it starts is reported as failed with the reason after ten attempts; before, it was retried forever without a visible cause.
 
 - Per-tree store: a forced shutdown keeps the tree databases open like the shared one, so work that has not finished can still be written; `rush run` names the kind of the work it waits for.
