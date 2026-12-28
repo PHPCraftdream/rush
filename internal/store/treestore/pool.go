@@ -380,7 +380,7 @@ func (s *Store) idleTrees(before time.Time) []string {
 // Release returns one Open lease. After the store has closed it does nothing.
 func (s *Store) Release(treeID string) error { return s.release(treeID, true) }
 
-// release is Release; a walk passes used=false, so that a tree only walks
+// release is Release; a walk or an observer passes used=false, so that a tree only walks
 // re-read still counts as idle and gets summarized.
 func (s *Store) release(treeID string, used bool) error {
 	s.mu.Lock()
@@ -400,6 +400,18 @@ func (s *Store) release(treeID string, used bool) error {
 		s.wakeLocked()
 	}
 	return nil
+}
+
+// LastUse is when a pooled tree was last in use; false if it is not open. For
+// tests of what counts as use.
+func (s *Store) LastUse(treeID string) (time.Time, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.entries[treeID]
+	if e == nil {
+		return time.Time{}, false
+	}
+	return e.idle, true
 }
 
 func (s *Store) freedLocked() <-chan struct{} {

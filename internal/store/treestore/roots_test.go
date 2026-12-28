@@ -41,7 +41,7 @@ func TestReadTreesInTurnContinuesBetweenCalls(t *testing.T) {
 	}
 	for range 3 {
 		ctx, cancel := context.WithCancel(context.Background())
-		require.ErrorIs(t, s.ReadTreesInTurn(ctx, func(Conns) error {
+		require.ErrorIs(t, s.ReadTreesInTurn(ctx, 0, func(Conns) error {
 			cancel()
 			return nil
 		}), context.Canceled)

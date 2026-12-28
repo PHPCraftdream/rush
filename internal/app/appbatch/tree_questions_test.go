@@ -13,7 +13,7 @@ import (
 )
 
 // Question upkeep reaches tree databases: a question left open on a settled node
-// is closed. Fails without the EachTreeWriter call in maintainQuestions.
+// is closed. Fails without the EachTreeWriterAfter call in maintainQuestions.
 func TestMaintainQuestionsReachesTrees(t *testing.T) {
 	ctx := context.Background()
 	data := t.TempDir()
@@ -37,7 +37,9 @@ func TestMaintainQuestionsReachesTrees(t *testing.T) {
 		DBConns:  func() []*sql.DB { return nil },
 		Sessions: func() coresession.Service { return sessions },
 	}
-	require.NoError(t, maintainQuestions(ctx, params, 1000, 16))
+	next, err := maintainQuestions(ctx, params, "", 1000, 16)
+	require.NoError(t, err)
+	require.Equal(t, "owner", next, "the next pass starts past it")
 
 	var phase string
 	require.NoError(t, conns.Write.QueryRowContext(ctx, `SELECT phase FROM batch_questions`).Scan(&phase))

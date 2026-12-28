@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 )
 
 // UnreadableError reports tree sessions missing from a cross-tree read.
@@ -43,6 +44,12 @@ func (s *Store) ReadTrees(ctx context.Context, read func(Conns) error, only ...W
 // so callers with a deadline reach every tree over several calls. next is the
 // last tree visited, or after if none was.
 func (s *Store) ReadTreesAfter(ctx context.Context, after string, read func(Conns) error, only ...WorkBits) (next string, err error) {
+	return s.walk(ctx, after, 0, read, only)
+}
+
+// walk is ReadTreesAfter over the trees registered before the Unix time
+// createdBefore; 0 means all.
+func (s *Store) walk(ctx context.Context, after string, createdBefore int64, read func(Conns) error, only []WorkBits) (next string, err error) {
 	if !s.Reserving() {
 		return after, nil
 	}
@@ -53,6 +60,17 @@ func (s *Store) ReadTreesAfter(ctx context.Context, after string, read func(Conn
 	roots, err := s.workRoots(ctx, mask)
 	if err != nil {
 		return after, &UnreadableError{Err: err}
+	}
+	if createdBefore != 0 {
+		old, err := s.registryStrings(ctx, `SELECT tree_id FROM trees WHERE created_at < ? ORDER BY tree_id`,
+			time.Unix(createdBefore, 0).UTC().Format(time.RFC3339Nano))
+		if err != nil {
+			return after, &UnreadableError{Err: err}
+		}
+		roots = slices.DeleteFunc(roots, func(id string) bool {
+			_, found := slices.BinarySearch(old, id)
+			return !found
+		})
 	}
 	start, found := slices.BinarySearch(roots, after)
 	if found {
@@ -124,12 +142,12 @@ func (s *Store) SummaryOf(ctx context.Context, sessionID string) (SessionSummary
 }
 
 // ReadTreesInTurn is ReadTreesAfter continuing where the previous call of this
-// Store stopped.
-func (s *Store) ReadTreesInTurn(ctx context.Context, read func(Conns) error, only ...WorkBits) error {
+// Store stopped, over the trees registered before the Unix time createdBefore.
+func (s *Store) ReadTreesInTurn(ctx context.Context, createdBefore int64, read func(Conns) error, only ...WorkBits) error {
 	s.mu.Lock()
 	after := s.turn
 	s.mu.Unlock()
-	next, err := s.ReadTreesAfter(ctx, after, read, only...)
+	next, err := s.walk(ctx, after, createdBefore, read, only)
 	s.mu.Lock()
 	s.turn = next
 	s.mu.Unlock()

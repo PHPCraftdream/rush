@@ -169,7 +169,9 @@ type retention struct {
 	tree   *treestore.Store
 }
 
-// The trees have their own budget: a shared backlog must not starve them.
+// The trees have their own budget: a shared backlog must not starve them. One
+// younger than the cutoff holds nothing expired: every `rush run` start sweeps,
+// and most trees keep finished batch rows.
 func (r retention) BatchPurgeExpiredWithin(ctx context.Context, cutoff int64, budget time.Duration) (int64, error) {
 	total, sharedErr := r.shared.BatchPurgeExpiredWithin(ctx, cutoff, budget)
 	if budget > 0 {
@@ -177,7 +179,7 @@ func (r retention) BatchPurgeExpiredWithin(ctx context.Context, cutoff int64, bu
 		ctx, cancel = context.WithTimeout(ctx, budget)
 		defer cancel()
 	}
-	err := r.tree.ReadTreesInTurn(ctx, func(conns treestore.Conns) error {
+	err := r.tree.ReadTreesInTurn(ctx, cutoff+1, func(conns treestore.Conns) error {
 		n, err := purgeTree(ctx, r.tree, conns, func(t *BatchStore) (int64, error) {
 			return t.BatchPurgeExpiredWithin(ctx, cutoff, budget)
 		})

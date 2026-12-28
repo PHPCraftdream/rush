@@ -63,6 +63,16 @@ func (s *Store) RefuseTree(ctx context.Context, shared Conns, sessionIDs ...stri
 	return nil
 }
 
+type observing struct{}
+
+// Observing marks the leases Route and Lease take with ctx as looks, not use:
+// polling a tree does not keep it from settling.
+func Observing(ctx context.Context) context.Context {
+	return context.WithValue(ctx, observing{}, true)
+}
+
+func isUse(ctx context.Context) bool { return ctx.Value(observing{}) == nil }
+
 // Route returns the handles holding a session's data: shared, or a lease on its
 // tree database. Call release once done and keep no handle after it. With a
 // registry that cannot be used, only a session found in shared is served.
@@ -93,7 +103,7 @@ func (s *Store) Route(ctx context.Context, sessionID string, shared Conns) (Conn
 		return Conns{}, nil, err
 	}
 	release := sync.OnceFunc(func() {
-		if err := s.Release(treeID); err != nil {
+		if err := s.release(treeID, isUse(ctx)); err != nil {
 			slog.Warn("Failed to release a tree database", "session_id", sessionID, "error", err)
 		}
 	})
@@ -159,7 +169,7 @@ func (s *Store) Lease(ctx context.Context, treeID string) (Conns, func(), error)
 		return Conns{}, nil, err
 	}
 	return conns, sync.OnceFunc(func() {
-		if err := s.Release(treeID); err != nil {
+		if err := s.release(treeID, isUse(ctx)); err != nil {
 			slog.Warn("Failed to release a tree database", "tree_id", treeID, "error", err)
 		}
 	}), nil

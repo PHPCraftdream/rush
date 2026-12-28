@@ -91,6 +91,7 @@ type batchMaintenanceLoop struct {
 	expiry  string // portable.ExpireHandoffs cursor of the shared store
 	// The last tree visited by each walk.
 	recoveryTree string
+	questionTree string
 	expiryTree   string
 	purgeTree    string
 	stop         chan struct{}
@@ -184,7 +185,8 @@ func BatchMaintenancePass(p BatchCLIParams) {
 	}
 	questionCtx, cancelQuestions := context.WithTimeout(loop.baseCtx, passBudget)
 	defer cancelQuestions()
-	if err := maintainQuestions(questionCtx, p, time.Now().Unix(), limits.MaxRoots); err != nil {
+	loop.questionTree, err = maintainQuestions(questionCtx, p, loop.questionTree, time.Now().Unix(), limits.MaxRoots)
+	if err != nil {
 		slog.Debug("app: batch question maintenance finished with errors", "err", err)
 	}
 	expiryCtx, cancelExpiry := context.WithTimeout(loop.baseCtx, passBudget)
@@ -284,10 +286,12 @@ func expireAllHandoffs(ctx context.Context, conn *sql.DB, now int64, limit int) 
 
 // maintainQuestions is maintainQuestionsOn for the shared store and the trees.
 // An expired question of a live node is due too, hence HasLiveBatch.
-func maintainQuestions(ctx context.Context, p BatchCLIParams, now int64, limit int) error {
+// It starts past the tree after and returns the last one visited.
+func maintainQuestions(ctx context.Context, p BatchCLIParams, after string, now int64, limit int) (string, error) {
 	one := func(conn *sql.DB) error { return maintainQuestionsOn(ctx, p, conn, now, limit) }
-	return errors.Join(one(CutoverWriter(p)),
-		routed.EachTreeWriter(ctx, cutoverSessions(p), one, treestore.HasQuestion, treestore.HasLiveBatch))
+	sharedErr := one(CutoverWriter(p))
+	next, err := routed.EachTreeWriterAfter(ctx, cutoverSessions(p), after, one, treestore.HasQuestion, treestore.HasLiveBatch)
+	return next, errors.Join(sharedErr, err)
 }
 
 // maintainQuestionsOn closes questions left open on settled nodes and fails the
