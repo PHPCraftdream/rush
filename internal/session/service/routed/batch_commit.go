@@ -2,14 +2,20 @@ package routed
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
+	"io/fs"
+	"log/slog"
 	"maps"
 	"slices"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 )
 
 // NewBatchCommitHook is sessionbatch.NewBatchCommitHook writing each root's
@@ -46,7 +52,7 @@ func (s *BatchStore) commit(ctx context.Context, id coresession.BatchCommitIdent
 		}
 		return sessionbatch.BatchCommitTransition(ctx, s.BatchStore, active, closing, t)
 	}
-	conns, release, err := s.tree.Lease(ctx, treeID)
+	conns, release, err := leaseToCommit(ctx, s.tree, treeID)
 	if err != nil {
 		return err
 	}
@@ -61,6 +67,33 @@ func (s *BatchStore) commit(ctx context.Context, id coresession.BatchCommitIdent
 		return err
 	}
 	return sessionbatch.BatchCommitTransition(ctx, s.at(conns), active, closing, t)
+}
+
+// commitLeaseWait is a variable for tests.
+var commitLeaseWait = func(ctx context.Context, d time.Duration) error {
+	select {
+	case <-time.After(d):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// leaseToCommit is Lease retrying a failed open: nothing is written yet, and an
+// error of the hook ends the process with every session in it.
+func leaseToCommit(ctx context.Context, tree *treestore.Store, treeID string) (treestore.Conns, func(), error) {
+	pauses := []time.Duration{50 * time.Millisecond, 250 * time.Millisecond, time.Second}
+	for attempt := 0; ; attempt++ {
+		conns, release, err := tree.Lease(ctx, treeID)
+		if err == nil || attempt == len(pauses) || ctx.Err() != nil ||
+			errors.Is(err, treestore.ErrClosed) || errors.Is(err, sql.ErrNoRows) || errors.Is(err, fs.ErrNotExist) {
+			return conns, release, err
+		}
+		slog.Warn("A batch commit retries opening its tree", "tree_id", treeID, "error", err)
+		if waitErr := commitLeaseWait(ctx, pauses[attempt]); waitErr != nil {
+			return treestore.Conns{}, nil, errors.Join(err, waitErr)
+		}
+	}
 }
 
 // byTree cuts a transition by the tree of each root; "" is the shared store,

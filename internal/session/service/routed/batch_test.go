@@ -5,10 +5,12 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
@@ -106,4 +108,50 @@ func TestDurableSubmitFencesSharedBeforeTheTreeWrite(t *testing.T) {
 	require.Zero(t, fenced())
 	submit("durable", &jobbatch.AdmissionStamp{})
 	require.Equal(t, 1, fenced())
+}
+
+// A commit survives a passing failure to open its tree. Fails if commit leases
+// the tree without leaseToCommit.
+func TestCommitRetriesOpeningItsTree(t *testing.T) {
+	ctx := context.Background()
+	data := t.TempDir()
+	shared, err := db.Connect(ctx, data)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.ReleaseConn(shared)) })
+	tree := treestore.OpenForLayout(ctx, data, "per_tree")
+	require.NotNil(t, tree)
+	t.Cleanup(func() { require.NoError(t, tree.Close()) })
+	require.NoError(t, tree.ReserveTreeRoot(ctx, "owner"))
+	require.NoError(t, tree.AddRoot(ctx, "root", "owner"))
+	hook := NewBatchCommitHook(NewBatchStore(shared, nil).Routed(Trees{Store: tree}),
+		coresession.BatchCommitIdentity{Host: "host", Runner: "runner", Owner: "owner"})
+	transition := jobbatch.Transition{
+		Event:   jobbatch.Event{Type: jobbatch.EventStarted, Root: "root"},
+		Changed: []jobbatch.NodeView{{ID: "root", Root: "root"}},
+	}
+	// A folder in place of the lock file fails every open at once.
+	lock := filepath.Join(data, "trees", "owner", "summary.lock")
+	require.NoError(t, os.RemoveAll(lock))
+	require.NoError(t, os.Mkdir(lock, 0o700))
+	waits := 0
+	wait := commitLeaseWait
+	t.Cleanup(func() { commitLeaseWait = wait })
+	commitLeaseWait = func(context.Context, time.Duration) error {
+		waits++
+		if waits == 2 {
+			return os.Remove(lock)
+		}
+		return nil
+	}
+
+	var opened []string
+	tree.OnOpen(func(id string) { opened = append(opened, id) })
+	_ = hook(ctx, transition) // the bare root has no row to update
+	require.Equal(t, 2, waits)
+	require.Equal(t, []string{"owner"}, opened)
+
+	require.NoError(t, tree.Close())
+	_, _, err = leaseToCommit(ctx, tree, "owner")
+	require.ErrorIs(t, err, treestore.ErrClosed)
+	require.Equal(t, 2, waits)
 }
