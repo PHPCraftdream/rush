@@ -130,7 +130,10 @@ func TestCommitRetriesOpeningItsTree(t *testing.T) {
 		Changed: []jobbatch.NodeView{{ID: "root", Root: "root"}},
 	}
 	// A folder in place of the lock file fails every open at once.
-	lock := filepath.Join(data, "trees", "owner", "summary.lock")
+	found, err := filepath.Glob(filepath.Join(data, "trees", "*", "tree.db"))
+	require.NoError(t, err)
+	require.Len(t, found, 1)
+	lock := filepath.Join(filepath.Dir(found[0]), "summary.lock")
 	require.NoError(t, os.RemoveAll(lock))
 	require.NoError(t, os.Mkdir(lock, 0o700))
 	waits := 0
