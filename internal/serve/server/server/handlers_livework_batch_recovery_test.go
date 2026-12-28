@@ -33,9 +33,7 @@ import (
 // session id (owner_session_id REFERENCES sessions(id), foreign_keys=ON).
 func seedLiveWorkRecoveryRoot(t *testing.T, a *appPkg.App, ctx context.Context, ownerID, callID, host string) string {
 	t.Helper()
-	conn := a.DB()
-	store := session.NewBatchStore(conn)
-	res, err := store.Reserve(ctx, session.BatchReservation{
+	res := reserveBatch(t, a, session.BatchReservation{
 		Owner: ownerID, Host: host, RunnerID: "fixture-runner", ToolCallID: callID,
 		InputHash: "recovery-hash-" + callID, Sequence: 1,
 		Root: session.BatchReservationNode{Values: db.ReserveBatchNodeParams{
@@ -44,9 +42,8 @@ func seedLiveWorkRecoveryRoot(t *testing.T, a *appPkg.App, ctx context.Context, 
 			Kind: "task", TaskKind: sql.NullString{String: "command", Valid: true}, State: "running", ControlState: "none",
 		}}}},
 	})
-	require.NoError(t, err)
 	root := res.Snapshot.Root.RootID
-	start, err := store.BatchAnnounceStarted(ctx, a.Messages, ownerID, root,
+	start, err := session.NewBatchStore(a.DB()).Routed(a.Sessions).BatchAnnounceStarted(ctx, a.Messages, ownerID, root,
 		message.CreateMessageParams{Role: message.User, Parts: []message.ContentPart{message.TextContent{Text: "started"}}, BackgroundJobNotice: true})
 	require.NoError(t, err)
 	require.NotEmpty(t, start.ID)
@@ -87,7 +84,7 @@ func TestLiveWorkAfterRecovery_ShowsInterruptedRoot(t *testing.T) {
 
 	// One background recovery pass (the App maintenance stand-in: the same
 	// production store primitive app_batch_maintenance.go invokes).
-	_, _, done, err := session.NewBatchStore(a.DB()).BatchRecoverPass(ctx, session.BatchSharedHostProbe(dataDir),
+	_, _, done, err := session.NewBatchStore(ownerDB(t, a, sess.ID)).BatchRecoverPass(ctx, session.BatchSharedHostProbe(dataDir),
 		session.BatchRecoveryLimits{MaxRoots: 64, PageSize: 64}, session.BatchRecoveryCursorStart)
 	require.NoError(t, err)
 	require.True(t, done, "the pass must have scanned the whole candidate set")

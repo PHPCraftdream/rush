@@ -32,11 +32,11 @@ import (
 // and input_hash; task children carry task_kind/task_payload).
 func insertBatchRootAndTask(t *testing.T, ctx context.Context, a *appPkg.App, owner, childSession string) {
 	t.Helper()
-	_, err := a.DB().ExecContext(ctx, `INSERT INTO batch_nodes
+	_, err := ownerDB(t, a, owner).ExecContext(ctx, `INSERT INTO batch_nodes
 		(node_id, root_id, owner_session_id, host_id, ordinal, kind, tool_call_id, input_hash, mode, state, created_at, updated_at)
 		VALUES ('rb', 'rb', ?, 'batch-test-host', 0, 'batch', 'tc-b', 'hash-b', 'parallel', 'running', 1700000000, 1700000001)`, owner)
 	require.NoError(t, err)
-	_, err = a.DB().ExecContext(ctx, `INSERT INTO batch_nodes
+	_, err = ownerDB(t, a, owner).ExecContext(ctx, `INSERT INTO batch_nodes
 		(node_id, root_id, owner_session_id, host_id, parent_id, ordinal, kind, task_kind, task_payload, child_session_id, state, created_at, updated_at)
 		VALUES ('rb-1', 'rb', ?, 'batch-test-host', 'rb', 0, 'task', 'agent', '{}', ?, 'running', 1700000000, 1700000001)`,
 		owner, sql.NullString{String: childSession, Valid: childSession != ""})
@@ -55,7 +55,7 @@ func TestBuildSessionLiveWork_BatchOnlySchemaHasNoAsyncJobsTable(t *testing.T) {
 	// Prove the final schema genuinely has NO async_jobs table: the fresh
 	// store must not contain it (any legacy read of it would error).
 	var n int
-	require.NoError(t, a.DB().QueryRowContext(ctx,
+	require.NoError(t, ownerDB(t, a, sess.ID).QueryRowContext(ctx,
 		"SELECT count(*) FROM sqlite_master WHERE name='async_jobs'").Scan(&n))
 	require.Zero(t, n, "async_jobs must be absent from the final schema")
 
@@ -115,7 +115,7 @@ func TestBuildSessionLiveWork_BatchAwaitingBadgeOnPath(t *testing.T) {
 	child, err := a.Sessions.CreateTaskSession(ctx, "lw-batch-q-child", sess.ID, "child")
 	require.NoError(t, err)
 	insertBatchRootAndTask(t, ctx, a, sess.ID, child.ID)
-	_, err = a.DB().ExecContext(ctx, `INSERT INTO session_notices
+	_, err = ownerDB(t, a, sess.ID).ExecContext(ctx, `INSERT INTO session_notices
 		(owner, kind, text, wake, delivery, job_tool_call_id, created_at, updated_at)
 		VALUES (?, 'child_question', 'Supervision check-in. SUB-AGENT QUESTION (session `+child.ID+`): Should I proceed with the risky step?
 
