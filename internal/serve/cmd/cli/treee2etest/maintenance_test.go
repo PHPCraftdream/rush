@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -391,6 +392,11 @@ func TestRetentionPurgesFinishedBatchOfTreeSession(t *testing.T) {
 	require.Equal(t, "recent", f.indexedTree(t, recent))
 	f.ageTree(t, "old", `UPDATE batch_nodes SET updated_at = updated_at - 691200`)
 	f.ageTree(t, "recent", `UPDATE batch_nodes SET updated_at = updated_at - 172800`)
+	// A young tree is not looked into.
+	registry, err := migrater.OpenWriter(context.Background(), filepath.Join(f.data, "trees", "tree_registry.db"))
+	require.NoError(t, err)
+	_, err = registry.ExecContext(context.Background(), `UPDATE trees SET created_at = '2020-01-01T00:00:00Z'`)
+	require.NoError(t, errors.Join(err, registry.Close()))
 
 	f.run(t, "later", "LATER-TEXT")
 

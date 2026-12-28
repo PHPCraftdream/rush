@@ -30,6 +30,7 @@ import (
 	sessionwake "github.com/PHPCraftdream/rush/internal/session/state/sessionwake"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	xstrings "github.com/charmbracelet/x/exp/strings"
 )
 
@@ -548,6 +549,8 @@ func (app *App) SessionActivityBatch(ctx context.Context, ids []string) (Session
 	if len(ids) == 0 {
 		return out, nil
 	}
+	// An open web tab asks every few seconds.
+	ctx = treestore.Observing(ctx)
 	for _, id := range ids {
 		stem := sessionfacts.SessionLockStem(id)
 		out.LockStems[stem] = append(out.LockStems[stem], id)
