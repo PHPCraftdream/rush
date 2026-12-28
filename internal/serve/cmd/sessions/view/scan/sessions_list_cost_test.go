@@ -6,12 +6,14 @@ package sessscan
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
+	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/stretchr/testify/require"
 )
 
@@ -29,11 +31,23 @@ func TestSessionsListCmdRun_TableCostMatchesJSONSubtreeBudget(t *testing.T) {
 	require.NoError(t, err)
 
 	// CreateTaskSession already set the child's cost_parent_id, so both
-	// rows sit in the root's cost subtree: subtree budget = 4.82.
-	_, err = a.DB().ExecContext(ctx,
+	// rows sit in the root's cost subtree: subtree budget = 4.82. The rows
+	// live in each session's per_tree database, so the updates must go to
+	// the owner writers -- a.DB() writes the shared store, which no routed
+	// reader of these sessions ever sees.
+	writerFor := func(sessionID string) *sql.DB {
+		w, release, err := session.NewBatchStore(a.DB()).Routed(a.Sessions).TreeWriter(ctx, sessionID)
+		require.NoError(t, err)
+		t.Cleanup(release)
+		if w == nil {
+			return a.DB()
+		}
+		return w
+	}
+	_, err = writerFor(root.ID).ExecContext(ctx,
 		"UPDATE sessions SET cost_self = ? WHERE id = ?", 0.02, root.ID)
 	require.NoError(t, err)
-	_, err = a.DB().ExecContext(ctx,
+	_, err = writerFor(child.ID).ExecContext(ctx,
 		"UPDATE sessions SET cost_self = ? WHERE id = ?", 4.80, child.ID)
 	require.NoError(t, err)
 

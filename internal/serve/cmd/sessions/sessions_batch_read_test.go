@@ -160,7 +160,10 @@ type sessionListItem struct {
 type batchReadFixture struct {
 	rootID, nodeA, nodeB, host, owner, toolCallID string
 	store                                         *session.BatchStore
-	closeAsync                                    func()
+	// conn is the database holding the owner (its tree under per_tree): the
+	// fixture's raw SQL must address the same database as the routed commands.
+	conn       *sql.DB
+	closeAsync func()
 }
 
 // seedBatchReadRoot reserves a real batch root (kind=batch with tool call and
@@ -176,7 +179,12 @@ func seedBatchReadRoot(t *testing.T, a *app.App, owner string) batchReadFixture 
 	t.Cleanup(closeAsync)
 	host, err := store.EnsureHost(ctx)
 	require.NoError(t, err)
-	bs := session.NewBatchStore(a.DB())
+	// The owner's rows live in the database holding it (per_tree default):
+	// seed through the routed owner writer, what the commands read back.
+	writer, release, err := cmdtest.RoutedBatchStore(a).OwnerWriter(ctx, owner, a.DB())
+	require.NoError(t, err)
+	t.Cleanup(release)
+	bs := session.NewBatchStore(writer)
 	reserved, err := bs.Reserve(ctx, session.BatchReservation{
 		Owner: owner, Host: host, RunnerID: "batch-read-runner",
 		ToolCallID: "batch-read-call", InputHash: "batch-read-hash", Sequence: 1,
@@ -204,6 +212,7 @@ func seedBatchReadRoot(t *testing.T, a *app.App, owner string) batchReadFixture 
 		nodeA:  kids[0],
 		nodeB:  kids[1],
 		host:   host, owner: owner, toolCallID: "batch-read-call", store: bs,
+		conn:       writer,
 		closeAsync: closeAsync,
 	}
 }
@@ -280,7 +289,7 @@ func TestSessionsJobsCmdRun_BatchLiveRoot(t *testing.T) {
 	// Project to cancelling AND insert the held question while the seed
 	// store is still open, then shut the seed down before any RunE.
 	projectBatchRoot(t, f, "cancelling")
-	require.NoError(t, session.NewSessionNoticeStore(a.DB()).InsertSessionNotice(ctx, sess.ID,
+	require.NoError(t, session.NewSessionNoticeStore(f.conn).InsertSessionNotice(ctx, sess.ID,
 		session.NoticeKindChildQuestion, "SUB-AGENT QUESTION (session child): QUESTION: proceed?", true, f.toolCallID))
 	a.Shutdown()
 
@@ -307,25 +316,6 @@ func TestSessionsJobsCmdRun_BatchLiveRoot(t *testing.T) {
 	require.False(t, item.BatchUnknown, "a complete read must not claim unknown")
 }
 
-// seedSecondBatchRoot reserves a SECOND bare batch root (no children -- a
-// bare root row satisfies the batch_nodes CHECKs) on the same host for a
-// distinct tool call, so per-root question attribution can be proven across
-// two live roots of one owner.
-func seedSecondBatchRoot(t *testing.T, a *app.App, owner, host string) string {
-	t.Helper()
-	ctx := context.Background()
-	reserved, err := session.NewBatchStore(a.DB()).Reserve(ctx, session.BatchReservation{
-		Owner: owner, Host: host, RunnerID: "batch-read-runner",
-		ToolCallID: "other-root-call", InputHash: "other-root-hash", Sequence: 2,
-		Root: session.BatchReservationNode{Values: db.ReserveBatchNodeParams{
-			Kind: "batch", Mode: sql.NullString{String: "parallel", Valid: true},
-			State: "pending", ControlState: "none",
-		}},
-	})
-	require.NoError(t, err)
-	return reserved.Snapshot.Root.RootID
-}
-
 // TestSessionsJobsCmdRun_BoundQuestionStaysPerRoot: a held child_question
 // notice bound to root A's tool call must mark ONLY root A as awaiting an
 // answer -- in JSON (per-item batch_awaiting_answer) and in the text table
@@ -344,9 +334,11 @@ func TestSessionsJobsCmdRun_BoundQuestionStaysPerRoot(t *testing.T) {
 	sess, err := a.Sessions.CreateWithID(ctx, "jobs-two-root-sess", "two batch roots")
 	require.NoError(t, err)
 	f := seedBatchReadRoot(t, a, sess.ID)
-	seedSecondBatchRoot(t, a, f.owner, f.host)
+	// A second bare root on the same host: per-root question attribution
+	// across two live roots of one owner (routed shared seeder).
+	cmdtest.SeedCmdBatchRootFor(t, a, f.owner, f.host, "other-root-call")
 	// One held child_question notice bound ONLY to root A's tool call.
-	require.NoError(t, session.NewSessionNoticeStore(a.DB()).InsertSessionNotice(ctx, sess.ID,
+	require.NoError(t, session.NewSessionNoticeStore(f.conn).InsertSessionNotice(ctx, sess.ID,
 		session.NoticeKindChildQuestion, "SUB-AGENT QUESTION (session child): QUESTION: proceed?", true, f.toolCallID))
 	a.Shutdown()
 
@@ -417,11 +409,11 @@ func TestSessionsJobsCmdRun_CompletionDebtNotAwaitingAnswer(t *testing.T) {
 	f := seedBatchReadRoot(t, a, sess.ID)
 	// Root stays PENDING (live, renders a row); seed ordinary completion debt
 	// on ONE task child while the seed app is alive.
-	_, err = a.DB().ExecContext(ctx,
+	_, err = f.conn.ExecContext(ctx,
 		`UPDATE batch_nodes SET announced = 1, announce_message_id = 'debt-msg' WHERE node_id = ? AND root_id = ?`,
 		f.rootID, f.rootID)
 	require.NoError(t, err)
-	_, err = a.DB().ExecContext(ctx,
+	_, err = f.conn.ExecContext(ctx,
 		`UPDATE batch_nodes SET notice_selected = 1, notice_kind = 'task', notice_state = 'completed',
 		 notice_cause = '', notice_sequence = 1, notice_ordinal = 0, delivery = 'done', wake = 1
 		 WHERE node_id = ? AND parent_id = ?`, f.nodeA, f.rootID)
@@ -443,14 +435,17 @@ func TestSessionsJobsCmdRun_CompletionDebtNotAwaitingAnswer(t *testing.T) {
 // cancelling root annotates the status as batch live, prints the
 // held-termination verdict, and never falls back to "at rest"/idle.
 func TestSessionsWhyCmdRun_BatchCancellingRootHeld(t *testing.T) {
-	a, _, dataDir := isolatedCommandEnv(t, sessionsWhyCmd, "why-batch-data")
+	a, _, _ := isolatedCommandEnv(t, sessionsWhyCmd, "why-batch-data")
 	ctx := context.Background()
 
 	sess, err := a.Sessions.CreateWithID(ctx, "why-batch-sess", "why batch root")
 	require.NoError(t, err)
 	f := seedBatchReadRoot(t, a, sess.ID)
 	projectBatchRoot(t, f, "cancelling")
-
+	// Held child_question notice (delivery pending, wake=1), seeded into the
+	// tree holding the session while the app is alive.
+	require.NoError(t, session.NewSessionNoticeStore(f.conn).InsertSessionNotice(ctx, sess.ID,
+		session.NoticeKindChildQuestion, "SUB-AGENT QUESTION (session child): QUESTION: proceed?", true, f.toolCallID))
 	a.Shutdown()
 	out := runWhyCmd(t, sess.ID)
 	t.Logf("sessions why (flag on, cancelling):\n%s", out)
@@ -468,10 +463,6 @@ func TestSessionsWhyCmdRun_BatchCancellingRootHeld(t *testing.T) {
 
 	// A held child_question notice (delivery pending, wake=1: the R8 debt
 	// rows API sees it) must be named as awaiting an answer.
-	conn, err := cmdtest.DBConnectForTest(t, dataDir)
-	require.NoError(t, err)
-	require.NoError(t, session.NewSessionNoticeStore(conn).InsertSessionNotice(ctx, sess.ID,
-		session.NoticeKindChildQuestion, "SUB-AGENT QUESTION (session child): QUESTION: proceed?", true, f.toolCallID))
 	out = runWhyCmd(t, sess.ID)
 	require.Contains(t, out, "awaiting an answer", "the held question must be named")
 }
@@ -534,8 +525,7 @@ func TestSessionsShowCmdRun_BatchCounts(t *testing.T) {
 	f := seedBatchReadRoot(t, seed, sess.ID)
 	projectBatchRoot(t, f, "running")
 	seed.Shutdown()
-	conn, err := cmdtest.DBConnectForTest(t, dataDir)
-	require.NoError(t, err)
+	conn := routedConnForTest(t, dataDir, sess.ID)
 	var seededNodes int
 	require.NoError(t, conn.QueryRowContext(ctx, `SELECT count(*) FROM batch_nodes WHERE root_id = ?`, f.rootID).Scan(&seededNodes))
 	require.Equal(t, 3, seededNodes, "one root and two task rows were seeded")
@@ -558,4 +548,15 @@ func TestSessionsShowCmdRun_BatchCounts(t *testing.T) {
 	require.Equal(t, 2, item.BatchTasksRunning, "both tasks running")
 	require.Equal(t, "live", item.BatchStatus)
 	require.Equal(t, 1, item.BatchRoots)
+}
+
+// routedConnForTest opens the database holding sessionID the way a fresh
+// process would route it: the tree database under the default per_tree
+// layout, the shared store otherwise. Usable after the seed app shut down.
+func routedConnForTest(t *testing.T, dataDir, sessionID string) *sql.DB {
+	t.Helper()
+	conn, err := db.Connect(context.Background(), dataDir)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.ReleaseConn(conn)) })
+	return cmdtest.FreshOwnerDB(t, dataDir, conn, sessionID)
 }
