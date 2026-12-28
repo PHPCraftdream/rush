@@ -43,6 +43,17 @@ type batchNodeFixture struct {
 	wake, reacted               int64
 }
 
+// ownerDB is the writer of the database holding sessionID: its tree's, or the
+// shared one. The tree lease lasts until the test ends.
+func ownerDB(t *testing.T, application *App, sessionID string) *sql.DB {
+	t.Helper()
+	writer, release, err := session.NewBatchStore(application.DB()).Routed(application.Sessions).
+		OwnerWriter(context.Background(), sessionID, application.DB())
+	require.NoError(t, err)
+	t.Cleanup(release)
+	return writer
+}
+
 // insertBatchNode is the first schema assertion of every test using it: the
 // INSERT fails on any violated batch_nodes CHECK/FK.
 func insertBatchNode(t *testing.T, application *App, f batchNodeFixture) {
@@ -52,7 +63,7 @@ func insertBatchNode(t *testing.T, application *App, f batchNodeFixture) {
 	if f.delivery == "" {
 		f.delivery = "none"
 	}
-	_, err := application.DB().ExecContext(context.Background(), `
+	_, err := ownerDB(t, application, f.owner).ExecContext(context.Background(), `
 INSERT INTO batch_nodes (
 	node_id, root_id, owner_session_id, host_id, parent_id, ordinal, kind,
 	tool_call_id, input_hash, announced, announce_message_id, mode, task_kind,
