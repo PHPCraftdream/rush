@@ -16,6 +16,8 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
+
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
 
 	"github.com/PHPCraftdream/rush/internal/session"
@@ -43,6 +45,42 @@ type batchNodeFixture struct {
 	wake, reacted               int64
 }
 
+// ownerDB is the writer of the database holding sessionID: its tree's, or the
+// shared one. The tree lease lasts until the test ends.
+func ownerDB(t *testing.T, application *App, sessionID string) *sql.DB {
+	t.Helper()
+	writer, release, err := session.NewBatchStore(application.DB()).Routed(application.Sessions).
+		OwnerWriter(context.Background(), sessionID, application.DB())
+	require.NoError(t, err)
+	t.Cleanup(release)
+	return writer
+}
+
+// batchFixtureStore is the unrouted store of owner's database: Reserve and
+// Project leave that choice to the caller.
+func batchFixtureStore(t *testing.T, application *App, owner string) *session.BatchStore {
+	t.Helper()
+	return session.NewBatchStore(ownerDB(t, application, owner))
+}
+
+// reserveBatch reserves in the owner's database and indexes a tree root, as the
+// commit path does.
+func reserveBatch(t *testing.T, application *App, p session.BatchReservation) session.BatchReservationResult {
+	t.Helper()
+	ctx := context.Background()
+	res, err := batchFixtureStore(t, application, p.Owner).Reserve(ctx, p)
+	require.NoError(t, err)
+	// The single layout has no trees.
+	if routed, ok := application.Sessions.(interface{ Trees() *treestore.Store }); ok {
+		treeID, err := routed.Trees().ResidentTree(ctx, p.Owner)
+		require.NoError(t, err)
+		if treeID != "" {
+			require.NoError(t, routed.Trees().AddRoot(ctx, res.Snapshot.Root.RootID, treeID))
+		}
+	}
+	return res
+}
+
 // insertBatchNode is the first schema assertion of every test using it: the
 // INSERT fails on any violated batch_nodes CHECK/FK.
 func insertBatchNode(t *testing.T, application *App, f batchNodeFixture) {
@@ -52,7 +90,7 @@ func insertBatchNode(t *testing.T, application *App, f batchNodeFixture) {
 	if f.delivery == "" {
 		f.delivery = "none"
 	}
-	_, err := application.DB().ExecContext(context.Background(), `
+	_, err := ownerDB(t, application, f.owner).ExecContext(context.Background(), `
 INSERT INTO batch_nodes (
 	node_id, root_id, owner_session_id, host_id, parent_id, ordinal, kind,
 	tool_call_id, input_hash, announced, announce_message_id, mode, task_kind,
@@ -181,10 +219,11 @@ func TestQuotaFinishedWork_BatchNodes(t *testing.T) {
 	})
 	ctx := context.Background()
 	parent, child := "batch-quota-parent", "batch-quota-child"
-	for _, id := range []string{parent, child} {
-		_, err := h.app.Sessions.CreateWithID(ctx, id, id)
-		require.NoError(t, err)
-	}
+	_, err := h.app.Sessions.CreateWithID(ctx, parent, parent)
+	require.NoError(t, err)
+	childSession, err := h.app.Sessions.CreateTaskSession(ctx, "call-one", parent, "batch-quota-child")
+	require.NoError(t, err)
+	child = childSession.ID
 	// root-one: terminal AND announced, delegating to the child session.
 	rootOne := testBatchRoot(parent, "root-one", "call-one", "completed", 1)
 	rootOne.childSessionID = nullString(child)

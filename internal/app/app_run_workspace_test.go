@@ -363,7 +363,7 @@ func TestRunNonInteractive_ForeignSessionIsRefusedEndToEnd(t *testing.T) {
 	// Re-bind the harness's own session to another checkout: the row now
 	// belongs somewhere this process is not.
 	foreignRoot := wsGitRepo(t)
-	_, err := application.DB().ExecContext(ctx,
+	_, err := ownerDB(t, application, sessionID).ExecContext(ctx,
 		`UPDATE sessions SET workspace_root = ?, git_branch = 'other-branch' WHERE id = ?`,
 		foreignRoot, sessionID)
 	require.NoError(t, err)

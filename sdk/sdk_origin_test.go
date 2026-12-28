@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -128,6 +129,7 @@ func assertSDKOrigin(t *testing.T, workDir, sessionID string) {
 	conn, err := db.Connect(context.Background(), dataDir)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Release(dataDir) })
+	conn = cmdtest.FreshOwnerDB(t, dataDir, conn, sessionID)
 	q := db.New(conn)
 	sessions := session.NewService(q, conn)
 	sess, err := sessions.Get(context.Background(), sessionID)
@@ -157,6 +159,7 @@ func assertPersistedOrigin(t *testing.T, workDir, sessionID string, wantOrigin m
 	conn, err := db.Connect(context.Background(), dataDir)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Release(dataDir) })
+	conn = cmdtest.FreshOwnerDB(t, dataDir, conn, sessionID)
 	q := db.New(conn)
 
 	msgs, err := message.NewService(q).List(context.Background(), sessionID)

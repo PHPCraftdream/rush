@@ -20,13 +20,16 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
+	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch/logic"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	runq "github.com/PHPCraftdream/rush/internal/session/run/sessionrun"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/stretchr/testify/require"
 )
 
@@ -171,7 +174,7 @@ func TestAppBatchSubmitRunCommandParallelAndSequential(t *testing.T) {
 			require.Equal(t, string(jobbatch.StateCompleted), snapshot.State)
 			nodes, outputs, statuses, err := a.BatchResult(ctx, sess.ID, root)
 			require.NoError(t, err)
-			outcomes := batchCLINodeOutcomes(t, a, root)
+			outcomes := batchCLINodeOutcomes(t, a, sess.ID, root)
 			require.Len(t, outcomes, 3)
 			require.Equal(t, string(jobbatch.StateCompleted), outcomes[1].state)
 			require.Equal(t, string(jobbatch.StateCompleted), outcomes[2].state)
@@ -377,9 +380,9 @@ type batchCLIOutcome struct {
 	id, state, code, summary, envelope string
 }
 
-func batchCLINodeOutcomes(t *testing.T, a *App, root string) []batchCLIOutcome {
+func batchCLINodeOutcomes(t *testing.T, a *App, owner, root string) []batchCLIOutcome {
 	t.Helper()
-	rows, err := a.DB().QueryContext(context.Background(), `SELECT node_id, state, COALESCE(outcome_code, ''), COALESCE(outcome_summary, ''), COALESCE(response_envelope, '') FROM batch_nodes WHERE root_id = ? ORDER BY node_id`, root)
+	rows, err := ownerDB(t, a, owner).QueryContext(context.Background(), `SELECT node_id, state, COALESCE(outcome_code, ''), COALESCE(outcome_summary, ''), COALESCE(response_envelope, '') FROM batch_nodes WHERE root_id = ? ORDER BY node_id`, root)
 	require.NoError(t, err)
 	defer rows.Close()
 	var outcomes []batchCLIOutcome
@@ -547,13 +550,14 @@ func c3bScopeKey(t *testing.T, dataDir string) string {
 // c3bCountRows counts the rows a refused submit must never write.
 func c3bCountRows(t *testing.T, a *App, owner string) (nodes, profiles, modes, depth int) {
 	t.Helper()
-	require.NoError(t, a.DB().QueryRowContext(context.Background(),
+	writer := ownerDB(t, a, owner)
+	require.NoError(t, writer.QueryRowContext(context.Background(),
 		`SELECT count(*) FROM batch_nodes`).Scan(&nodes))
-	require.NoError(t, a.DB().QueryRowContext(context.Background(),
+	require.NoError(t, writer.QueryRowContext(context.Background(),
 		`SELECT count(*) FROM batch_local_question_profiles`).Scan(&profiles))
-	require.NoError(t, a.DB().QueryRowContext(context.Background(),
+	require.NoError(t, writer.QueryRowContext(context.Background(),
 		`SELECT count(*) FROM batch_resume_roots`).Scan(&modes))
-	require.NoError(t, a.DB().QueryRowContext(context.Background(),
+	require.NoError(t, writer.QueryRowContext(context.Background(),
 		`SELECT count(*) FROM session_agent_depth WHERE session_id = ?`, owner).Scan(&depth))
 	return nodes, profiles, modes, depth
 }
@@ -591,7 +595,7 @@ func TestAppBatchSubmitDurableCapable(t *testing.T) {
 	require.Len(t, outputs, 1)
 	require.Len(t, statuses, 1)
 	require.Contains(t, outputs[root+".1"], label)
-	q := db.New(a.DB())
+	q := db.New(ownerDB(t, a, sess.ID))
 	profile, found, err := resume.ReadRootProfileTx(ctx, q, root)
 	require.NoError(t, err)
 	require.True(t, found, "the stamped durable submit records the root profile")
@@ -630,11 +634,16 @@ func TestAppBatchSubmitDurableCapable(t *testing.T) {
 	reopened, err := db.Connect(ctx, a.dataDir)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, db.ReleaseConn(reopened)) }()
-	profile2, found2, err := resume.ReadRootProfileTx(ctx, db.New(reopened), root)
+	trees := treestore.OpenForLayout(ctx, a.dataDir, "")
+	defer func() { require.NoError(t, trees.Close()) }()
+	again, release, err := session.NewBatchStore(reopened).Routed(routed.Trees{Store: trees}).RootWriter(ctx, root, reopened)
+	require.NoError(t, err)
+	defer release()
+	profile2, found2, err := resume.ReadRootProfileTx(ctx, db.New(again), root)
 	require.NoError(t, err)
 	require.True(t, found2)
 	require.Equal(t, profile, profile2)
-	mode2, err := resume.ReadRootMode(ctx, reopened, root)
+	mode2, err := resume.ReadRootMode(ctx, again, root)
 	require.NoError(t, err)
 	require.Equal(t, resume.ModeResumable, mode2)
 }
@@ -744,9 +753,9 @@ func TestAppBatchSubmitRefUnattendedControls(t *testing.T) {
 	snapshot, err := a.BatchWait(ctx, sess.ID, root)
 	require.NoError(t, err)
 	require.Equal(t, string(jobbatch.StateCompleted), snapshot.State)
-	q := db.New(a.DB())
+	q := db.New(ownerDB(t, a, sess.ID))
 	var modeRows int
-	require.NoError(t, a.DB().QueryRowContext(ctx,
+	require.NoError(t, ownerDB(t, a, sess.ID).QueryRowContext(ctx,
 		`SELECT count(*) FROM batch_resume_roots WHERE root_id = ?`, root).Scan(&modeRows))
 	require.Zero(t, modeRows, "the unattended path records no resumable mode row")
 	_, found, err := resume.ReadRootProfileTx(ctx, q, root)
@@ -811,13 +820,13 @@ func TestAddCannotUpgradeRootPolicy(t *testing.T) {
 	}
 	leaf := func(root string) string {
 		var payload string
-		require.NoError(t, a.DB().QueryRowContext(ctx,
+		require.NoError(t, ownerDB(t, a, sessID).QueryRowContext(ctx,
 			`SELECT task_payload FROM batch_nodes WHERE node_id=?`, root+".2").Scan(&payload))
 		return payload
 	}
 	nodes := func(root string) int {
 		var n int
-		require.NoError(t, a.DB().QueryRowContext(ctx,
+		require.NoError(t, ownerDB(t, a, sessID).QueryRowContext(ctx,
 			`SELECT count(*) FROM batch_nodes WHERE root_id=?`, root).Scan(&n))
 		return n
 	}
@@ -834,7 +843,7 @@ func TestAddCannotUpgradeRootPolicy(t *testing.T) {
 	})
 	t.Run("durable_matching_profile_inherits_route_true", func(t *testing.T) {
 		root := rootFor("durable-b", true)
-		q := db.New(a.DB())
+		q := db.New(ownerDB(t, a, sess.ID))
 		beforeProfile, found, err := resume.ReadRootProfileTx(ctx, q, root)
 		require.NoError(t, err)
 		require.True(t, found)
@@ -853,12 +862,12 @@ func TestAddCannotUpgradeRootPolicy(t *testing.T) {
 		t.Run("refused_"+m.name, func(t *testing.T) {
 			root := rootFor("durable-"+m.name, true)
 			before := nodes(root)
-			_, err := a.DB().ExecContext(ctx, `PRAGMA ignore_check_constraints=ON`)
+			_, err := ownerDB(t, a, sessID).ExecContext(ctx, `PRAGMA ignore_check_constraints=ON`)
 			require.NoError(t, err)
-			_, err = a.DB().ExecContext(ctx,
+			_, err = ownerDB(t, a, sessID).ExecContext(ctx,
 				`UPDATE batch_local_question_profiles SET `+m.column+`='deadbeef' WHERE root_id=?`, root)
 			require.NoError(t, err)
-			_, err = a.DB().ExecContext(ctx, `PRAGMA ignore_check_constraints=OFF`)
+			_, err = ownerDB(t, a, sessID).ExecContext(ctx, `PRAGMA ignore_check_constraints=OFF`)
 			require.NoError(t, err)
 			addErr := a.BatchAdd(ctx, root, root, []jobbatch.Spec{addEchoItem(t, "refused")})
 			var refusal *resume.AddRouteRefusal

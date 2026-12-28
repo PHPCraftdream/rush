@@ -67,10 +67,156 @@ import (
 	server "github.com/PHPCraftdream/rush/internal/serve/server/server"
 	wire "github.com/PHPCraftdream/rush/internal/serve/server/wire"
 	"github.com/PHPCraftdream/rush/internal/session/run/queueplan"
+	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/stretchr/testify/require"
 )
+
+func TestQueuePerTreeExecution(t *testing.T) {
+	var bodies queueExecBodyLog
+	f, calls := newQueueExecutionWireFixtureLayout(t, "per_tree", func(calls *atomic.Int32) http.HandlerFunc {
+		return queueExecProvider(calls, &bodies)
+	})
+	conn := dialQueueWire(t, f, f.token(t, "pt", []string{"read", "run", "admin"}, "auto", config.APITokenBinding{}))
+	negotiateAndEnqueue(t, f, conn, "op-pt", "per-tree queued hello")
+	execID := waitPerTreeSettled(t, f, "done")
+	require.Equal(t, int32(1), calls.Load())
+	h := perTreeDB(t, f, true)
+	var id string
+	require.NoError(t, h.QueryRowContext(t.Context(), `SELECT id FROM messages WHERE session_id = ? AND role = 'user'`, f.sessionID).Scan(&id))
+	require.Equal(t, queueplan.WebUserMessageID(execID), id)
+	require.Len(t, bodies.containing("per-tree queued hello"), 1)
+	requireNoSharedSessionData(t, f, f.sessionID)
+}
+
+// A session created before the switch stays in the shared store and is still
+// served by an app whose new sessions get their own trees.
+//
+// MUTATION: WebQueueSessions reading only the trees leaves the item pending.
+func TestQueueServesASharedSessionBesideTrees(t *testing.T) {
+	var bodies queueExecBodyLog
+	f, calls := newQueueExecutionWireFixtureLayout(t, "per_tree", func(calls *atomic.Int32) http.HandlerFunc {
+		return queueExecProvider(calls, &bodies)
+	})
+	require.ErrorIs(t, routed.RequireShared(t.Context(), f.app.Sessions, f.sessionID), treestore.ErrNotRouted,
+		"precondition: new sessions live in trees")
+	old, err := coresession.NewService(db.New(f.app.DB()), f.app.DB()).Create(t.Context(), "before the switch")
+	require.NoError(t, err)
+	require.NoError(t, routed.RequireShared(t.Context(), f.app.Sessions, old.ID), "precondition: a shared session")
+	f.sessionID = old.ID
+
+	conn := dialQueueWire(t, f, f.token(t, "old", []string{"read", "run", "admin"}, "auto", config.APITokenBinding{}))
+	negotiateAndEnqueue(t, f, conn, "op-old", "old session queued hello")
+	waitPerTreeSettled(t, f, "done")
+	require.Equal(t, int32(1), calls.Load())
+	require.Len(t, bodies.containing("old session queued hello"), 1)
+}
+
+func TestQueuePerTreeKillPreMarkerReconciles(t *testing.T) {
+	prov := newQueueRestartProvider(false)
+	srv := httptest.NewServer(prov.handler())
+	t.Cleanup(srv.Close)
+	t.Cleanup(prov.releaseNow)
+	dataDir := queueRestartWorkspaceLayout(t, srv.URL, "per_tree")
+	cmd := startQueueKillHelper(t, "pre", dataDir, srv.URL, "per_tree")
+	reader := waitPerTreeKillReader(t, dataDir)
+	deadline := time.Now().Add(30 * time.Second)
+	var obs queueKillObs
+	for {
+		var ok bool
+		obs, ok = queueKillObserve(t, reader)
+		if ok && obs.state == "leased" && pumpLeaseLive(obs) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("per-tree executor did not reach pre-marker lease: %+v", obs)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	oldExecID := obs.execID
+	require.Zero(t, prov.count())
+	require.NoError(t, cmd.Process.Kill())
+	_, _ = cmd.Process.Wait()
+	prov.releaseNow()
+	restart := newQueueExecutionRestartFixtureLayout(t, dataDir, srv.URL, nil, "per_tree")
+	queueKillWaitLeaseDead(t, reader, oldExecID, 60*time.Second)
+	settled := queueKillWaitSettled(t, reader, obs.sessionID, "done", 90*time.Second)
+	require.Equal(t, int32(1), prov.count())
+	queueKillAssertSingleExecution(t, reader, obs.sessionID, settled.execID, oldExecID, 1, 1)
+	requireNoSharedSessionData(t, restart, obs.sessionID)
+	// Reopened listener snapshot must target the session observed in the
+	// surviving tree DB, not the restart fixture's newly-created session.
+	conn := dialQueueWire(t, restart, restart.token(t, "pt-restart", []string{"read", "run", "admin"}, "auto", config.APITokenBinding{}))
+	sendFrame(t, conn, "pt-snap", wire.CmdQueueSnapshot, map[string]any{"sessionID": obs.sessionID, "queueProtocol": 1})
+	var state queueStatePayload
+	payloadOf(t, waitFor(t, conn, "pt-snap", wire.EventQueueState), &state)
+	require.Len(t, state.DoneItems, 1)
+	require.Equal(t, "done", state.DoneItems[0].State)
+}
+
+func waitPerTreeSettled(t *testing.T, f *queueWireFixture, want string) string {
+	t.Helper()
+	h := perTreeDB(t, f, true)
+	deadline := time.Now().Add(45 * time.Second)
+	for {
+		var users, settled, pumps int
+		var id string
+		require.NoError(t, h.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM messages WHERE session_id = ? AND role = 'user'`, f.sessionID).Scan(&users))
+		require.NoError(t, h.QueryRowContext(t.Context(), `SELECT COUNT(*), COALESCE(MAX(execution_id), '') FROM web_queue_items WHERE session_id = ? AND state = ? AND execution_outcome = ?`, f.sessionID, want, want).Scan(&settled, &id))
+		require.NoError(t, h.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM session_run_queue WHERE session_id = ?`, f.sessionID).Scan(&pumps))
+		if users == 1 && settled == 1 && id != "" && (want != "done" || pumps == 0) {
+			return id
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("per-tree queue did not settle: users=%d settled=%d pumps=%d", users, settled, pumps)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// perTreeDB is the database holding the session, whatever the layout.
+func perTreeDB(t *testing.T, f *queueWireFixture, read bool) *sql.DB {
+	t.Helper()
+	h, release, err := f.app.BatchOwnerDB(t.Context(), f.sessionID, read)
+	require.NoError(t, err)
+	t.Cleanup(release)
+	return h
+}
+
+func requireNoSharedSessionData(t *testing.T, f *queueWireFixture, sessionID string) {
+	t.Helper()
+	var sessions int
+	require.NoError(t, f.app.DB().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM sessions WHERE id = ?`, sessionID).Scan(&sessions))
+	require.Zero(t, sessions, "sessions")
+	for _, table := range []string{"messages", "web_queue_items", "web_queue_ops", "web_queue_blobs", "session_run_queue"} {
+		var count int
+		require.NoError(t, f.app.DB().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM `+table+` WHERE session_id = ?`, sessionID).Scan(&count), table)
+		require.Zero(t, count, table)
+	}
+}
+
+func waitPerTreeKillReader(t *testing.T, dataDir string) *sql.DB {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		matches, err := filepath.Glob(filepath.Join(dataDir, "trees", "*", "tree.db"))
+		require.NoError(t, err)
+		if len(matches) == 1 {
+			reader, err := migrater.OpenReadDB(matches[0])
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = reader.Close() })
+			return reader
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("per-tree helper database not found (trees=%d)", len(matches))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
 
 // queueKillHelperModeEnv gates the re-entered helper process; empty in a
 // normal test run so the helper test skips everywhere except under the
@@ -173,6 +319,10 @@ func (p *queueRestartProvider) handler() http.HandlerFunc {
 // (config.Init -> Options.DataDirectory) so its durable polling reads the
 // helper's writes. Returns the resolved data dir.
 func queueRestartWorkspace(t *testing.T, providerURL string) string {
+	return queueRestartWorkspaceLayout(t, providerURL, "")
+}
+
+func queueRestartWorkspaceLayout(t *testing.T, providerURL, layout string) string {
 	t.Helper()
 	isolate := t.TempDir()
 	t.Setenv("XDG_DATA_HOME", isolate)
@@ -192,7 +342,7 @@ func queueRestartWorkspace(t *testing.T, providerURL string) string {
 	t.Cleanup(func() { cliprovider.AvailableFunc = origAvailable })
 
 	workspace := t.TempDir()
-	workspaceCfg, err := json.Marshal(map[string]any{
+	workspaceCfg := map[string]any{
 		"models": map[string]any{
 			"smart": map[string]any{"provider": "openaicompat", "model": "probe"},
 			"fast":  map[string]any{"provider": "openaicompat", "model": "probe"},
@@ -201,9 +351,13 @@ func queueRestartWorkspace(t *testing.T, providerURL string) string {
 			"type": openaicompat.Name, "base_url": providerURL, "api_key": "probe",
 			"models": []catwalk.Model{{ID: "probe", Name: "probe", ContextWindow: 200000, DefaultMaxTokens: 1000}},
 		}},
-	})
+	}
+	if layout != "" {
+		workspaceCfg["options"] = map[string]any{"store": map[string]any{"layout": layout}}
+	}
+	encodedCfg, err := json.Marshal(workspaceCfg)
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(workspace, "rush.json"), workspaceCfg, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(workspace, "rush.json"), encodedCfg, 0o600))
 	cfg, err := config.Init(workspace, workspace, false)
 	require.NoError(t, err)
 	return cfg.Config().Options.DataDirectory
@@ -215,6 +369,10 @@ func queueRestartWorkspace(t *testing.T, providerURL string) string {
 // non-empty points the app at an already-running provider fake (the
 // parent's gated server) instead of standing one up.
 func newQueueExecutionRestartFixture(t *testing.T, workspace, providerURL string, provider http.HandlerFunc) *queueWireFixture {
+	return newQueueExecutionRestartFixtureLayout(t, workspace, providerURL, provider, "")
+}
+
+func newQueueExecutionRestartFixtureLayout(t *testing.T, workspace, providerURL string, provider http.HandlerFunc, layout string) *queueWireFixture {
 	t.Helper()
 	dataDir := workspace
 	var provURL string
@@ -225,6 +383,9 @@ func newQueueExecutionRestartFixture(t *testing.T, workspace, providerURL string
 	} else {
 		provURL = providerURL
 	}
+	if layout == "" {
+		layout = "single"
+	}
 	workspaceCfg, err := json.Marshal(map[string]any{
 		"models": map[string]any{
 			"smart": map[string]any{"provider": "openaicompat", "model": "probe"},
@@ -234,12 +395,16 @@ func newQueueExecutionRestartFixture(t *testing.T, workspace, providerURL string
 			"type": openaicompat.Name, "base_url": provURL, "api_key": "probe",
 			"models": []catwalk.Model{{ID: "probe", Name: "probe", ContextWindow: 200000, DefaultMaxTokens: 1000}},
 		}},
+		"options": map[string]any{"store": map[string]any{"layout": layout}},
 	})
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "rush.json"), workspaceCfg, 0o600))
 	cfg, err := config.Init(dataDir, dataDir, false)
 	require.NoError(t, err)
 	require.Contains(t, cfg.Config().Providers.Copy(), "openaicompat")
+	if layout != "" {
+		cfg.Config().Options.Store.Layout = layout
+	}
 	cfg.SetupAgents()
 	resolvedDataDir := cfg.Config().Options.DataDirectory
 	require.NoError(t, os.MkdirAll(resolvedDataDir, 0o700))
@@ -321,8 +486,9 @@ func TestQueueWebExecutionKillHelper(t *testing.T) {
 		// Hold the executor between its pump lease and the marker.
 		t.Cleanup(queueplan.SetBeforeMarkerSeamForTest(func() { select {} }))
 	}
-	f := newQueueExecutionRestartFixture(t,
-		os.Getenv("RUSH_WQ_WORKSPACE"), os.Getenv("RUSH_WQ_PROVIDER_URL"), nil)
+	f := newQueueExecutionRestartFixtureLayout(t,
+		os.Getenv("RUSH_WQ_WORKSPACE"), os.Getenv("RUSH_WQ_PROVIDER_URL"), nil,
+		os.Getenv("RUSH_WQ_STORE_LAYOUT"))
 	tok := f.token(t, "kill-helper", []string{"read", "run", "admin"}, "auto", config.APITokenBinding{})
 	conn := dialQueueWire(t, f, tok)
 	negotiateAndEnqueue(t, f, conn, "op-kill-helper", "subprocess kill probe")
@@ -334,13 +500,18 @@ func TestQueueWebExecutionKillHelper(t *testing.T) {
 
 // startQueueKillHelper launches the re-entered test binary as the executor
 // subprocess over the shared workspace and registers its kill.
-func startQueueKillHelper(t *testing.T, mode, workspace, providerURL string) *exec.Cmd {
+func startQueueKillHelper(t *testing.T, mode, workspace, providerURL string, layout ...string) *exec.Cmd {
 	t.Helper()
+	storeLayout := "single"
+	if len(layout) > 0 {
+		storeLayout = layout[0]
+	}
 	cmd := platform.Command(context.Background(), os.Args[0], "-test.run", "^TestQueueWebExecutionKillHelper$", "-test.v")
 	cmd.Env = append(os.Environ(),
 		queueKillHelperModeEnv+"="+mode,
 		"RUSH_WQ_WORKSPACE="+workspace,
 		"RUSH_WQ_PROVIDER_URL="+providerURL,
+		"RUSH_WQ_STORE_LAYOUT="+storeLayout,
 	)
 	var out syncBuffer
 	cmd.Stdout = &out

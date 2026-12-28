@@ -1,8 +1,7 @@
 // Package treestore is the router of the per-tree store layout: the registry of
 // session trees, the session-to-tree index and a bounded pool of tree database
-// handles. Session and query data stay in the shared store until step R3 of
-// docs/plans/2026-11-15-per-tree-store-plan.md, so the registry is a rebuildable
-// catalogue and never a source of truth.
+// handles. A tree's residency says whether its session data is in its own
+// database or in the shared store.
 package treestore
 
 import (
@@ -12,13 +11,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/kit/fs/filelock"
 	"github.com/PHPCraftdream/rush/internal/store/db/dbconn"
+	"github.com/google/uuid"
 )
 
 // DefaultMaxOpen bounds the tree databases held open at once.
@@ -45,32 +45,20 @@ type Store struct {
 	closed  bool
 	turn    string // last tree ReadTreesInTurn reached
 
-	unhook func() // drops the release hook
-	onWait func() // test seam: Open is about to wait
+	writerID   string             // names this Store in tree_dirty
+	writerLock *filelock.FileLock // held from the first mark until Close
+	summarizer SummaryFunc        // nil: marks are never removed
+	repairTurn string             // last tree RepairSummaries reached
 
-	// Set only under SwitchEnv.
+	unhook func()              // drops the release hook
+	onWait func()              // test seam: Open is about to wait
+	onOpen func(treeID string) // test seam: Open returns a lease
+
+	// Set by OpenForLayout and OpenReadOnly; a bare New store only indexes.
 	reserve     bool
 	sharedRoots bool // the layout is not per_tree: new roots join no tree
 	unavailable error
 	readOnly    bool // OpenReadOnly: nothing is created or migrated
-}
-
-// OpenForLayout returns the router for per_tree and nil for any other layout.
-// An unusable registry also yields nil: it must not stop the process while the
-// shared store holds all the data. SwitchEnv replaces these rules.
-func OpenForLayout(ctx context.Context, dataDir, layout string) *Store {
-	if os.Getenv(SwitchEnv) == "1" {
-		return openByState(ctx, dataDir, layout)
-	}
-	if layout != "per_tree" {
-		return nil
-	}
-	s, err := New(ctx, dataDir, DefaultMaxOpen)
-	if err != nil {
-		slog.Warn("Per-tree registry is unavailable, sessions stay unindexed", "error", err)
-		return nil
-	}
-	return s
 }
 
 // New opens <dataDir>/trees and its registry.
@@ -89,7 +77,7 @@ func New(ctx context.Context, dataDir string, maxOpen int) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{dir: dir, registry: registry, maxOpen: maxOpen, entries: make(map[string]*entry)}
+	s := &Store{dir: dir, registry: registry, maxOpen: maxOpen, entries: make(map[string]*entry), writerID: uuid.NewString()}
 	s.unhook = dbconn.OnClose(dataDir, s.forceClose)
 	return s, nil
 }
@@ -175,6 +163,10 @@ func (s *Store) register(ctx context.Context, rootID string, resident bool, befo
 		if _, err := tx.ExecContext(ctx, `UPDATE trees SET residency = ? WHERE tree_id = ?`, ResidencyTree, rootID); err != nil {
 			return err
 		}
+	}
+	// A summary left from an earlier tree of this id is stale.
+	if err := dropSummaries(ctx, tx, rootID); err != nil {
+		return err
 	}
 	// The caller has just inserted the session, so an older entry is stale.
 	if _, err := tx.ExecContext(ctx, `INSERT INTO session_index(session_id, tree_id) VALUES(?, ?) ON CONFLICT(session_id) DO UPDATE SET tree_id = excluded.tree_id`,

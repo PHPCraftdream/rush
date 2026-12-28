@@ -61,8 +61,14 @@ func e3GrantCoderInjectAgent(t *testing.T, application *App) {
 // running "command" task node under the batch runtime). Every failure
 // returns so a caller goroutine can deliver the outcome.
 func e3CompleteOwnJobErr(ctx context.Context, application *App, owner, toolCallID, summary string) error {
+	writer, release, err := session.NewBatchStore(application.DB()).Routed(application.Sessions).
+		OwnerWriter(ctx, owner, application.DB())
+	if err != nil {
+		return fmt.Errorf("e3 own job owner DB: %w", err)
+	}
+	defer release()
 	var rootID string
-	err := application.DB().QueryRowContext(ctx,
+	err = writer.QueryRowContext(ctx,
 		`SELECT node_id FROM batch_nodes
 		 WHERE owner_session_id = ? AND tool_call_id = ? AND node_id = root_id
 		 ORDER BY rowid DESC LIMIT 1`,
@@ -80,7 +86,7 @@ func e3CompleteOwnJobErr(ctx context.Context, application *App, owner, toolCallI
 
 func e3BatchNoticeDeliveries(t *testing.T, application *App, owner string) []string {
 	t.Helper()
-	rows, err := application.DB().QueryContext(context.Background(),
+	rows, err := ownerDB(t, application, owner).QueryContext(context.Background(),
 		`SELECT delivery FROM batch_nodes
 		 WHERE owner_session_id = ? AND state = 'completed' AND notice_selected = 1
 		 ORDER BY rowid`, owner)
@@ -108,8 +114,7 @@ func e3BatchNoticeDeliveries(t *testing.T, application *App, owner string) []str
 func e3ReserveDelegationWithToken(t *testing.T, application *App, owner, toolCallID, childID string) (root, node string) {
 	t.Helper()
 	ctx := context.Background()
-	store := session.NewBatchStore(application.DB())
-	res, err := store.Reserve(ctx, session.BatchReservation{
+	res := reserveBatch(t, application, session.BatchReservation{
 		Owner: owner, Host: f6HostID(t, application), RunnerID: f6BatchRunner, ToolCallID: toolCallID,
 		InputHash: "e3-hash-" + toolCallID, Sequence: 1,
 		Root: session.BatchReservationNode{Values: db.ReserveBatchNodeParams{
@@ -120,9 +125,8 @@ func e3ReserveDelegationWithToken(t *testing.T, application *App, owner, toolCal
 			State:          "running", ControlState: "none", Token: 1,
 		}}}},
 	})
-	require.NoError(t, err)
 	root, node = res.Snapshot.Root.RootID, res.Snapshot.Nodes[1].NodeID
-	start, err := store.BatchAnnounceStarted(ctx, application.Messages, owner, root,
+	start, err := session.NewBatchStore(application.DB()).Routed(application.Sessions).BatchAnnounceStarted(ctx, application.Messages, owner, root,
 		message.CreateMessageParams{
 			Role:  message.User,
 			Parts: []message.ContentPart{message.TextContent{Text: "e3 fixture delegation started"}},
@@ -146,13 +150,13 @@ func e3PublishHeldQuestion(t *testing.T, ctx context.Context, application *App, 
 	t.Helper()
 	_, node := f6FindDelegationNodes(t, application, owner, toolCallID)
 	var token int64
-	require.NoError(t, application.DB().QueryRowContext(ctx,
+	require.NoError(t, ownerDB(t, application, owner).QueryRowContext(ctx,
 		`SELECT token FROM batch_nodes WHERE node_id = ?`, node).Scan(&token))
 	require.Greater(t, token, int64(0),
 		"the seeded node must carry a positive incarnation token (e3ReserveDelegationWithToken)")
 	marker := fmt.Sprintf("[batch-question node=%s token=%d sequence=1 depth=1 child=%s]\n", node, token, childSessionID)
 	text := marker + "SUB-AGENT QUESTION: " + question + "\nAnswer with inject_agent for this existing batch node; do not resume the delegation as a new generation."
-	require.NoError(t, session.NewBatchStore(application.DB()).BatchPublishQuestion(ctx, owner, node, token, marker, text))
+	require.NoError(t, session.NewBatchStore(ownerDB(t, application, owner)).BatchPublishQuestion(ctx, owner, node, token, marker, text))
 }
 
 // e3BatchJobIdentityPresent requires exactly one completed batch ROOT row for
@@ -167,14 +171,14 @@ func e3BatchJobIdentityPresent(t *testing.T, application *App, owner, toolCallID
 	t.Helper()
 	ctx := context.Background()
 	var count int
-	require.NoError(t, application.DB().QueryRowContext(ctx,
+	require.NoError(t, ownerDB(t, application, owner).QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM batch_nodes
 		 WHERE owner_session_id = ? AND tool_call_id = ? AND node_id = root_id AND state = 'completed'`,
 		owner, toolCallID).Scan(&count),
 		"completed batch root for tool call %s", toolCallID)
 	require.Equal(t, 1, count, "exactly one completed batch root for tool call %s", toolCallID)
 	var rootID, taskSummary string
-	require.NoError(t, application.DB().QueryRowContext(ctx,
+	require.NoError(t, ownerDB(t, application, owner).QueryRowContext(ctx,
 		`SELECT root.node_id, task.outcome_summary
 		 FROM batch_nodes AS root
 		 JOIN batch_nodes AS task ON task.root_id = root.node_id AND task.kind = 'task' AND task.state = 'completed'

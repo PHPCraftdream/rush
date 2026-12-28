@@ -144,6 +144,7 @@ func TestSessionsListCmdRun_LiveRunDriverIsRunningNotDone(t *testing.T) {
 	cmdtest.AddFinishedAssistant(t, a.Messages, parent.ID, message.FinishReasonEndTurn)
 
 	driverHost := sessionhosts.NewHostStore(a.DB(), dataDir, os.Getpid(), "list-run-driver-fixture")
+	driverHost.RouteSessions(session.NewBatchStore(a.DB()).Routed(a.Sessions).TreeWriter)
 	driverHostID, err := driverHost.EnsureHost(ctx)
 	require.NoError(t, err)
 	require.NoError(t, driverHost.ClaimSessionDriver(ctx, parent.ID))
@@ -170,7 +171,8 @@ func TestSessionsListCmdRun_LiveRunDriverIsRunningNotDone(t *testing.T) {
 	freshConn, err := db.Connect(ctx, dataDir)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Release(dataDir) })
-	_, err = freshConn.ExecContext(ctx, `DELETE FROM session_drivers WHERE session_id = ?`, parent.ID)
+	ownerDB := cmdtest.FreshOwnerDB(t, dataDir, freshConn, parent.ID)
+	_, err = ownerDB.ExecContext(ctx, `DELETE FROM session_drivers WHERE session_id = ?`, parent.ID)
 	require.NoError(t, err)
 	phase2 := rowFor(runList())
 	require.NotContains(t, phase2, "running")

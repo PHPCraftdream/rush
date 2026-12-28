@@ -11,6 +11,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/PHPCraftdream/rush/internal/store/treestore"
@@ -311,7 +312,15 @@ func TestSessionsKillFreeTurnLockPreservesLiveBatchQueue(t *testing.T) {
 				conn, err := db.Connect(ctx, dataDir)
 				require.NoError(t, err)
 				defer func() { require.NoError(t, db.ReleaseConn(conn)) }()
-				sessions := coresession.NewService(db.New(conn), conn)
+				// The queued work was seeded through the routed service, so it
+				// lives in the session's per_tree database: verify through the
+				// tree handles, not the shared conn.
+				trees := treestore.OpenForLayout(ctx, dataDir, "per_tree")
+				t.Cleanup(func() { _ = trees.Close() })
+				write, read, release, err := routed.SessionHandles(ctx, routed.Trees{Store: trees}, sess.ID, conn, conn)
+				require.NoError(t, err)
+				defer release()
+				sessions := coresession.NewService(db.New(read), write)
 				pending, err := sessions.PeekInterruptInject(ctx, sess.ID)
 				require.NoError(t, err)
 				queued, err := sessions.HasOutstandingRunQueueEntriesForSession(ctx, sess.ID)
@@ -324,7 +333,7 @@ func TestSessionsKillFreeTurnLockPreservesLiveBatchQueue(t *testing.T) {
 				} else {
 					require.Nil(t, pending)
 				}
-				messages := message.NewService(db.New(conn))
+				messages := message.NewService(db.New(read))
 				for _, id := range []string{mergeID, interruptID} {
 					_, err := messages.Get(ctx, sess.ID, id)
 					require.NoError(t, err, "kill is not delete-history")

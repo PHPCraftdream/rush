@@ -471,11 +471,12 @@ func TestWSFrameRerunDriverGuard_TwoPhases(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			// Cannot use t.Parallel(): newAttachmentsTestApp calls t.Setenv.
 			workingDir := t.TempDir()
+			layout := "single"
 			if tc.perTree {
-				require.NoError(t, os.WriteFile(filepath.Join(workingDir, "rush.json"),
-					[]byte(`{"options":{"store":{"layout":"per_tree"}}}`), 0o600))
-				t.Setenv(treestore.SwitchEnv, "1")
+				layout = "per_tree"
 			}
+			require.NoError(t, os.WriteFile(filepath.Join(workingDir, "rush.json"),
+				[]byte(`{"options":{"store":{"layout":"`+layout+`"}}}`), 0o600))
 			a := newAttachmentsTestApp(t, workingDir, t.TempDir())
 			ctx := t.Context()
 

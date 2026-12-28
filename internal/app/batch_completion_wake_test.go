@@ -47,7 +47,7 @@ func pwAttachWakeRecorder(d *appbatch.TimeoutWakeDispatcher) chan pwWakeRecord {
 // use) and returns the root id.
 func pwReserveCompletionRoot(t *testing.T, a *App, owner, callID string) string {
 	t.Helper()
-	res, err := session.NewBatchStore(a.DB()).Reserve(context.Background(), session.BatchReservation{
+	res := reserveBatch(t, a, session.BatchReservation{
 		Owner: owner, Host: "pw-host", RunnerID: "pw-runner", ToolCallID: callID,
 		InputHash: "pw-hash-" + callID, Sequence: 1,
 		Root: session.BatchReservationNode{
@@ -61,7 +61,6 @@ func pwReserveCompletionRoot(t *testing.T, a *App, owner, callID string) string 
 			}}},
 		},
 	})
-	require.NoError(t, err)
 	return res.Snapshot.Root.RootID
 }
 
@@ -279,7 +278,7 @@ func TestBatchCompletionWake_CommitHookSettledNoticeWakesOwner(t *testing.T) {
 
 	// A second pull of the SAME durable debt never queues another wake:
 	// pull consumes the notice into history and dispatches nothing.
-	pulled, err := session.NewBatchStore(a.DB()).BatchPullNotices(
+	pulled, err := session.NewBatchStore(a.DB()).Routed(a.Sessions).BatchPullNotices(
 		context.Background(), a.Messages, owner.ID,
 		func(session.BatchNoticeRow) message.CreateMessageParams {
 			return message.CreateMessageParams{
@@ -304,7 +303,7 @@ func TestBatchCompletionWake_CommitHookSettledNoticeWakesOwner(t *testing.T) {
 func pwReserveWakeDelegation(t *testing.T, a *App, owner, callID string, deps agent.BatchInstallDeps) (string, string, string) {
 	t.Helper()
 	host := a.batchHostStore().HostID()
-	res, err := session.NewBatchStore(a.DB()).Reserve(context.Background(), session.BatchReservation{
+	res := reserveBatch(t, a, session.BatchReservation{
 		Owner: owner, Host: host, RunnerID: deps.RunnerID, ToolCallID: callID,
 		InputHash: "pw-hash-" + callID, Sequence: 1,
 		Root: session.BatchReservationNode{
@@ -324,11 +323,10 @@ func pwReserveWakeDelegation(t *testing.T, a *App, owner, callID string, deps ag
 			},
 		},
 	})
-	require.NoError(t, err)
 	root, node1, node2 := res.Snapshot.Root.RootID, res.Snapshot.Nodes[1].NodeID, res.Snapshot.Nodes[2].NodeID
 	// Announce the started root: the pull predicate only surfaces notices
 	// whose root is announced (batchOutboxPendingVoidAware).
-	start, err := session.NewBatchStore(a.DB()).BatchAnnounceStarted(
+	start, err := session.NewBatchStore(a.DB()).Routed(a.Sessions).BatchAnnounceStarted(
 		context.Background(), a.Messages, owner, root,
 		message.CreateMessageParams{
 			Role:                message.User,

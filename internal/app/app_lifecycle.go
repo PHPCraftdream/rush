@@ -603,6 +603,14 @@ func (app *App) releaseResources(stillBusy bool) ShutdownResult {
 		slog.Error("Shutdown: cleanup did not complete within outer timeout - exiting anyway (some resources may not be fully released)")
 	}
 
+	// Under the same policy as the shared DB below.
+	if app.closeTrees != nil && !stillBusy {
+		if err := app.closeTrees(); err != nil {
+			slog.Error("Shutdown: failed to close the tree databases", "error", err)
+			recordCleanupError(err)
+		}
+	}
+
 	// DB cleanup: handled here, not in cleanupFuncs, so we can distinguish
 	// graceful from forced shutdown. The policy is:
 	// - Graceful shutdown (stillBusy=false): Close the DB synchronously.

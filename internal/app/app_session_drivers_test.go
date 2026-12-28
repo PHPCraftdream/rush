@@ -30,9 +30,11 @@ func TestLiveSessionDrivers_OwnSiblingAndDeadHosts(t *testing.T) {
 
 	require.NoError(t, h.app.BatchHostStore().ClaimSessionDriver(ctx, own))
 	siblingStore := sessionhosts.NewHostStore(h.app.DB(), h.dataDir, 5151, "sibling")
+	siblingStore.RouteSessions(session.NewBatchStore(h.app.DB()).Routed(h.app.Sessions).TreeWriter)
 	t.Cleanup(func() { _ = siblingStore.Close(context.Background()) })
 	require.NoError(t, siblingStore.ClaimSessionDriver(ctx, sibling))
 	deadStore := sessionhosts.NewHostStore(h.app.DB(), h.dataDir, 4242, "dead")
+	deadStore.RouteSessions(session.NewBatchStore(h.app.DB()).Routed(h.app.Sessions).TreeWriter)
 	require.NoError(t, deadStore.ClaimSessionDriver(ctx, dead))
 	require.NoError(t, deadStore.SimulateCrashForTest())
 

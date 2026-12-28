@@ -177,10 +177,9 @@ func (s *Service) BindRootRoleContract(ctx context.Context, id, logicalID string
 	return s.write(ctx, id, func(t store) error { return t.BindRootRoleContract(ctx, id, logicalID, contract) })
 }
 
-// Delete of a tree session: intent in the registry, its shared rows, the tree
-// commit, then the registry. A crash leaves the intent, which the next process
-// finishes before it serves (see finishDeletes). A guarded intent is instead
-// cancelled unless its tree commit is done.
+// Delete of a tree session: intent in the registry, tree commit, shared cleanup,
+// then registry completion. A crash leaves the intent for finishDeletes. A
+// guarded intent is cancelled unless its tree commit is done.
 
 func (s *Service) Delete(ctx context.Context, id string) error {
 	return s.DeleteTreeGuarded(ctx, []string{id}, nil)
@@ -274,17 +273,8 @@ func (s *Service) deleteInTree(ctx context.Context, treeID string, ids []string,
 			return fmt.Errorf("record session deletion: %w", err)
 		}
 	}
-	refused := false
-	var check func(context.Context, *sql.Tx) error
-	if guard != nil {
-		check = func(ctx context.Context, tx *sql.Tx) error {
-			err := guard(ctx, tx)
-			refused = err != nil
-			return err
-		}
-	}
-	sharedGone, err := s.finishDelete(ctx, treeID, ids, conns, release, check)
-	if err != nil && (!sharedGone || refused) {
+	treeCommitted, err := s.finishDelete(ctx, treeID, ids, conns, release, guard, nil)
+	if err != nil && !treeCommitted {
 		if cancelErr := s.tree.CancelDelete(context.WithoutCancel(ctx), ids); cancelErr != nil {
 			slog.Warn("Failed to cancel a session deletion", "tree_id", treeID, "error", cancelErr)
 		}
@@ -293,8 +283,8 @@ func (s *Service) deleteInTree(ctx context.Context, treeID string, ids []string,
 }
 
 // finishDelete carries out a recorded deletion; every step may be repeated.
-// sharedGone reports that the shared rows are deleted.
-func (s *Service) finishDelete(ctx context.Context, treeID string, ids []string, conns treestore.Conns, release func(), guard func(context.Context, *sql.Tx) error) (sharedGone bool, err error) {
+// treeCommitted reports whether the tree transaction committed.
+func (s *Service) finishDelete(ctx context.Context, treeID string, ids []string, conns treestore.Conns, release func(), guard func(context.Context, *sql.Tx) error, guarded map[string]bool) (treeCommitted bool, err error) {
 	t := coresession.OnHandles(s.store, conns.Write, conns.Read).(store)
 	var present []string
 	for _, id := range ids {
@@ -305,28 +295,59 @@ func (s *Service) finishDelete(ctx context.Context, treeID string, ids []string,
 			return false, err
 		}
 	}
-	dropShared := func(ctx context.Context) error {
-		if err := s.deleteSharedRows(ctx, ids, guard != nil); err != nil {
-			return err
+	var sharedTx *sql.Tx
+	cleanupGuarded := guarded
+	if guard != nil && cleanupGuarded == nil {
+		cleanupGuarded = make(map[string]bool, len(ids))
+	}
+	wrappedGuard := guard
+	if guard != nil {
+		wrappedGuard = func(ctx context.Context, tx *sql.Tx) error {
+			if sharedTx != nil {
+				_ = sharedTx.Rollback()
+				sharedTx = nil
+			}
+			return guard(ctx, tx)
 		}
-		sharedGone = true
+	}
+	prepareDelete := func(ctx context.Context) error {
 		if guard != nil {
+			for _, id := range ids {
+				cleanupGuarded[id] = true
+			}
+			var err error
+			sharedTx, err = s.lockAndCheckQueued(ctx, ids)
+			if err != nil {
+				return err
+			}
 			if err := s.tree.AddGuardedDelete(ctx, treeID, ids); err != nil {
+				_ = sharedTx.Rollback()
+				sharedTx = nil
 				return fmt.Errorf("record session deletion: %w", err)
 			}
 		}
 		return nil
 	}
 	if len(present) > 0 {
-		err = coresession.DeleteTreeSessions(ctx, t, present, guard, dropShared)
+		err = coresession.DeleteTreeSessions(ctx, t, present, wrappedGuard, prepareDelete)
 	} else {
-		err = dropShared(ctx)
+		err = prepareDelete(ctx)
 	}
 	if err != nil {
-		return sharedGone, err
+		if sharedTx != nil {
+			_ = sharedTx.Rollback()
+		}
+		return treeCommitted, err
 	}
-	// The tree commit is done: the caller's cancellation must not stop now.
+	// Tree commit completed; shared cleanup is replayable from the intent.
 	ctx = context.WithoutCancel(ctx)
+	if sharedTx != nil {
+		if err := s.deleteSharedRowsTx(ctx, sharedTx, ids, cleanupGuarded); err != nil {
+			return true, err
+		}
+	} else if err := s.deleteSharedRows(ctx, ids, cleanupGuarded); err != nil {
+		return true, err
+	}
 	var left int
 	if err := conns.Write.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions`).Scan(&left); err != nil {
 		return true, err
@@ -341,33 +362,52 @@ func (s *Service) finishDelete(ctx context.Context, treeID string, ids []string,
 	return true, nil
 }
 
-// deleteSharedRows removes what the shared store holds of a tree session;
-// keepQueued refuses instead of dropping a queued task.
-func (s *Service) deleteSharedRows(ctx context.Context, ids []string, keepQueued bool) error {
+func (s *Service) deleteSharedRows(ctx context.Context, ids []string, guarded map[string]bool) error {
 	tx, err := s.shared.Write.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
+	return s.deleteSharedRowsTx(ctx, tx, ids, guarded)
+}
+
+func (s *Service) deleteSharedRowsTx(ctx context.Context, tx *sql.Tx, ids []string, guarded map[string]bool) error {
 	defer tx.Rollback() //nolint:errcheck
 	for _, id := range ids {
-		// The first statement takes the write lock, so the count stays true.
 		if _, err := tx.ExecContext(ctx, `DELETE FROM session_permissions WHERE session_id = ?`, id); err != nil {
 			return fmt.Errorf("delete shared rows of session %q: %w", id, err)
 		}
-		if keepQueued {
-			var queued int
-			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM queue_tasks WHERE session_id = ? AND status IN ('pending','running')`, id).Scan(&queued); err != nil {
-				return fmt.Errorf("read queued tasks of session %q: %w", id, err)
-			}
-			if queued > 0 {
-				return fmt.Errorf("session %q has a queued task", id)
-			}
+		query := `DELETE FROM queue_tasks WHERE session_id = ?`
+		if guarded[id] {
+			query += ` AND status NOT IN ('pending','running')`
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM queue_tasks WHERE session_id = ?`, id); err != nil {
+		if _, err := tx.ExecContext(ctx, query, id); err != nil {
 			return fmt.Errorf("delete shared rows of session %q: %w", id, err)
 		}
 	}
 	return tx.Commit()
+}
+
+func (s *Service) lockAndCheckQueued(ctx context.Context, ids []string) (*sql.Tx, error) {
+	tx, err := s.shared.Write.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM session_permissions WHERE 0`); err != nil {
+		_ = tx.Rollback()
+		return nil, fmt.Errorf("lock shared rows: %w", err)
+	}
+	for _, id := range ids {
+		var queued int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM queue_tasks WHERE session_id = ? AND status IN ('pending','running')`, id).Scan(&queued); err != nil {
+			_ = tx.Rollback()
+			return nil, fmt.Errorf("read queued tasks of session %q: %w", id, err)
+		}
+		if queued > 0 {
+			_ = tx.Rollback()
+			return nil, fmt.Errorf("session %q has a queued task", id)
+		}
+	}
+	return tx, nil
 }
 
 // finishDeletes completes deletions a dead process left, and removes folders
@@ -417,7 +457,7 @@ func (s *Service) replayDelete(ctx context.Context, treeID string, ids []string,
 	if err != nil || len(ids) == 0 {
 		return err
 	}
-	_, err = s.finishDelete(ctx, treeID, ids, conns, release, nil)
+	_, err = s.finishDelete(ctx, treeID, ids, conns, release, nil, guarded)
 	// Adopted since the request: the deletion is refused for good.
 	if errors.Is(err, coresession.ErrSessionHasActiveAdoption) {
 		return errors.Join(err, s.tree.CancelDelete(ctx, ids))

@@ -14,6 +14,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filelock"
+	"github.com/PHPCraftdream/rush/internal/session"
 	sessionservice "github.com/PHPCraftdream/rush/internal/session/service"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/PHPCraftdream/rush/internal/store/db"
@@ -135,8 +136,16 @@ func TestRunLoopWaitOnABackgroundJobEnds(t *testing.T) {
 				if m := rootRE.FindStringSubmatch(lastTool); m != nil {
 					root = m[1]
 				}
-				if err := h.app.DB().QueryRowContext(context.Background(), `SELECT node_id FROM batch_nodes WHERE root_id = ? AND kind = 'task'`, root).Scan(&node); err != nil {
-					h.t.Errorf("find the job's node: %v", err)
+				writer, release, err := session.NewBatchStore(h.app.DB()).Routed(h.app.Sessions).
+					OwnerWriter(context.Background(), h.sessionID, h.app.DB())
+				if err != nil {
+					h.t.Errorf("route owner's batch database: %v", err)
+				} else {
+					err = writer.QueryRowContext(context.Background(), `SELECT node_id FROM batch_nodes WHERE root_id = ? AND kind = 'task'`, root).Scan(&node)
+					release()
+					if err != nil {
+						h.t.Errorf("find the job's node: %v", err)
+					}
 				}
 				onWait(h)
 				admissionWriteSSE(w, []string{admissionSSEToolCall("o", "call_wait", "batch_output", `{"root_id":"`+root+`","node_id":"`+node+`","cursor":0}`), admissionSSEStop("o", "tool_calls")})

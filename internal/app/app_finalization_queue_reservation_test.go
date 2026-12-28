@@ -60,10 +60,10 @@ func TestFinalizationQueueBusyThenIdleAcceptsOneRealAppTurn(t *testing.T) {
 	require.Zero(t, calls.Load(), "busy admission must precede any model request")
 	var consumed, attempts int64
 	var code string
-	require.NoError(t, application.DB().QueryRowContext(ctx, `SELECT consumed, failure_code FROM session_agent_finalization_continuations WHERE row_id='reserved-queue'`).Scan(&consumed, &code))
+	require.NoError(t, ownerDB(t, application, owner).QueryRowContext(ctx, `SELECT consumed, failure_code FROM session_agent_finalization_continuations WHERE row_id='reserved-queue'`).Scan(&consumed, &code))
 	require.Zero(t, consumed, "busy must not burn continuation proof")
 	require.Empty(t, code)
-	require.NoError(t, application.DB().QueryRowContext(ctx, `SELECT attempts FROM session_run_queue WHERE id='reserved-queue'`).Scan(&attempts))
+	require.NoError(t, ownerDB(t, application, owner).QueryRowContext(ctx, `SELECT attempts FROM session_run_queue WHERE id='reserved-queue'`).Scan(&attempts))
 	require.Zero(t, attempts)
 	application.AgentCoordinator.ReleaseExclusive(owner, epoch, holdCancel)
 	held = false
@@ -73,13 +73,13 @@ func TestFinalizationQueueBusyThenIdleAcceptsOneRealAppTurn(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, runq.DrainComplete, result)
 	require.EqualValues(t, 1, calls.Load())
-	require.NoError(t, application.DB().QueryRowContext(ctx, `SELECT consumed FROM session_agent_finalization_continuations WHERE row_id='reserved-queue'`).Scan(&consumed))
+	require.NoError(t, ownerDB(t, application, owner).QueryRowContext(ctx, `SELECT consumed FROM session_agent_finalization_continuations WHERE row_id='reserved-queue'`).Scan(&consumed))
 	require.EqualValues(t, 1, consumed)
 	var queued int64
-	require.NoError(t, application.DB().QueryRowContext(ctx, `SELECT count(*) FROM session_run_queue WHERE id='reserved-queue'`).Scan(&queued))
+	require.NoError(t, ownerDB(t, application, owner).QueryRowContext(ctx, `SELECT count(*) FROM session_run_queue WHERE id='reserved-queue'`).Scan(&queued))
 	require.Zero(t, queued)
 	require.False(t, application.AgentCoordinator.IsSessionBusy(owner))
-	state, err := coresession.NewAgentFinalizationStore(application.DB()).Snapshot(ctx, identity)
+	state, err := coresession.NewAgentFinalizationStore(ownerDB(t, application, owner)).Snapshot(ctx, identity)
 	require.NoError(t, err)
 	require.Equal(t, "executing", state.Phase, "reservation acceptance is not whole-task finalization")
 }

@@ -40,7 +40,7 @@ func TestRunLoop_AwaitTasksMaxWaitAny_TaskFinishesFirst_ScheduleCancelled(t *tes
 	require.NoError(t, err)
 	claimDelegation(t, ctx, h.app, h.sessionID, "deleg-1", child.ID)
 	h.afterFirstTurn(func() {
-		rows, err := h.app.WakeScheduleStore().ListSchedules(context.Background(), h.sessionID)
+		rows, err := wakeScheduleStore(t, h.app, h.sessionID).ListSchedules(context.Background(), h.sessionID)
 		require.NoError(t, err)
 		require.Len(t, rows, 1)
 		require.Equal(t, "active", rows[0].State)
@@ -57,7 +57,7 @@ func TestRunLoop_AwaitTasksMaxWaitAny_TaskFinishesFirst_ScheduleCancelled(t *tes
 	require.NotNil(t, res)
 	assert.Equal(t, "end_turn", res.ExitReason)
 	assert.False(t, cliScopeOf(t, h.app, h.sessionID).OnceWakeOpen, "no once schedule is left open")
-	rows, err := h.app.WakeScheduleStore().ListSchedules(context.Background(), h.sessionID)
+	rows, err := wakeScheduleStore(t, h.app, h.sessionID).ListSchedules(context.Background(), h.sessionID)
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
 	assert.Equal(t, "cancelled", rows[0].State, "the max_wait schedule is cancelled by the clear")
@@ -76,7 +76,7 @@ func TestRunLoop_AwaitTasksMaxWaitRestart_OrphanScheduleCancelled(t *testing.T) 
 	ctx, cancel := context.WithTimeout(loopCtx(t), 10*time.Second)
 	defer cancel()
 	now := time.Now()
-	row, err := h.app.WakeScheduleStore().CreateSchedule(ctx, sessionwake.CreateWakeScheduleParams{
+	row, err := wakeScheduleStore(t, h.app, h.sessionID).CreateSchedule(ctx, sessionwake.CreateWakeScheduleParams{
 		Owner: h.sessionID, Kind: sessionwake.WakeKindOnce, AwaitTasks: true,
 		Message: "await_tasks max_wait elapsed: 1 task(s) may still be running: agent/deleg-old",
 		RunAt:   now.Add(2 * time.Hour),
@@ -86,7 +86,7 @@ func TestRunLoop_AwaitTasksMaxWaitRestart_OrphanScheduleCancelled(t *testing.T) 
 	state := cliScopeOf(t, h.app, h.sessionID)
 	require.False(t, state.WorkOpen, "a max_wait timer alone is not open work")
 	h.afterFirstTurn(func() {
-		require.Equal(t, "cancelled", wakeScheduleState(t, h.app, row.ID), "the run-start sweep cancels the orphan")
+		require.Equal(t, "cancelled", wakeScheduleState(t, h.app, h.sessionID, row.ID), "the run-start sweep cancels the orphan")
 	})
 	if n, ok := h.app.AgentCoordinator.(interface{ WakeSchedulerNotify() }); ok {
 		n.WakeSchedulerNotify()
@@ -110,7 +110,7 @@ func TestRunLoop_AwaitTasksMaxWaitModelOnceStillHolds(t *testing.T) {
 		loopText(w, "f", "final", 11, 3)
 	})
 	now := time.Now()
-	row, err := h.app.WakeScheduleStore().CreateSchedule(t.Context(), sessionwake.CreateWakeScheduleParams{
+	row, err := wakeScheduleStore(t, h.app, h.sessionID).CreateSchedule(t.Context(), sessionwake.CreateWakeScheduleParams{
 		Owner: h.sessionID, Kind: sessionwake.WakeKindOnce, Message: "model-owned reminder",
 		RunAt: now.Add(2 * time.Hour),
 	}, now)
@@ -124,7 +124,7 @@ func TestRunLoop_AwaitTasksMaxWaitModelOnceStillHolds(t *testing.T) {
 	require.ErrorIs(t, runErr, context.DeadlineExceeded)
 	require.NotNil(t, res)
 	require.Equal(t, "canceled", res.ExitReason)
-	require.Equal(t, "active", wakeScheduleState(t, h.app, row.ID))
+	require.Equal(t, "active", wakeScheduleState(t, h.app, h.sessionID, row.ID))
 	require.EqualValues(t, 1, h.requests.Load())
 }
 
@@ -136,7 +136,7 @@ func TestRunLoop_AwaitTasksMaxWaitStartSessionResolution(t *testing.T) {
 				loopText(w, "f", "final", 11, 3)
 			})
 			now := time.Now()
-			row, err := h.app.WakeScheduleStore().CreateSchedule(t.Context(), sessionwake.CreateWakeScheduleParams{
+			row, err := wakeScheduleStore(t, h.app, h.sessionID).CreateSchedule(t.Context(), sessionwake.CreateWakeScheduleParams{
 				Owner: h.sessionID, Kind: sessionwake.WakeKindOnce, AwaitTasks: true,
 				Message: sessionwake.AwaitTasksMaxWaitPrefix + " old",
 				RunAt:   now.Add(2 * time.Hour),
@@ -148,7 +148,7 @@ func TestRunLoop_AwaitTasksMaxWaitStartSessionResolution(t *testing.T) {
 			}
 			// Read before the loop's close, which cancels leftovers too.
 			h.afterFirstTurn(func() {
-				require.Equal(t, want, wakeScheduleState(t, h.app, row.ID), "run-start sweep")
+				require.Equal(t, want, wakeScheduleState(t, h.app, h.sessionID, row.ID), "run-start sweep")
 			})
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
@@ -160,10 +160,10 @@ func TestRunLoop_AwaitTasksMaxWaitStartSessionResolution(t *testing.T) {
 			require.Equal(t, "end_turn", res.ExitReason)
 			if mode == "last" {
 				require.Equal(t, h.sessionID, res.SessionID)
-				require.Equal(t, "cancelled", wakeScheduleState(t, h.app, row.ID))
+				require.Equal(t, "cancelled", wakeScheduleState(t, h.app, h.sessionID, row.ID))
 			} else {
 				require.NotEqual(t, h.sessionID, res.SessionID)
-				require.Equal(t, "active", wakeScheduleState(t, h.app, row.ID))
+				require.Equal(t, "active", wakeScheduleState(t, h.app, h.sessionID, row.ID))
 			}
 			if mode == "last" {
 				require.EqualValues(t, 1, h.requests.Load())
@@ -210,20 +210,20 @@ func TestRunLoop_AwaitTasksMaxWait_ChildHostLostReleasesRun(t *testing.T) {
 			die := sync.OnceValue(lock.Release)
 			t.Cleanup(func() { _ = die() })
 			root, _ := pt2ReserveLiveRoot(t, h.app, h.sessionID, host, "deleg-lost", "agent")
-			_, err = session.NewBatchStore(h.app.DB()).BatchAnnounceStarted(ctx, h.app.Messages, h.sessionID, root,
+			_, err = session.NewBatchStore(h.app.DB()).Routed(h.app.Sessions).BatchAnnounceStarted(ctx, h.app.Messages, h.sessionID, root,
 				message.CreateMessageParams{
 					Role: message.User, Parts: []message.ContentPart{message.TextContent{Text: "started"}},
 					BackgroundJobNotice: true,
 				})
 			require.NoError(t, err)
 			h.afterFirstTurn(func() {
-				rows, err := h.app.WakeScheduleStore().ListSchedules(context.Background(), h.sessionID)
+				rows, err := wakeScheduleStore(t, h.app, h.sessionID).ListSchedules(context.Background(), h.sessionID)
 				require.NoError(t, err)
 				require.Len(t, rows, 1, "await_tasks saw the live child and armed max_wait")
 				require.Equal(t, "active", rows[0].State)
 				require.NoError(t, die())
 				if tc.maintenance {
-					out, err := session.NewBatchStore(h.app.DB()).BatchRecoverDeadHost(context.Background(), host,
+					out, err := session.NewBatchStore(ownerDB(t, h.app, h.sessionID)).Routed(h.app.Sessions).BatchRecoverDeadHost(context.Background(), host,
 						session.BatchSharedHostProbe(h.dataDir))
 					require.NoError(t, err)
 					require.Positive(t, out.Interrupted)
@@ -236,7 +236,7 @@ func TestRunLoop_AwaitTasksMaxWait_ChildHostLostReleasesRun(t *testing.T) {
 			require.NotNil(t, res)
 			require.Equal(t, "end_turn", res.ExitReason)
 			require.EqualValues(t, tc.requests, h.requests.Load())
-			rows, err := h.app.WakeScheduleStore().ListSchedules(context.Background(), h.sessionID)
+			rows, err := wakeScheduleStore(t, h.app, h.sessionID).ListSchedules(context.Background(), h.sessionID)
 			require.NoError(t, err)
 			require.Len(t, rows, 1)
 			require.Equal(t, "cancelled", rows[0].State, "no timer is left for a later host to fire")
@@ -271,7 +271,7 @@ func TestRunLoop_AwaitTasksMaxWait_UnloadableNoticeExitsStuck(t *testing.T) {
 	child, err := h.app.Sessions.Create(ctx, "child-1")
 	require.NoError(t, err)
 	claimDelegation(t, ctx, h.app, h.sessionID, "deleg-1", child.ID)
-	_, err = h.app.DB().ExecContext(ctx, `CREATE TRIGGER fx_block_batch_pull BEFORE UPDATE OF delivery ON batch_nodes
+	_, err = ownerDB(t, h.app, h.sessionID).ExecContext(ctx, `CREATE TRIGGER fx_block_batch_pull BEFORE UPDATE OF delivery ON batch_nodes
 		WHEN NEW.delivery = 'done' BEGIN SELECT RAISE(ABORT, 'fx: pull blocked'); END`)
 	require.NoError(t, err)
 	h.afterFirstTurn(func() {

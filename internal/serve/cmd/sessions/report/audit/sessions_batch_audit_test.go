@@ -11,10 +11,13 @@ package sessaudit
 
 import (
 	"context"
+	"database/sql"
 	"testing"
 
 	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/stretchr/testify/require"
 )
 
@@ -82,14 +85,25 @@ func TestSessionsAudit_MissingLegacyTableReported(t *testing.T) {
 
 // projectBatchAuditRoot is projectBatchRoot with an explicit sequence, so one
 // test can project the same root twice (each projection must move forward).
-func projectBatchAuditRoot(t *testing.T, f batchReadFixture, state string, sequence int64) {
+func projectBatchAuditRoot(t *testing.T, f batchReadFixture, dataDir string, shared *sql.DB, state string, sequence int64) {
 	t.Helper()
 	ctx := context.Background()
+	// The seeded rows live in the owner's tree database (per_tree default);
+	// project through the owner writer the seed app used. The seed app's own
+	// tree store was closed with it, so open a fresh router over the data dir.
+	trees := treestore.OpenForLayout(ctx, dataDir, "per_tree")
+	t.Cleanup(func() { _ = trees.Close() })
+	w, release, err := session.NewBatchStore(shared).Routed(routed.Trees{Store: trees}).OwnerWriter(ctx, f.owner, shared)
+	require.NoError(t, err)
+	defer release()
+	if w == nil {
+		w = shared
+	}
 	var updates []db.ProjectBatchNodeParams
 	for _, id := range []string{f.rootID, f.nodeA, f.nodeB} {
 		updates = append(updates, db.ProjectBatchNodeParams{NodeID: id, State: state, ControlState: "none"})
 	}
-	require.NoError(t, f.store.Project(ctx, session.BatchProjection{
+	require.NoError(t, session.NewBatchStore(w).Project(ctx, session.BatchProjection{
 		Host: f.host, RunnerID: "batch-read-runner", Sequence: sequence,
 		Roots: []session.BatchRootProjection{{Owner: f.owner, Root: f.rootID, Updates: updates}},
 	}))
@@ -108,9 +122,8 @@ func TestSessionsAudit_CountsAndTerminalRoot(t *testing.T) {
 	conn, err := db.Connect(context.Background(), dataDir)
 	require.NoError(t, err)
 	f := seed
-	f.store = session.NewBatchStore(conn)
 	t.Cleanup(func() { _ = db.ReleaseConn(conn) })
-	projectBatchAuditRoot(t, f, "cancelling", 2)
+	projectBatchAuditRoot(t, f, dataDir, conn, "cancelling", 2)
 
 	// Held (cancelling) root: one finding, named with the tool call and state.
 	stdout, reports := auditRunRulesDB(t, dataDir, "--all")
@@ -121,7 +134,7 @@ func TestSessionsAudit_CountsAndTerminalRoot(t *testing.T) {
 
 	// Terminal root: no unfinished_jobs FINDING (the rule status line still
 	// says where it counts from), but the counts still show the work.
-	projectBatchAuditRoot(t, f, "completed", 3)
+	projectBatchAuditRoot(t, f, dataDir, conn, "completed", 3)
 	stdout, reports = auditRunRulesDB(t, dataDir, "--all")
 	// Finding lines are "unfinished_jobs: session ..."; the rule STATUS line
 	// is "unfinished_jobs counted..." with no colon-space. Only findings are

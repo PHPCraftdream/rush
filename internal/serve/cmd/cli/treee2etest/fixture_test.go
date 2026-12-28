@@ -200,7 +200,6 @@ func newFixture(t *testing.T) *fixture {
 	require.NoError(t, os.WriteFile(filepath.Join(f.cwd, "rush.json"), []byte(config), 0o600))
 	global := filepath.Join(base, "global-config")
 	f.env = []string{
-		treestore.SwitchEnv + "=1",
 		"RUSH_GLOBAL_DIR=", "RUSH_GLOBAL_DATA=" + filepath.Join(base, "global-data"), "RUSH_GLOBAL_CONFIG=" + global,
 		"XDG_DATA_HOME=" + filepath.Join(base, "global-data"), "XDG_CONFIG_HOME=" + global,
 		"HOME=" + filepath.Join(base, "home"), "USERPROFILE=" + filepath.Join(base, "home"),
@@ -230,6 +229,31 @@ func (f *fixture) rush(t *testing.T, args ...string) string {
 	cmd, stdout, stderr := f.command(t, ctx, args...)
 	require.NoError(t, cmd.Run(), "stdout: %s\nstderr: %s", stdout, stderr)
 	return stdout.String()
+}
+
+// setLayout rewrites options.store.layout of the fixture's rush.json. A run
+// migrates it to rush.ktav, which would win over the rewrite.
+func (f *fixture) setLayout(t *testing.T, from, to string) {
+	t.Helper()
+	err := os.Remove(filepath.Join(f.cwd, "rush.ktav"))
+	if !os.IsNotExist(err) {
+		require.NoError(t, err)
+	}
+	t.Logf("layout %s: rush.ktav existed=%t", to, err == nil)
+	path := filepath.Join(f.cwd, "rush.json")
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	old := fmt.Sprintf(`"layout":%q`, from)
+	require.Contains(t, string(raw), old)
+	require.NoError(t, os.WriteFile(path, []byte(strings.Replace(string(raw), old, fmt.Sprintf(`"layout":%q`, to), 1)), 0o600))
+}
+
+// runShared runs under the single layout: a new session stays in the shared store.
+func (f *fixture) runShared(t *testing.T, session, prompt string) {
+	t.Helper()
+	f.setLayout(t, "per_tree", "single")
+	f.run(t, session, prompt)
+	f.setLayout(t, "single", "per_tree")
 }
 
 func (f *fixture) run(t *testing.T, session, prompt string) string {

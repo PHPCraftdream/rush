@@ -40,10 +40,7 @@ func reportFixture(t *testing.T) *fixture {
 	require.NotEqual(t, string(config), priced)
 	require.NoError(t, os.WriteFile(path, []byte(priced), 0o600))
 
-	// Without the switch a new root keeps its data in the shared store.
-	shared := *f
-	shared.env = append(slices.Clone(f.env), treestore.SwitchEnv+"=")
-	shared.run(t, "shared-s", "CALL-shared")
+	f.runShared(t, "shared-s", "CALL-shared")
 	f.run(t, "tree-s", "CALL-tree")
 	f.inTree(t, "tree-s", func(count func(string) int) {
 		require.Equal(t, 1, count(`SELECT COUNT(*) FROM sessions WHERE id = 'tree-s'`))
@@ -258,6 +255,8 @@ func TestReportsWarnAboutUnreadableTree(t *testing.T) {
 	_ = os.Remove(path + "-wal")
 	_ = os.Remove(path + "-shm")
 	require.NoError(t, os.WriteFile(path, []byte(strings.Repeat("not a database ", 1000)), 0o600))
+	// Untrusted summary: cost reads the tree.
+	f.markTree(t, "tree-s")
 
 	warned := func(stderr string) {
 		t.Helper()

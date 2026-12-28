@@ -191,8 +191,13 @@ func TestBatchToleratedFailureRunsNextStepThroughCobra(t *testing.T) {
 	conn, err := db.Connect(t.Context(), dataDir)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.ReleaseConn(conn) })
+	store, _, closeTrees := batchStores(t.Context(), dataDir, conn, conn)
+	defer closeTrees()
+	writer, release, err := store.RootWriter(t.Context(), run.RootID, conn)
+	require.NoError(t, err)
+	defer release()
 	var version int
-	require.NoError(t, conn.QueryRowContext(t.Context(),
+	require.NoError(t, writer.QueryRowContext(t.Context(),
 		`SELECT definition_version FROM batch_logic_definitions WHERE node_id = ?`, run.RootID+".1").Scan(&version))
 	require.Equal(t, db.BatchLogicContinueOnErrorVersion, version)
 

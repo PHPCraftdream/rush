@@ -2,7 +2,9 @@ package clie2etest
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -17,6 +19,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/stretchr/testify/require"
 )
 
@@ -381,9 +384,7 @@ func runRoleChildPreflightConstructors(modelIDs []string) []runRoleChildConstruc
 // countRunCLILoopStops counts the messages finished by the loop detector.
 func countRunCLILoopStops(t *testing.T, dataDir string) int {
 	t.Helper()
-	conn, err := db.Connect(context.Background(), dataDir)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, db.ReleaseConn(conn)) })
+	conn := runRoleDB(t, dataDir)
 	var count int
 	require.NoError(t, conn.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM messages WHERE parts LIKE '%Stopped: repeated identical%'`).Scan(&count))
 	return count
@@ -391,9 +392,7 @@ func countRunCLILoopStops(t *testing.T, dataDir string) int {
 
 func countRunCLISessions(t *testing.T, dataDir string) int {
 	t.Helper()
-	conn, err := db.Connect(context.Background(), dataDir)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, db.ReleaseConn(conn)) })
+	conn := runRoleDB(t, dataDir)
 	var count int
 	require.NoError(t, conn.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM sessions`).Scan(&count))
 	return count
@@ -405,4 +404,26 @@ func runRoleChildPathUnder(path, root string) bool {
 	}
 	relative, err := filepath.Rel(root, path)
 	return err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(os.PathSeparator))
+}
+
+// runRoleDB opens the database that holds the run's session: its tree's under
+// the default layout, the shared one when the session is in no tree.
+func runRoleDB(t *testing.T, dataDir string) *sql.DB {
+	t.Helper()
+	ctx := context.Background()
+	store, err := treestore.New(ctx, dataDir, 1)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	tree, err := store.Resolve(ctx, runRoleChildSession)
+	if errors.Is(err, treestore.ErrUnknownSession) {
+		conn, err := db.Connect(ctx, dataDir)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, db.ReleaseConn(conn)) })
+		return conn
+	}
+	require.NoError(t, err)
+	conns, err := store.Open(ctx, tree)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Release(tree)) })
+	return conns.Write
 }

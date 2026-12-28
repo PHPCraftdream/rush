@@ -92,7 +92,7 @@ func TestTwoAppScenarioD_AnnouncedZeroHostKilledBeforeAck(t *testing.T) {
 	fact, ok := pp4JobFactRead(appB, sessionID, "call-unannounced")
 	require.True(t, ok)
 	require.False(t, fact.Found, "an unannounced root from a dead host must be deleted, not interrupted")
-	require.Zero(t, pp4BatchRowsForRoot(t, appB, rootID), "the whole unannounced subtree must be deleted, task child included")
+	require.Zero(t, pp4BatchRowsForRoot(t, appB, sessionID, rootID), "the whole unannounced subtree must be deleted, task child included")
 
 	require.Zero(t, countBackgroundNotices(t, appB, sessionID, ""), "no notice may ever appear for work that never reached the ack gate")
 }

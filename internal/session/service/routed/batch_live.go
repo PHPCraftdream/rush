@@ -103,7 +103,7 @@ func SessionDriverRows(ctx context.Context, sessions any, shared *db.Queries) ([
 		part, err := db.New(conns.Read).ListSessionDrivers(ctx)
 		rows = append(rows, part...)
 		return err
-	})
+	}, treestore.HasDriver)
 	if err != nil && !treestore.IsUnreadable(err) {
 		return nil, err
 	}
@@ -120,23 +120,34 @@ func SessionHandles(ctx context.Context, sessions any, sessionID string, write, 
 	return conns.Write, conns.Read, release, nil
 }
 
-// EachTreeWriter runs f on the writer of every readable tree.
-func EachTreeWriter(ctx context.Context, sessions any, f func(*sql.DB) error) error {
+// EachTreeWriter runs f on the writer of every readable tree; only narrows the
+// trees as treestore.ReadTrees does.
+func EachTreeWriter(ctx context.Context, sessions any, f func(*sql.DB) error, only ...treestore.WorkBits) error {
 	tree := treesOf(sessions)
 	if tree == nil {
 		return nil
 	}
-	return tree.ReadTrees(ctx, func(conns treestore.Conns) error { return f(conns.Write) })
+	return tree.ReadTrees(ctx, func(conns treestore.Conns) error { return f(conns.Write) }, only...)
 }
 
 // EachTreeWriterAfter is EachTreeWriter rotating past the tree after; see
 // treestore.ReadTreesAfter.
-func EachTreeWriterAfter(ctx context.Context, sessions any, after string, f func(*sql.DB) error) (string, error) {
+func EachTreeWriterAfter(ctx context.Context, sessions any, after string, f func(*sql.DB) error, only ...treestore.WorkBits) (string, error) {
 	tree := treesOf(sessions)
 	if tree == nil {
 		return after, nil
 	}
-	return tree.ReadTreesAfter(ctx, after, func(conns treestore.Conns) error { return f(conns.Write) })
+	return tree.ReadTreesAfter(ctx, after, func(conns treestore.Conns) error { return f(conns.Write) }, only...)
+}
+
+// RepairSummaries is treestore.RepairSummaries on the trees of sessions.
+func RepairSummaries(ctx context.Context, sessions any, budget time.Duration) error {
+	return treesOf(sessions).RepairSummaries(ctx, budget)
+}
+
+// Reindex is treestore.Reindex on the trees of sessions.
+func Reindex(ctx context.Context, sessions any) (summarized, busy int, err error) {
+	return treesOf(sessions).Reindex(ctx)
 }
 
 // RetentionStore is the periodic purge of finished batch work.
@@ -172,7 +183,7 @@ func (r retention) BatchPurgeExpiredWithin(ctx context.Context, cutoff int64, bu
 		})
 		total += n
 		return err
-	})
+	}, treestore.HasBatch)
 	return total, errors.Join(sharedErr, err)
 }
 

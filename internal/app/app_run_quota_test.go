@@ -329,8 +329,7 @@ func TestCLIQuotaPhaseExportsUnannouncedFinishAfterLatch(t *testing.T) {
 	// not-yet-terminal. Reserved through the real batch store with the App's
 	// actual host identity so the later sequence-fenced Project at sequence 2
 	// is accepted.
-	store := session.NewBatchStore(h.app.DB())
-	res, err := store.Reserve(ctx, session.BatchReservation{
+	res := reserveBatch(t, h.app, session.BatchReservation{
 		Owner: owner, Host: f6HostID(t, h.app), RunnerID: f6BatchRunner, ToolCallID: "call-q-latch",
 		InputHash: "q-latch-hash", Sequence: 1,
 		Root: session.BatchReservationNode{Values: db.ReserveBatchNodeParams{
@@ -339,7 +338,6 @@ func TestCLIQuotaPhaseExportsUnannouncedFinishAfterLatch(t *testing.T) {
 			Kind: "task", TaskKind: nullString("shell"), State: "running", ControlState: "none",
 		}}}},
 	})
-	require.NoError(t, err)
 	rootID, taskID := res.Snapshot.Root.RootID, res.Snapshot.Nodes[1].NodeID
 
 	l, errOut := newQuotaLatchLoop(t, h, owner)
@@ -365,7 +363,7 @@ func TestCLIQuotaPhaseExportsUnannouncedFinishAfterLatch(t *testing.T) {
 			{NodeID: taskID, State: "completed", OutcomeState: "completed", OutcomeSummary: "q-latch output", ControlState: "none"},
 		}}},
 	}
-	require.NoError(t, store.Project(ctx, proj))
+	require.NoError(t, batchFixtureStore(t, h.app, owner).Project(ctx, proj))
 
 	// The REAL quotaPhase on the App's actual coordinator as source.
 	step := l.quotaPhase()
@@ -386,7 +384,7 @@ func TestCLIQuotaPhaseExportsUnannouncedFinishAfterLatch(t *testing.T) {
 	// No completion notice was selected for the projected finish.
 	for _, node := range []string{rootID, taskID} {
 		var selected int
-		require.NoError(t, h.app.DB().QueryRowContext(ctx,
+		require.NoError(t, ownerDB(t, h.app, owner).QueryRowContext(ctx,
 			`SELECT notice_selected FROM batch_nodes WHERE node_id = ?`, node).Scan(&selected))
 		require.Zero(t, selected, "the finish was projected without any completion notice")
 	}

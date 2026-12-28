@@ -15,7 +15,6 @@ import (
 // The bridge serves a tree session like the in-process path. Both cases fail if
 // NewRushMCPServer again refuses tools/call for a tree session.
 func TestTreeSessionMCPToolsRun(t *testing.T) {
-	t.Setenv(treestore.SwitchEnv, "1")
 	ctx := context.Background()
 	dataDir := t.TempDir()
 	conn, err := db.Connect(ctx, dataDir)

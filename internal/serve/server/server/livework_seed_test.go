@@ -9,6 +9,7 @@ package server
 // liveWorkSeedSpec, mapping the terminal state to the batch cause.
 
 import (
+	"context"
 	"database/sql"
 	"testing"
 
@@ -16,8 +17,44 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/stretchr/testify/require"
 )
+
+// ownerDB is the writer of the database holding owner: its tree's, or the
+// shared one. The tree lease lasts until the test ends; cleanups may call it.
+func ownerDB(t *testing.T, a *appPkg.App, owner string) *sql.DB {
+	t.Helper()
+	writer, release, err := session.NewBatchStore(a.DB()).Routed(a.Sessions).OwnerWriter(context.Background(), owner, a.DB())
+	require.NoError(t, err)
+	t.Cleanup(release)
+	return writer
+}
+
+// rootDB is ownerDB for a caller that knows only the batch root.
+func rootDB(t *testing.T, a *appPkg.App, root string) *sql.DB {
+	t.Helper()
+	writer, release, err := session.NewBatchStore(a.DB()).Routed(a.Sessions).RootWriter(context.Background(), root, a.DB())
+	require.NoError(t, err)
+	t.Cleanup(release)
+	return writer
+}
+
+// reserveBatch reserves in the owner's database and indexes a tree root, as the
+// commit path does.
+func reserveBatch(t *testing.T, a *appPkg.App, p session.BatchReservation) session.BatchReservationResult {
+	t.Helper()
+	res, err := session.NewBatchStore(ownerDB(t, a, p.Owner)).Reserve(t.Context(), p)
+	require.NoError(t, err)
+	if routed, ok := a.Sessions.(interface{ Trees() *treestore.Store }); ok {
+		treeID, err := routed.Trees().ResidentTree(t.Context(), p.Owner)
+		require.NoError(t, err)
+		if treeID != "" {
+			require.NoError(t, routed.Trees().AddRoot(t.Context(), res.Snapshot.Root.RootID, treeID))
+		}
+	}
+	return res
+}
 
 // liveWorkSeedSpec is one live-work fact to seed. taskKind "" is a bare
 // command root; every current call site seeds a running row.
@@ -44,7 +81,6 @@ type liveWorkSeedSpec struct {
 // commits).
 func seedLiveWorkRow(t *testing.T, a *appPkg.App, spec liveWorkSeedSpec) {
 	t.Helper()
-	ctx := t.Context()
 	children := []session.BatchReservationNode(nil)
 	if spec.taskKind != "" {
 		task := db.ReserveBatchNodeParams{
@@ -61,7 +97,7 @@ func seedLiveWorkRow(t *testing.T, a *appPkg.App, spec liveWorkSeedSpec) {
 	if inputHash == "" {
 		inputHash = "hash-" + spec.toolCallID
 	}
-	_, err := session.NewBatchStore(a.DB()).Reserve(ctx, session.BatchReservation{
+	reserveBatch(t, a, session.BatchReservation{
 		Owner: spec.owner, Host: "batch-test-host", RunnerID: "lw-seed-runner",
 		ToolCallID: spec.toolCallID, InputHash: inputHash, Sequence: 1,
 		Root: session.BatchReservationNode{Values: db.ReserveBatchNodeParams{
@@ -69,7 +105,6 @@ func seedLiveWorkRow(t *testing.T, a *appPkg.App, spec liveWorkSeedSpec) {
 			State: spec.state, ControlState: "none",
 		}, Children: children},
 	})
-	require.NoError(t, err)
 }
 
 // projectLiveWorkRoot settles one seeded root — every node of it — to the
@@ -77,7 +112,7 @@ func seedLiveWorkRow(t *testing.T, a *appPkg.App, spec liveWorkSeedSpec) {
 func projectLiveWorkRoot(t *testing.T, a *appPkg.App, owner, toolCallID, state string) {
 	t.Helper()
 	ctx := t.Context()
-	q := db.New(a.DB())
+	q := db.New(ownerDB(t, a, owner))
 	root, err := q.GetLiveBatchRoot(ctx, db.GetLiveBatchRootParams{
 		OwnerSessionID: owner, ToolCallID: sql.NullString{String: toolCallID, Valid: true},
 	})
@@ -89,7 +124,7 @@ func projectLiveWorkRoot(t *testing.T, a *appPkg.App, owner, toolCallID, state s
 	for _, n := range nodes {
 		updates = append(updates, db.ProjectBatchNodeParams{NodeID: n.NodeID, State: state, ControlState: "none"})
 	}
-	require.NoError(t, session.NewBatchStore(a.DB()).Project(ctx, session.BatchProjection{
+	require.NoError(t, session.NewBatchStore(ownerDB(t, a, owner)).Project(ctx, session.BatchProjection{
 		Host: root.HostID, RunnerID: root.RunnerID, Sequence: root.ProjectionSequence + 1,
 		Roots: []session.BatchRootProjection{{Owner: owner, Root: root.RootID, Updates: updates}},
 	}))
@@ -112,7 +147,7 @@ func seedLiveWorkTerminal(t *testing.T, a *appPkg.App, spec liveWorkSeedSpec, st
 	case "failed":
 		cause = jobbatch.CauseStopOnFail
 	}
-	q := db.New(a.DB())
+	q := db.New(ownerDB(t, a, spec.owner))
 	root, err := q.GetLiveBatchRoot(ctx, db.GetLiveBatchRootParams{
 		OwnerSessionID: spec.owner, ToolCallID: sql.NullString{String: spec.toolCallID, Valid: true},
 	})
@@ -123,7 +158,7 @@ func seedLiveWorkTerminal(t *testing.T, a *appPkg.App, spec liveWorkSeedSpec, st
 	for _, node := range nodes {
 		updates = append(updates, db.ProjectBatchNodeParams{NodeID: node.NodeID, State: state, Cause: string(cause), ControlState: "none"})
 	}
-	require.NoError(t, session.NewBatchStore(a.DB()).Project(ctx, session.BatchProjection{
+	require.NoError(t, session.NewBatchStore(ownerDB(t, a, spec.owner)).Project(ctx, session.BatchProjection{
 		Host: root.HostID, RunnerID: root.RunnerID, Sequence: root.ProjectionSequence + 1,
 		Roots: []session.BatchRootProjection{{Owner: spec.owner, Root: root.RootID, Updates: updates}},
 	}))

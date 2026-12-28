@@ -576,7 +576,7 @@ func TestBatchHostStore_LockedHostFaultThenRecovery(t *testing.T) {
 	// (batch_recovery.go:74-75) and the announced root takes the
 	// terminal-interruption arm (batch_recovery.go:77+ via
 	// BatchRecoveryInterrupt, batch_recovery.sql:18-26).
-	stopStore := session.NewBatchStore(app.DB())
+	stopStore := session.NewBatchStore(app.DB()).Routed(app.Sessions)
 	targetUnannounced := session.BatchControlTarget{
 		Owner: "r12f-parent", Host: hostID, Root: rootID, Node: rootID,
 	}
@@ -660,11 +660,13 @@ func TestLiveSessionDrivers_LockProbe(t *testing.T) {
 	// host identity through the drain gate.
 	require.NoError(t, h.app.batchHostStore().ClaimSessionDriver(ctx, sess.ID))
 	siblingStore := sessionhosts.NewHostStore(h.app.DB(), h.dataDir, 6161, "sibling")
+	siblingStore.RouteSessions(session.NewBatchStore(h.app.DB()).Routed(h.app.Sessions).TreeWriter)
 	t.Cleanup(func() { _ = siblingStore.Close(context.Background()) })
 	sibling, err := h.app.Sessions.Create(ctx, "flagon-sibling")
 	require.NoError(t, err)
 	require.NoError(t, siblingStore.ClaimSessionDriver(ctx, sibling.ID))
 	deadStore := sessionhosts.NewHostStore(h.app.DB(), h.dataDir, 4242, "dead")
+	deadStore.RouteSessions(session.NewBatchStore(h.app.DB()).Routed(h.app.Sessions).TreeWriter)
 	dead, err := h.app.Sessions.Create(ctx, "flagon-dead")
 	require.NoError(t, err)
 	require.NoError(t, deadStore.ClaimSessionDriver(ctx, dead.ID))

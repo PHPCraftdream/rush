@@ -15,7 +15,6 @@ import (
 // Question upkeep reaches tree databases: a question left open on a settled node
 // is closed. Fails without the EachTreeWriter call in maintainQuestions.
 func TestMaintainQuestionsReachesTrees(t *testing.T) {
-	t.Setenv(treestore.SwitchEnv, "1")
 	ctx := context.Background()
 	data := t.TempDir()
 	shared, err := db.Connect(ctx, data)

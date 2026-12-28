@@ -145,7 +145,7 @@ func TestReviewerPassCustomProviderBuildsAndReleasesConstruction(t *testing.T) {
 	// read with "node source unavailable" and fails the launch closed).
 	cutoverWriter := application.batchCutoverWriter()
 	agent.BindCoordinatorBatchCutoverFacts(application.AgentCoordinator,
-		agent.NewBatchCutoverNodeFacts(session.NewBatchStore(cutoverWriter),
+		agent.NewBatchCutoverNodeFacts(session.NewBatchStore(cutoverWriter).Routed(application.Sessions),
 			application.batchLiveReader, cutoverWriter))
 
 	sess, err := application.Sessions.Create(context.Background(), "reviewer-scope")

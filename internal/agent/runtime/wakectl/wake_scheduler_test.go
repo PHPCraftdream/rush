@@ -626,7 +626,6 @@ func newWakeScheduler(store *sessionwake.WakeScheduleStore, leaseOwner string, w
 // schedule, and the first successful tick after the refusal is removed must
 // fire the occurrence and clear the claim-failure latch.
 func TestTreeClaimBackoffRecovery(t *testing.T) {
-	t.Setenv(treestore.SwitchEnv, "1")
 	// Capture the scheduler's slog output: the claim-failure latch is
 	// observable only through the single latched log line.
 	var logBuf bytes.Buffer

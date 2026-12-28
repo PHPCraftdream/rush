@@ -17,10 +17,12 @@ import (
 	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/session"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	sessionwake "github.com/PHPCraftdream/rush/internal/session/state/sessionwake"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 )
 
 // DBConnectForTest opens the migrated sqlite DB for dataDir and registers
@@ -33,6 +35,38 @@ func DBConnectForTest(t *testing.T, dataDir string) (*sql.DB, error) {
 		t.Cleanup(func() { _ = db.Release(dataDir) })
 	}
 	return conn, err
+}
+
+// RoutedBatchStore is the batch store over a's shared writer routed through
+// a.Sessions.
+func RoutedBatchStore(a *app.App) *session.BatchStore {
+	return session.NewBatchStore(a.DB()).Routed(a.Sessions)
+}
+
+// OwnerBatchStore is an unrouted batch store bound to the database holding
+// owner. The routed store's OwnerWriter lease stays live until test cleanup.
+func OwnerBatchStore(t *testing.T, a *app.App, owner string) *session.BatchStore {
+	t.Helper()
+	writer, release, err := RoutedBatchStore(a).OwnerWriter(t.Context(), owner, a.DB())
+	require.NoError(t, err)
+	t.Cleanup(release)
+	return session.NewBatchStore(writer)
+}
+
+// FreshOwnerDB routes an owner through a newly opened tree store, independent
+// of any App that may already have been shut down. The owner lease is released
+// before the router is closed.
+func FreshOwnerDB(t *testing.T, dataDir string, shared *sql.DB, id string) *sql.DB {
+	t.Helper()
+	trees := treestore.OpenForLayout(context.Background(), dataDir, "per_tree")
+	if trees != nil {
+		t.Cleanup(func() { _ = trees.Close() })
+	}
+	store := session.NewBatchStore(shared).Routed(routed.Trees{Store: trees})
+	writer, release, err := store.OwnerWriter(t.Context(), id, shared)
+	require.NoError(t, err)
+	t.Cleanup(release)
+	return writer
 }
 
 // NewDeadHostStore opens a HostStore on dataDir for a (possibly dead) pid,
@@ -128,10 +162,11 @@ func NewWhyDescendantTestApp(t *testing.T) (a *app.App, s coresession.Service, m
 func BatchSeedHost(t *testing.T, a *app.App) (string, *session.BatchStore) {
 	t.Helper()
 	store := sessionhosts.NewHostStore(a.DB(), a.DataDirectory(), os.Getpid(), "batch-seed-fixture")
+	store.RouteSessions(RoutedBatchStore(a).TreeWriter)
 	t.Cleanup(func() { _ = store.Close(context.Background()) })
 	host, err := store.EnsureHost(context.Background())
 	require.NoError(t, err)
-	return host, session.NewBatchStore(a.DB())
+	return host, RoutedBatchStore(a)
 }
 
 // ClaimDelegation seeds the "parentID is waiting on childID" fact: a live
@@ -143,8 +178,8 @@ func BatchSeedHost(t *testing.T, a *app.App) (string, *session.BatchStore) {
 // (sessions_why_descendant_test.go).
 func ClaimDelegation(t *testing.T, a *app.App, parentID, toolCallID, childID string) {
 	t.Helper()
-	host, bs := BatchSeedHost(t, a)
-	_, err := bs.Reserve(context.Background(), session.BatchReservation{
+	host, _ := BatchSeedHost(t, a)
+	_, err := OwnerBatchStore(t, a, parentID).Reserve(context.Background(), session.BatchReservation{
 		Owner: parentID, Host: host, RunnerID: "claim-delegation-runner",
 		ToolCallID: toolCallID, InputHash: "hash-" + toolCallID, Sequence: 1,
 		Root: session.BatchReservationNode{Values: db.ReserveBatchNodeParams{

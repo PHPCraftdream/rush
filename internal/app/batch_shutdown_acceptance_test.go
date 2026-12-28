@@ -370,7 +370,7 @@ func newShutdownAcceptanceAppWithDecorator(t *testing.T, forced bool, handler ht
 
 	appCutoverWriter := application.batchCutoverWriter()
 	agent.BindCoordinatorBatchCutoverFacts(application.AgentCoordinator,
-		agent.NewBatchCutoverNodeFacts(session.NewBatchStore(appCutoverWriter), application.batchLiveReader, appCutoverWriter))
+		agent.NewBatchCutoverNodeFacts(session.NewBatchStore(appCutoverWriter).Routed(application.Sessions), application.batchLiveReader, appCutoverWriter))
 
 	require.NotNil(t, application.batchInstall, "batch-only: the batch runtime is installed through the app install path")
 	// REAL runner budgets, not zeros: a zero CommitTimeout/ControlTimeout/
@@ -526,12 +526,15 @@ func TestShutdownForcedPreservesHostLockWriterAndProvider(t *testing.T) {
 	// blocked inside the provider call: the full tree — the batch root row
 	// (parent NULL) and its task child — is still running.
 	var nonterminal, roots int
-	require.NoError(t, h.app.DB().QueryRowContext(context.Background(),
+	writer, release, err := session.NewBatchStore(h.app.DB()).Routed(h.app.Sessions).OwnerWriter(context.Background(), h.sessionID, h.app.DB())
+	require.NoError(t, err)
+	require.NoError(t, writer.QueryRowContext(context.Background(),
 		`SELECT
 			count(*) FILTER (WHERE parent_id IS NULL),
 			count(*)
 		 FROM batch_nodes WHERE owner_session_id = ?1 AND state IN ('pending', 'starting', 'running', 'cancelling')`,
 		h.sessionID).Scan(&roots, &nonterminal))
+	release()
 	// State+shape is the durable live-tree oracle; kind spelling is an
 	// internal projection detail.
 	require.Equal(t, 2, nonterminal, "the batch root and its single task child are live in the real store")
@@ -564,12 +567,15 @@ func TestShutdownForcedPreservesHostLockWriterAndProvider(t *testing.T) {
 	// (state+shape is the durable live-tree oracle, kind spelling is an
 	// internal projection detail): batch root parent NULL + its single
 	// child, same shape as above.
-	require.NoError(t, h.app.DB().QueryRowContext(context.Background(),
+	writer, release, err = session.NewBatchStore(h.app.DB()).Routed(h.app.Sessions).OwnerWriter(context.Background(), h.sessionID, h.app.DB())
+	require.NoError(t, err)
+	require.NoError(t, writer.QueryRowContext(context.Background(),
 		`SELECT
 			count(*) FILTER (WHERE parent_id IS NULL),
 			count(*)
 		 FROM batch_nodes WHERE owner_session_id = ?1 AND state IN ('pending', 'starting', 'running', 'cancelling')`,
 		h.sessionID).Scan(&roots, &nonterminal))
+	release()
 	require.Equal(t, 2, nonterminal, "the forced shutdown preserved the live root and its single child")
 	require.Equal(t, 1, roots, "the forced shutdown preserved the live batch root")
 
@@ -664,40 +670,10 @@ func TestShutdownBlockedPhysicalDisposePreservesResources(t *testing.T) {
 	}
 }
 
-// TestShutdownGracefulWaitsForInFlightWorkBeforeRelease: graceful shutdown
-// with work IN FLIGHT (not run-to-completion like
-// TestShutdownGracefulReleasesRealWriterAndHostLock). Two test-owned gates:
-// the provider's physical fs_write is blocked (the batch tree is durably
-// running in the real store), and the runner's Dispose of the gated
-// execution is blocked. ShutdownWithResult is driven on a goroutine WHILE
-// both gates are held: the drain must WAIT — mid-hold, the OS host lock is
-// still held (kernel-attested probe) and the DB writer still answers, i.e.
-// NOTHING has been released beneath the outstanding execution. Releasing the
-// gates within the graceful budget (BatchDrainTimeout) lets the disposal
-// of the in-flight execution finish BEFORE the drain returns and releaseAll
-// runs; the shutdown completes graceful (Forced=false) with the disposal
-// observed first, then the host lock gone and the writer released. The
-// ordering is proven directly: the provider gate alone is opened first, the
-// gated Dispose blocks mid-shutdown, and WHILE it is blocked the writer ping
-// still succeeds and the in-process shared-lock probe still reports Alive —
-// i.e. releaseAll (host release, fence recheck, writer release) had not run.
-//
-// Bounded by construction: every mid-drain observation is a SINGLE event
-// check (ONE writer ping, ONE sessionhosts.ProbeHostLockShared call — the
-// unguarded lock-level shared probe, internal/session/host_lock.go:243) — no
-// fixed sleeps, no subprocess probes inside the drain window — so the whole
-// observation sequence cannot approach BatchDrainTimeout = 5s
-// (internal/app/app_batch_install.go:27) and a slow probe can never push a
-// correct production run onto the Forced path. probeHostInChild (a
-// subprocess probe, 30s-bounded) is used only AFTER the drain budget has
-// ended (the post-drain released-state assert).
-//
-// Mutations caught:
-//   - releasing resources before Dispose (releaseAll running ahead of the
-//     gated Dispose): the while-blocked probe flips to Dead and the writer
-//     ping fails — both fail their mid-hold require.
-//   - skipping Dispose of the in-flight execution: the drain would return
-//     without disposeDone closing, and the disposeDone wait below times out.
+// TestShutdownGracefulWaitsForInFlightWorkBeforeRelease pins graceful drain
+// ordering with provider and Dispose gates. It releases the owner lease before
+// shutdown, then independently reopens the actual tree database afterward.
+// Shared host-lock probes remain the resource-ordering oracle.
 func TestShutdownGracefulWaitsForInFlightWorkBeforeRelease(t *testing.T) {
 	// Dispose-side gate (decorator) + its completion signal.
 	disposeEntered := make(chan struct{}, 1)
@@ -739,16 +715,18 @@ func TestShutdownGracefulWaitsForInFlightWorkBeforeRelease(t *testing.T) {
 		require.FailNow(t, "the provider WriteFile never entered the gate through the real executor")
 	}
 
-	// The in-flight work is accepted and observable as PERSISTED running
-	// state: the batch root row (parent NULL) and its single task child are
-	// nonterminal in the real store (same durable oracle as the forced test).
 	var nonterminal, roots int
-	require.NoError(t, h.app.DB().QueryRowContext(context.Background(),
+	var treeDBPath string
+	writer, release, err := session.NewBatchStore(h.app.DB()).Routed(h.app.Sessions).OwnerWriter(context.Background(), h.sessionID, h.app.DB())
+	require.NoError(t, err)
+	require.NoError(t, writer.QueryRowContext(context.Background(), "PRAGMA database_list").Scan(new(int), new(string), &treeDBPath))
+	require.NoError(t, writer.QueryRowContext(context.Background(),
 		`SELECT
 			count(*) FILTER (WHERE parent_id IS NULL),
 			count(*)
 		 FROM batch_nodes WHERE owner_session_id = ?1 AND state IN ('pending', 'starting', 'running', 'cancelling')`,
 		h.sessionID).Scan(&roots, &nonterminal))
+	release()
 	require.Equal(t, 2, nonterminal, "the in-flight batch root and its task child are live in the real store")
 	require.Equal(t, 1, roots, "the batch root row is live in the real store")
 
@@ -824,7 +802,7 @@ func TestShutdownGracefulWaitsForInFlightWorkBeforeRelease(t *testing.T) {
 	require.Equal(t, session.HostStatusDead, probeHostInChild(t, h.dataDir, h.hostID),
 		"graceful shutdown released the real host lock after the in-flight disposal")
 	originalDB := h.app.DB()
-	err := originalDB.PingContext(context.Background())
+	err = originalDB.PingContext(context.Background())
 	require.Error(t, err, "the pre-shutdown application DB handle must be closed")
 	// Every later query runs on a FRESH pooled handle: h.app.DB() still
 	// closes over the closed original connection (internal/app/app.go:357),
@@ -834,14 +812,18 @@ func TestShutdownGracefulWaitsForInFlightWorkBeforeRelease(t *testing.T) {
 	require.NoError(t, freshConn.PingContext(context.Background()))
 	require.Zero(t, h.provider.closeCount(), "Rush borrows the provider and never closes it")
 
-	// The in-flight tree settled: nothing nonterminal remains (queried
-	// through freshConn, NOT the closed original handle).
-	require.NoError(t, freshConn.QueryRowContext(context.Background(),
+	// The in-flight tree settled: nothing nonterminal remains. Reopen the tree
+	// database directly; the app and its session router were closed at shutdown.
+	freshTree, err := sql.Open("sqlite", "file:"+filepath.ToSlash(treeDBPath)+"?mode=ro")
+	require.NoError(t, err)
+	require.NoError(t, freshTree.QueryRowContext(context.Background(),
 		`SELECT
 			count(*) FILTER (WHERE parent_id IS NULL),
 			count(*)
 		 FROM batch_nodes WHERE owner_session_id = ?1 AND state IN ('pending', 'starting', 'running', 'cancelling')`,
 		h.sessionID).Scan(&roots, &nonterminal))
+	require.NoError(t, freshTree.Close())
+
 	require.Zero(t, nonterminal, "the in-flight work settled during the graceful drain")
 	require.Zero(t, roots, "no live batch root remains after the graceful drain")
 	// Exactly one release per fresh Connect (internal/db/connect.go:366:
