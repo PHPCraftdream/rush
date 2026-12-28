@@ -140,7 +140,35 @@ func (s *Service) treeRoots(ctx context.Context, read func(store) ([]treeRoot, e
 		}
 		out[tree.TreeID] = roots
 	}
-	return out, s.tree.ReadNamed(ctx, open, fromTree)
+	return out, s.settledSince(ctx, out, s.tree.ReadNamed(ctx, open, fromTree))
+}
+
+// settledSince adds to out the trees err names whose summary can be believed by
+// now: another writer's mark stands while its own failed open is in progress.
+func (s *Service) settledSince(ctx context.Context, out map[string][]treeRoot, err error) error {
+	var unreadable *treestore.UnreadableError
+	if !errors.As(err, &unreadable) || len(unreadable.Sessions) == 0 {
+		return err
+	}
+	trusted, _, readErr := s.tree.Summaries(ctx)
+	if readErr != nil {
+		return err
+	}
+	left := slices.Clone(unreadable.Sessions)
+	for _, tree := range trusted {
+		i := slices.Index(left, tree.TreeID)
+		if i < 0 {
+			continue
+		}
+		if roots, err := decodeRoots(tree.Sessions); err == nil {
+			out[tree.TreeID] = roots
+			left = slices.Delete(left, i, i+1)
+		}
+	}
+	if len(left) == 0 {
+		return nil
+	}
+	return &treestore.UnreadableError{Sessions: left, Err: unreadable.Err}
 }
 
 func decodeRoots(summaries []treestore.SessionSummary) ([]treeRoot, error) {
