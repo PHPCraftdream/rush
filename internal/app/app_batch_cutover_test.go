@@ -16,6 +16,8 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
+
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
 
 	"github.com/PHPCraftdream/rush/internal/session"
@@ -52,6 +54,29 @@ func ownerDB(t *testing.T, application *App, sessionID string) *sql.DB {
 	require.NoError(t, err)
 	t.Cleanup(release)
 	return writer
+}
+
+// batchFixtureStore is the unrouted store of owner's database: Reserve and
+// Project leave that choice to the caller.
+func batchFixtureStore(t *testing.T, application *App, owner string) *session.BatchStore {
+	t.Helper()
+	return session.NewBatchStore(ownerDB(t, application, owner))
+}
+
+// reserveBatch reserves in the owner's database and indexes a tree root, as the
+// commit path does.
+func reserveBatch(t *testing.T, application *App, p session.BatchReservation) session.BatchReservationResult {
+	t.Helper()
+	ctx := context.Background()
+	res, err := batchFixtureStore(t, application, p.Owner).Reserve(ctx, p)
+	require.NoError(t, err)
+	trees := application.Sessions.(interface{ Trees() *treestore.Store }).Trees()
+	treeID, err := trees.ResidentTree(ctx, p.Owner)
+	require.NoError(t, err)
+	if treeID != "" {
+		require.NoError(t, trees.AddRoot(ctx, res.Snapshot.Root.RootID, treeID))
+	}
+	return res
 }
 
 // insertBatchNode is the first schema assertion of every test using it: the
