@@ -2,6 +2,7 @@ package treestore
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -81,4 +82,35 @@ func TestWalksOfTwoProcessesLetATreeSettle(t *testing.T) {
 	}
 	require.Zero(t, countRows(t, a, "tree_dirty"))
 	requireTrusted(t, a, "old")
+}
+
+// Fails if SummariesOf or WithShared reads the registry once per id, or Route
+// reads it again for a session WithShared found in the shared store.
+func TestManySessionsAreLookedUpAtOnce(t *testing.T) {
+	ctx := context.Background()
+	dataDir := newSummarized(t)
+	s := summaryStore(t, dataDir, titles)
+	var lookups atomic.Int64
+	ctx = CountLookups(ctx, &lookups)
+	ids := []string{"root", "shared-1", "shared-2", "root"}
+
+	got, err := s.SummariesOf(ctx, ids)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.Equal(t, "old", string(got["root"].Row))
+	ctx = s.WithShared(ctx, ids)
+	require.EqualValues(t, 2, lookups.Load())
+
+	shared := sharedConns(t)
+	for _, id := range []string{"shared-1", "shared-2"} {
+		conns, release, err := s.Route(ctx, id, shared)
+		require.NoError(t, err)
+		require.Equal(t, shared, conns)
+		release()
+	}
+	require.EqualValues(t, 2, lookups.Load())
+	conns, release, err := s.Route(ctx, "root", shared)
+	require.NoError(t, err)
+	require.NotEqual(t, shared, conns)
+	release()
 }

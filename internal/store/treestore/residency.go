@@ -111,6 +111,7 @@ func (s *Store) locate(ctx context.Context, sessionID string) (treeID, residency
 	if s.unavailable != nil {
 		return "", "", s.unavailable
 	}
+	countLookup(ctx)
 	err = s.registry.QueryRowContext(ctx, `SELECT t.tree_id, t.residency FROM session_index i JOIN trees t ON t.tree_id = i.tree_id WHERE i.session_id = ?`,
 		sessionID).Scan(&treeID, &residency)
 	if errors.Is(err, sql.ErrNoRows) {
