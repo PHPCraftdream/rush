@@ -1,15 +1,5 @@
-// Package queuewire is the branch-5 app-side wiring of the web server queue
-// (docs/plans/2026-12-26-web-server-queue-plan.md): it lives beside app.New
-// (which must not grow) and owns the adapter seams the plan gives this
-// branch — the dispatcher's piggyback on the real pump's scan (§2.2, no
-// second ticker or scheduler), the workspace scoping of §2.2/§4.6, valid
-// SessionAgentCallData for the promoted pump rows, the plan-3.2 startup
-// reconciliation run BEFORE the wire capability is gated on, and the
-// Phase E boundary (Materialize + BeginExecution at the owned pre-provider
-// boundary) plus outcome settling independent of the generic pump ack.
-// There is deliberately no package-level mutable state: the wired set is
-// returned to the App, which exposes the per-app gate (App.QueueWired /
-// App.QueueKick), and the per-session tree residency check (App.QueueSessionTreeResident).
+// Package queuewire is the app-side wiring of the web server queue.
+// It owns the adapter seams while remaining below app in the layer order.
 package queuewire
 
 import (
@@ -50,18 +40,10 @@ type Params struct {
 	// Finalize is the app's marked-finalization-queue hook, run by the
 	// adapter before any rebuild (moved with the adapter from app.go).
 	Finalize func(context.Context, agent.Coordinator, coresession.SessionAgentCallData) (bool, *any, error)
-	// Messages serves the Phase E transcript inserts; DataDir authors the
-	// deterministic attachment paths (plan §4.2); Handles routes a
-	// session's own database handle (shared store or per-tree);
-	// TreeResident is the app's routing seam (routed.Service.TreeResident):
-	// only SHARED-store sessions are runtime-reconciled/promoted by the
-	// scan hook, and a web row for a tree-resident session FAILS CLOSED at
-	// the adapter (an old durable web row in a tree database was never
-	// admitted by this wiring).
+	// Messages serves Phase E transcript inserts; DataDir authors attachment paths.
 	Messages      message.Service
 	DataDir       func() string
 	Handles       queueplan.HandlesFunc
-	TreeResident  func(ctx context.Context, sessionID string) bool
 	WorkspaceRoot string
 	Home          bool
 }
@@ -75,7 +57,6 @@ type Wired struct {
 	workspaceRoot string
 	home          bool
 	handles       queueplan.HandlesFunc
-	treeResident  func(ctx context.Context, sessionID string) bool
 	executor      *queueplan.Executor
 	dispatcher    *queueplan.Dispatcher
 	// tokens is the branch-6 plan-2.3a RAM token registry (boot-scoped,
@@ -115,7 +96,6 @@ func Wire(p Params) *Wired {
 		workspaceRoot: p.WorkspaceRoot,
 		home:          p.Home,
 		handles:       p.Handles,
-		treeResident:  p.TreeResident,
 	}
 	store := queueplan.NewStore(queueplan.DefaultQuota())
 	instance := "pump-" + uuid.NewString()
@@ -130,9 +110,7 @@ func Wire(p Params) *Wired {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	w.gateOpen = w.reconcile(ctx)
-	// Reconcile strictly precedes runtime promotion: the pump is built
-	// (and started by the caller) only after this returns, and ScanHook
-	// refuses to promote before reconciled is set.
+	// Reconcile strictly precedes runtime promotion.
 	w.reconciled = true
 
 	w.Pump = runq.NewRunQueuePump(runq.RunQueuePumpConfig{
@@ -224,73 +202,65 @@ func (w *Wired) Owns(ctx context.Context, sessionID string) bool {
 }
 
 // ScanHook is the dispatcher's piggyback on the pump's periodic scan: one
-// pass over this process's sessions, promoting each OWNED session's ready
-// prefix. Failures are logged and skipped, never fatal, and the scan never
-// touches another checkout's queue rows (WS-1 scope).
+// pass over sessions with web queue rows, promoting each OWNED session's
+// ready prefix. Failures are logged and skipped, never fatal, and the scan
+// never touches another checkout's queue rows (WS-1 scope).
 func (w *Wired) ScanHook(ctx context.Context) {
 	if !w.reconciled {
-		// Plan §3.2: no promotion before the startup pass ran.
 		return
 	}
-	sessions, err := w.sessions.ListAll(ctx)
+	ids, err := webQueueSessions(ctx, w.sessions)
 	if err != nil {
 		slog.Warn("Web queue session scan failed", "error", err)
+		return
 	}
-	for _, sess := range sessions {
+	for _, id := range ids {
 		if ctx.Err() != nil {
 			return
+		}
+		sess, err := w.sessions.Get(ctx, id)
+		if err != nil {
+			slog.Warn("Web queue session lookup failed", "session_id", id, "error", err)
+			continue
 		}
 		if !coresession.Owns(sess.WorkspaceRoot, w.workspaceRoot, w.home) {
 			continue
 		}
-		// Non-shared sessions are filtered: tree-resident sessions are not
-		// runtime-reconciled or promoted by this scan (their queue rows,
-		// if any, belong to a per-tree database this wiring never admits
-		// into; see Begin's fail-closed mirror).
-		if w.treeResident != nil && w.treeResident(ctx, sess.ID) {
-			continue
-		}
 		// Runtime reconcile before EVERY promotion (plan §3.2): settle
 		// executing groups from their persisted outcome, unfreeze lease-lost
-		// pre-marker groups (expired leases included — Reconcile reads the
-		// live lease itself, so the pump's legacy expiry cleanup never has
-		// to run first for web rows). A failed reconcile skips the
-		// promotion; the next scan retries it.
-		if _, err := w.executor.Reconcile(ctx, sess.ID); err != nil {
-			slog.Warn("Web queue runtime reconcile failed", "session_id", sess.ID, "error", err)
+		// pre-marker groups (expired leases included). A failed reconcile
+		// skips the promotion; the next scan retries it.
+		if _, err := w.executor.Reconcile(ctx, id); err != nil {
+			slog.Warn("Web queue runtime reconcile failed", "session_id", id, "error", err)
 			continue
 		}
-		// Branch 6 crash reconciliation (plan 2.3b step 3): durable and
-		// cross-process safe — the guarded deadline claim inside
-		// ReconcileIntents only ever wins against an ABANDONED intent, so
-		// a live sender in any process is never raced. A failure skips
-		// only this session's promotion; the next scan retries it.
-		if n, ierr := w.executor.ReconcileIntents(ctx, sess.ID); ierr != nil {
-			slog.Warn("Web queue intent reconcile failed", "session_id", sess.ID, "error", ierr)
+		// Plan 2.3b step 3: the guarded deadline claim only ever wins against
+		// an ABANDONED intent, so a live sender in any process is never raced.
+		if n, ierr := w.executor.ReconcileIntents(ctx, id); ierr != nil {
+			slog.Warn("Web queue intent reconcile failed", "session_id", id, "error", ierr)
 			continue
 		} else if n > 0 {
-			slog.Info("Web queue interrupt intents reconciled", "session_id", sess.ID, "uncertain", n)
+			slog.Info("Web queue interrupt intents reconciled", "session_id", id, "uncertain", n)
 		}
-		// Branch 7 (plan 2.3b step 3/4): an intent whose generation ended is
-		// released, or settled uncertain once consumed.
-		if n, ierr := w.executor.ReconcileInjects(ctx, sess.ID, w.injectLive(sess.ID)); ierr != nil {
-			slog.Warn("Web queue inject reconcile failed", "session_id", sess.ID, "error", ierr)
+		// Plan 2.3b step 3/4: an intent whose generation ended is released, or
+		// settled uncertain once consumed.
+		if n, ierr := w.executor.ReconcileInjects(ctx, id, w.injectLive(id)); ierr != nil {
+			slog.Warn("Web queue inject reconcile failed", "session_id", id, "error", ierr)
 			continue
 		} else if n > 0 {
-			slog.Info("Web queue inject intents reconciled", "session_id", sess.ID, "expired", n)
+			slog.Info("Web queue inject intents reconciled", "session_id", id, "expired", n)
 		}
-		if _, _, err := w.dispatcher.Promote(ctx, sess.ID); err != nil {
-			slog.Warn("Web queue promotion failed", "session_id", sess.ID, "error", err)
+		if _, _, err := w.dispatcher.Promote(ctx, id); err != nil {
+			slog.Warn("Web queue promotion failed", "session_id", id, "error", err)
 		}
 	}
 }
 
-// callData authors a promoted pump row's call data: a VALID
-// SessionAgentCallData (the pump JSON-unmarshals it verbatim), with the
-// joined prompt, the web origin, the web-turn opt-in policy and the
-// execution id as the logical call id. Attachments stay out: Phase P
-// persists text only; Phase E materializes and authors the real prompt and
-// attachments at the owned boundary.
+// callData authors a promoted pump row's valid session call data (the pump
+// JSON-unmarshals it verbatim), with the joined prompt, web origin, web-turn
+// opt-in policy and execution id as the logical call id. Attachments stay
+// out: Phase P persists text only; Phase E materializes and authors the real
+// prompt and attachments at the owned boundary.
 func (w *Wired) callData(executionID, sessionID, joined string) (string, error) {
 	data := coresession.SessionAgentCallData{
 		SessionID:     sessionID,
@@ -309,6 +279,25 @@ func (w *Wired) callData(executionID, sessionID, joined string) (string, error) 
 	return string(b), nil
 }
 
+// webQueueSessions finds candidate sessions in the shared and tree databases.
+// Non-routed services retain the ListAll fallback.
+func webQueueSessions(ctx context.Context, sessions coresession.Service) ([]string, error) {
+	if routed, ok := sessions.(interface {
+		WebQueueSessions(context.Context) ([]string, error)
+	}); ok {
+		return routed.WebQueueSessions(ctx)
+	}
+	all, err := sessions.ListAll(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(all))
+	for _, sess := range all {
+		ids = append(ids, sess.ID)
+	}
+	return ids, nil
+}
+
 // reconcile is the plan-3.2 startup pass over OWNED sessions, run before
 // the wire capability is gated on: settle executing groups from their
 // persisted outcome, unfreeze lease-lost pre-marker groups. Returns false
@@ -316,15 +305,20 @@ func (w *Wired) callData(executionID, sessionID, joined string) (string, error) 
 // scan or any failed per-session reconcile leaves the persisted queue
 // state unverified, so nothing new may be admitted against it.
 func (w *Wired) reconcile(ctx context.Context) bool {
-	sessions, err := w.sessions.ListAll(ctx)
+	ids, err := webQueueSessions(ctx, w.sessions)
 	if err != nil {
 		slog.Warn("Web queue reconcile scan failed", "error", err)
 		return false
 	}
 	ok := true
-	for _, sess := range sessions {
+	for _, id := range ids {
 		if ctx.Err() != nil {
 			return false
+		}
+		sess, err := w.sessions.Get(ctx, id)
+		if err != nil {
+			ok = false
+			continue
 		}
 		if !coresession.Owns(sess.WorkspaceRoot, w.workspaceRoot, w.home) {
 			continue
@@ -335,8 +329,7 @@ func (w *Wired) reconcile(ctx context.Context) bool {
 			ok = false
 			continue
 		}
-		// Branch 6: the startup pass owns the signal-window reconciliation
-		// too — an unverified intent backlog keeps the gate closed (the
+		// An unverified intent or inject backlog keeps the gate closed (the
 		// plan-3.2 reconcile-before-enabling rule).
 		if n, ierr := w.executor.ReconcileIntents(ctx, sess.ID); ierr != nil {
 			slog.Warn("Web queue intent reconcile failed", "session_id", sess.ID, "error", ierr)
@@ -345,9 +338,6 @@ func (w *Wired) reconcile(ctx context.Context) bool {
 		} else if n > 0 {
 			slog.Info("Web queue interrupt intents reconciled", "session_id", sess.ID, "uncertain", n)
 		}
-		// Branch 7: the startup pass owns the inject release reconciliation
-		// too — an unverified inject backlog keeps the gate closed (the
-		// plan-3.2 reconcile-before-enabling rule).
 		if n, ierr := w.executor.ReconcileInjects(ctx, sess.ID, w.injectLive(sess.ID)); ierr != nil {
 			slog.Warn("Web queue inject reconcile failed", "session_id", sess.ID, "error", ierr)
 			ok = false
@@ -377,13 +367,6 @@ func (w *Wired) reconcile(ctx context.Context) bool {
 func (w *Wired) Begin(ctx context.Context, call *agentcall.SessionAgentCall, rowID string) error {
 	if w == nil {
 		return fmt.Errorf("web queue row %s: queue execution is not wired", rowID)
-	}
-	// Fail closed on an OLD durable web row for a tree-resident session:
-	// this wiring only admits and promotes shared-store sessions (see
-	// ScanHook), so a web row in a per-tree database predates the wiring
-	// and must never execute here.
-	if w.treeResident != nil && w.treeResident(ctx, call.SessionID) {
-		return fmt.Errorf("web queue row %s: session %s is tree-resident; old durable web rows never execute", rowID, call.SessionID)
 	}
 	fence, err := w.executionFence(ctx, call.SessionID, rowID)
 	if err != nil {
