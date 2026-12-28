@@ -14,6 +14,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"modernc.org/sqlite"
 )
 
@@ -289,13 +290,11 @@ func (d BatchCommitDiagnostics) Snapshot(err error) []any {
 		// Store SQL errors are returned directly. Do not walk arbitrary wrappers:
 		// their As/Unwrap methods may block or execute host code on the fatal path.
 		for _, cause := range fault.Unwrap() {
-			if sqlErr, ok := cause.(*sqlite.Error); ok && sqlErr != nil {
-				switch sqlErr.Code() & 0xff {
-				case 5:
-					classification = "sqlite_busy"
-				case 6:
-					classification = "sqlite_locked"
-				}
+			if class := commitCauseClass(cause); class != "" {
+				classification = class
+			}
+			if cause != jobbatch.ErrCommitFailed {
+				attrs = append(attrs, "commit_error_type", fmt.Sprintf("%T", cause))
 			}
 		}
 	} else {
@@ -311,6 +310,29 @@ func (d BatchCommitDiagnostics) Snapshot(err error) []any {
 			"pool_wait_duration_since_runtime_start", stats.WaitDuration-d.Baseline.WaitDuration)
 	}
 	return attrs
+}
+
+// commitCauseClass names a cause by identity or type, never by its text.
+func commitCauseClass(cause error) string {
+	if sqlErr, ok := cause.(*sqlite.Error); ok && sqlErr != nil {
+		switch code := sqlErr.Code() & 0xff; code {
+		case 5:
+			return "sqlite_busy"
+		case 6:
+			return "sqlite_locked"
+		default:
+			return fmt.Sprintf("sqlite_%d", code)
+		}
+	}
+	switch cause { //nolint:errorlint // arbitrary Is and Unwrap methods must not run here
+	case context.Canceled:
+		return "context_canceled"
+	case context.DeadlineExceeded:
+		return "context_deadline"
+	case treestore.ErrClosed:
+		return "tree_store_closed"
+	}
+	return ""
 }
 
 func BatchCommitSafeFaultText(err error) string {

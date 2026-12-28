@@ -144,8 +144,9 @@ func sessionsGcCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Comma
 	}
 	defer a.Shutdown()
 
+	// A child and its parent share a database, so a missing tree orphans nobody.
 	sessions, err := a.Sessions.ListAll(cmd.Context())
-	if err != nil {
+	if err = sesskit.TolerateUnreadable(os.Stderr, err); err != nil {
 		return fmt.Errorf("failed to list sessions: %w", err)
 	}
 

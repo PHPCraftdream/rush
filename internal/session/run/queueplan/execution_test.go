@@ -25,6 +25,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	runq "github.com/PHPCraftdream/rush/internal/session/run/sessionrun"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
@@ -603,4 +604,48 @@ func (f *execFixture) itemRevision(t *testing.T, itemID string) int64 {
 		`SELECT revision FROM web_queue_items WHERE id = ?`, itemID).Scan(&rev)
 	require.NoError(t, err)
 	return rev
+}
+
+// TestReconcileCountsFailedAttempts: a row the pump returned after a failed
+// execution keeps its identity and its count until the attempts are spent, then
+// the item fails with the reason; an expired lease is still re-promoted.
+//
+// MUTATION: failedAttempt returning false unfreezes the row on every scan, so
+// the count starts again and the item is retried forever.
+func TestReconcileCountsFailedAttempts(t *testing.T) {
+	f := newExecFixture(t)
+	item := f.admitItem(t, "op-attempts", "the provider is gone")
+	p, promoted, err := f.dispatch.Promote(t.Context(), f.sessionID)
+	require.NoError(t, err)
+	require.True(t, promoted)
+	nacked := func(attempts int, reason string) {
+		t.Helper()
+		_, err := f.conn.ExecContext(t.Context(),
+			`UPDATE session_run_queue SET status = 'pending', leased_by = NULL, attempts = ?, last_error = ? WHERE id = ?`,
+			attempts, reason, p.ExecutionID)
+		require.NoError(t, err)
+		_, err = f.exec.Reconcile(t.Context(), f.sessionID)
+		require.NoError(t, err)
+	}
+
+	nacked(runq.RunQueueMaxAttempts-1, "no such provider")
+	state, execID, _, _ := f.itemState(t, item.ID)
+	require.Equal(t, StateLeased, state)
+	require.Equal(t, p.ExecutionID, execID, "the pump retries the same execution")
+	require.Equal(t, 1, f.pumpRows(t))
+
+	nacked(runq.RunQueueMaxAttempts-1, "lease_expired")
+	state, _, _, _ = f.itemState(t, item.ID)
+	require.Equal(t, StatePending, state, "a lost executor is still re-promoted")
+
+	p, promoted, err = f.dispatch.Promote(t.Context(), f.sessionID)
+	require.NoError(t, err)
+	require.True(t, promoted)
+	nacked(runq.RunQueueMaxAttempts, "no such provider")
+	state, _, _, _ = f.itemState(t, item.ID)
+	require.Equal(t, StateFailed, state)
+	require.Zero(t, f.pumpRows(t), "a spent execution leaves no row to run")
+	var reason string
+	require.NoError(t, f.conn.QueryRowContext(t.Context(), `SELECT last_error FROM web_queue_items WHERE id = ?`, item.ID).Scan(&reason))
+	require.Equal(t, "no such provider", reason)
 }
