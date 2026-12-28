@@ -1,22 +1,12 @@
 package wsapi_test
 
-// Real app + public socket + fake provider happy path for the web queue
-// (branch 5 of docs/plans/2026-12-26-web-server-queue-plan.md, plan §5.2
-// "Positive" and §6): enqueue over a REAL WS gate, the pump's scan hook promotes the ready prefix (Phase P), the
-// pump executes the durable row through the REAL coordinator, and the
-// queuewire Phase E boundary (internal/app/queuewire/wire.go) inserts the
-// deterministic joined user row at the owned pre-provider boundary, then
-// settles execution_outcome independently of the pump ack. No fake
-// executor: every step is the production path (queue admission gate ->
-// dispatcher -> pump -> coordinator -> queuewire.Begin/BeginExecution ->
-// provider -> queuewire.Settle/SettleExecution).
+// Real app/socket/provider happy path for the web queue: the pump promotes
+// admitted work and the real coordinator executes through queuewire. No fake
+// executor; the production path runs admission through settlement.
 //
-// The provider fake is the WS/HTTP integration harness's in-process SSE
-// provider (internal/serve/server/server/api_batch_fixture_test.go): an
-// httptest openaicompat server persisted in the workspace rush.json, so a
-// config reload (token writes trigger one) cannot lose it. The socket
-// plumbing (isolation, listener, token, dial, frame codec) is the
-// queue_wire_test.go harness, reused directly.
+// The provider fake is an in-process SSE server persisted in the workspace
+// rush.json, so config reloads retain it. The socket harness reuses
+// queue_wire_test.go's isolation, listener, token, dial, and frame helpers.
 
 import (
 	"context"
@@ -137,6 +127,10 @@ func queueExecFailingProvider(calls *atomic.Int32) http.HandlerFunc {
 // standard wire fixture (same fields the frame helpers take) and the
 // non-title provider call counter.
 func newQueueExecutionWireFixture(t *testing.T, provider func(calls *atomic.Int32) http.HandlerFunc) (*queueWireFixture, *atomic.Int32) {
+	return newQueueExecutionWireFixtureLayout(t, "single", provider)
+}
+
+func newQueueExecutionWireFixtureLayout(t *testing.T, layout string, provider func(calls *atomic.Int32) http.HandlerFunc) (*queueWireFixture, *atomic.Int32) {
 	t.Helper()
 	isolate := t.TempDir()
 	t.Setenv("XDG_DATA_HOME", isolate)
@@ -159,7 +153,7 @@ func newQueueExecutionWireFixture(t *testing.T, provider func(calls *atomic.Int3
 	var calls atomic.Int32
 	provSrv := httptest.NewServer(provider(&calls))
 	t.Cleanup(provSrv.Close)
-	workspaceCfg, err := json.Marshal(map[string]any{
+	workspaceCfg := map[string]any{
 		"models": map[string]any{
 			"smart": map[string]any{"provider": "openaicompat", "model": "probe"},
 			"fast":  map[string]any{"provider": "openaicompat", "model": "probe"},
@@ -168,9 +162,11 @@ func newQueueExecutionWireFixture(t *testing.T, provider func(calls *atomic.Int3
 			"type": openaicompat.Name, "base_url": provSrv.URL, "api_key": "probe",
 			"models": []catwalk.Model{{ID: "probe", Name: "probe", ContextWindow: 200000, DefaultMaxTokens: 1000}},
 		}},
-	})
+		"options": map[string]any{"store": map[string]any{"layout": layout}},
+	}
+	encodedCfg, err := json.Marshal(workspaceCfg)
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "rush.json"), workspaceCfg, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "rush.json"), encodedCfg, 0o600))
 
 	cfg, err := config.Init(dataDir, dataDir, false)
 	require.NoError(t, err)
