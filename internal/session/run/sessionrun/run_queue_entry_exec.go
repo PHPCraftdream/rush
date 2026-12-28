@@ -783,7 +783,7 @@ func (p *RunQueuePump) executeEntrySync(ctx context.Context, leased *session.Run
 	if nackErr := p.cfg.Sessions.NackRunQueueEntry(dbCtx, leased.ID, p.cfg.PumpInstanceID, err.Error()); nackErr != nil {
 		slog.Error("run_queue_pump: nack failed", "id", leased.ID, "err", nackErr, "instance_id", p.cfg.PumpInstanceID)
 	}
-	slog.Debug("run_queue_pump: entry failed, will retry", "id", leased.ID, "session_id", leased.SessionID, "err", err, "attempts", leased.Attempts+1, "instance_id", p.cfg.PumpInstanceID)
+	slog.Warn("run_queue_pump: entry failed, will retry", "id", leased.ID, "session_id", leased.SessionID, "err", err, "attempts", leased.Attempts+1, "instance_id", p.cfg.PumpInstanceID)
 	ids, terminalID := resultIdentity()
 	return ids, terminalID, err
 }
