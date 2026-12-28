@@ -14,6 +14,9 @@ import (
 
 const registryName = "tree_registry.db"
 
+// ErrRegistryMissing marks a registry absent while per-tree folders remain.
+var ErrRegistryMissing = errors.New("tree registry is missing but tree folders exist")
+
 // ResidencyShared marks a tree whose session data is in the shared store.
 const ResidencyShared = "shared"
 
@@ -34,7 +37,7 @@ func OpenForLayout(ctx context.Context, dataDir, layout string) *Store {
 	if !fileMayExist(path) {
 		// Where the data is depends on the folders, not on this process's layout.
 		if orphans {
-			return unavailableStore(dir, fmt.Errorf("tree registry %s is missing but tree folders exist", path))
+			return unavailableStore(dir, fmt.Errorf("%w: %s", ErrRegistryMissing, path))
 		}
 		if !perTree {
 			return nil
@@ -55,6 +58,9 @@ func OpenForLayout(ctx context.Context, dataDir, layout string) *Store {
 // unavailableStore stands for a registry that must exist and cannot be used.
 func unavailableStore(dir string, cause error) *Store {
 	slog.Warn("Tree registry is unavailable", "error", cause)
+	if errors.Is(cause, ErrRegistryMissing) || damaged(cause) {
+		cause = fmt.Errorf("%w; run `rush sessions reindex` to rebuild it", cause)
+	}
 	return &Store{dir: dir, entries: make(map[string]*entry), reserve: true, unavailable: cause}
 }
 

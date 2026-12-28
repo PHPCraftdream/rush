@@ -287,7 +287,8 @@ func (s *Store) RepairSummaries(ctx context.Context, budget time.Duration) error
 	return &UnreadableError{Sessions: failed, Err: errors.Join(errs...)}
 }
 
-// Reindex drops every summary and summarizes every resident tree, without a
+// Reindex restores what the registry lost, rebuilding one that is missing or
+// damaged, then drops every summary and summarizes every resident tree, without a
 // budget. It removes no live writer's mark: such a tree is counted busy and that
 // writer summarizes it. Trees that fail stay unsummarized and are named in an
 // *UnreadableError.
@@ -296,7 +297,20 @@ func (s *Store) Reindex(ctx context.Context) (summarized, busy int, err error) {
 		return 0, 0, nil
 	}
 	if s.unavailable != nil {
-		return 0, 0, s.unavailable
+		s.mu.Lock()
+		summarize := s.summarizer
+		s.mu.Unlock()
+		if summarize == nil {
+			return 0, 0, s.unavailable
+		}
+		fresh, unlock, err := s.rebuildRegistry(ctx, summarize)
+		if err != nil {
+			return 0, 0, err
+		}
+		// Held to the end: a process that starts meanwhile must not see it half full.
+		defer unlock()
+		defer fresh.Close() //nolint:errcheck
+		return fresh.Reindex(ctx)
 	}
 	s.mu.Lock()
 	summarize, closed := s.summarizer, s.closed
@@ -307,6 +321,8 @@ func (s *Store) Reindex(ctx context.Context) (summarized, busy int, err error) {
 	case summarize == nil: // a read-only Store has none
 		return 0, 0, errors.New("tree store cannot summarize")
 	}
+	var failed []string
+	var errs []error
 	if err := s.inRegistry(ctx, func(tx *sql.Tx) error {
 		for _, query := range []string{`DELETE FROM session_summaries`, `DELETE FROM tree_summaries`} {
 			if _, err := tx.ExecContext(ctx, query); err != nil {
@@ -317,15 +333,25 @@ func (s *Store) Reindex(ctx context.Context) (summarized, busy int, err error) {
 	}); err != nil {
 		return 0, 0, err
 	}
+	if err := s.restoreTrees(ctx); err != nil {
+		var unreadable *UnreadableError
+		if errors.As(err, &unreadable) {
+			failed = append(failed, unreadable.Sessions...)
+			errs = append(errs, unreadable.Err)
+		} else {
+			return 0, 0, err
+		}
+	}
 	trees, err := s.treeRoots(ctx)
 	if err != nil {
 		return 0, 0, err
 	}
-	var failed []string
-	var errs []error
 	for _, id := range trees {
 		if err := ctx.Err(); err != nil {
 			return 0, 0, err
+		}
+		if slices.Contains(failed, id) {
+			continue
 		}
 		// Our own idle handles go first: their mark is not another writer's.
 		if err := s.evict(ctx, id); err != nil {

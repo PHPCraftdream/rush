@@ -73,11 +73,23 @@ func New(ctx context.Context, dataDir string, maxOpen int) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
+	unlock, err := lockRebuild(ctx, dir)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	dropDeadWriters(dir)
 	registry, err := openRegistry(ctx, dir)
 	if err != nil {
 		return nil, err
 	}
 	s := &Store{dir: dir, registry: registry, maxOpen: maxOpen, entries: make(map[string]*entry), writerID: uuid.NewString()}
+	s.mu.Lock()
+	err = s.holdWriterLocked()
+	s.mu.Unlock()
+	if err != nil {
+		return nil, errors.Join(err, registry.Close())
+	}
 	s.unhook = dbconn.OnClose(dataDir, s.forceClose)
 	return s, nil
 }

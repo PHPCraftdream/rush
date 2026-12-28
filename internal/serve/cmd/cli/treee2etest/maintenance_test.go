@@ -2,6 +2,9 @@ package treee2etest
 
 import (
 	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/kit/fs/filelock"
 	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
 	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/stretchr/testify/require"
@@ -226,6 +230,107 @@ func TestSessionsReindex(t *testing.T) {
 	stdout, stderr = f.output(t, "sessions", "list", "--json")
 	require.Contains(t, stderr, "the list is incomplete")
 	require.Equal(t, 2, len(strings.Split(strings.TrimSpace(stdout), "\n")), stdout)
+}
+
+// reindexRegistryFile returns the registry path in an isolated E2E fixture.
+func reindexRegistryFile(f *fixture) string {
+	return filepath.Join(f.data, "trees", "tree_registry.db")
+}
+
+func (f *fixture) removeReindexRegistry(t *testing.T) {
+	t.Helper()
+	path := reindexRegistryFile(f)
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		if err := os.Remove(path + suffix); err != nil {
+			require.ErrorIs(t, err, os.ErrNotExist)
+		}
+	}
+}
+
+// Fails if the missing-registry recovery branch is removed.
+func TestSessionsReindexRecoversDeletedRegistry(t *testing.T) {
+	reindexBothSessions(t, false)
+}
+
+// Fails if SQLITE_NOTADB is rejected instead of recovering a garbage registry.
+func TestSessionsReindexRecoversGarbageRegistry(t *testing.T) {
+	reindexBothSessions(t, true)
+}
+
+func reindexBothSessions(t *testing.T, garbage bool) {
+	t.Helper()
+	f := newFixture(t)
+	f.run(t, "first", "FIRST-SESSION")
+	f.run(t, "second", "SECOND-SESSION")
+	f.treeDB(t, "first", func(conn *sql.DB) {
+		_, err := conn.ExecContext(context.Background(), `INSERT INTO wake_schedules(id, owner_session_id, kind, message, next_run_at, state, created_at, updated_at) VALUES('reindex-wake', 'first', 'once', 'KEEP-WAKE', 9999999999, 'active', 1, 1)`)
+		require.NoError(t, err)
+	})
+	path := reindexRegistryFile(f)
+	if garbage {
+		for _, suffix := range []string{"-wal", "-shm"} {
+			require.NoError(t, os.WriteFile(path+suffix, []byte("sidecar"), 0o600))
+		}
+		require.NoError(t, os.WriteFile(path, []byte(strings.Repeat("garbage ", 64)), 0o600))
+	} else {
+		f.removeReindexRegistry(t)
+	}
+	f.rush(t, "sessions", "reindex")
+	listed := f.rush(t, "sessions", "list", "--json")
+	require.Contains(t, listed, `"id":"first"`)
+	require.Contains(t, listed, `"id":"second"`)
+	require.Equal(t, []string{"first"}, f.wakePointers(t))
+	require.Contains(t, f.rush(t, "sessions", "show", "first", "--with-messages"), "FIRST-SESSION")
+	f.rush(t, "run", "--role", "smart", "--json", "--session", "first", "--timeout", "45s", "CONTINUE-FIRST")
+	require.Contains(t, f.rush(t, "sessions", "show", "first", "--with-messages"), "CONTINUE-FIRST")
+	listed = f.rush(t, "sessions", "list", "--json")
+	require.Contains(t, listed, `"id":"first"`)
+	require.Contains(t, listed, `"id":"second"`)
+	require.Contains(t, f.rush(t, "sessions", "show", "second", "--with-messages"), "SECOND-SESSION")
+	f.rush(t, "run", "--role", "smart", "--json", "--session", "second", "--timeout", "45s", "CONTINUE-SECOND")
+	require.Contains(t, f.rush(t, "sessions", "show", "second", "--with-messages"), "CONTINUE-SECOND")
+	listed = f.rush(t, "sessions", "list", "--json")
+	require.Contains(t, listed, `"id":"first"`)
+	require.Contains(t, listed, `"id":"second"`)
+}
+
+// Fails if the treeDir hash comparison is removed.
+func TestSessionsReindexLeavesMismatchedTreeUntouched(t *testing.T) {
+	f := newFixture(t)
+	f.run(t, "named", "NAMED-SESSION")
+	store, err := treestore.New(context.Background(), f.data, 1)
+	require.NoError(t, err)
+	treeID, err := store.Resolve(context.Background(), "named")
+	require.NoError(t, err)
+	require.NoError(t, store.Close())
+	sum := sha256.Sum256([]byte(treeID))
+	source := filepath.Join(f.data, "trees", hex.EncodeToString(sum[:16]), "tree.db")
+	unknownDir := filepath.Join(f.data, "trees", "wrong-hash-folder")
+	require.NoError(t, os.MkdirAll(unknownDir, 0o700))
+	unknownPath := filepath.Join(unknownDir, "tree.db")
+	data, err := os.ReadFile(source)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(unknownPath, data, 0o600))
+	f.removeReindexRegistry(t)
+	code, _, stderr := f.exit(t, "", "sessions", "reindex")
+	require.NotZero(t, code)
+	require.Contains(t, stderr, "wrong-hash-folder")
+	got, err := os.ReadFile(unknownPath)
+	require.NoError(t, err)
+	require.Equal(t, data, got)
+}
+
+// Fails if refuseRegistryWriters is skipped.
+func TestSessionsReindexRefusesHeldWriterLock(t *testing.T) {
+	f := newFixture(t)
+	f.run(t, "live", "LIVE-SESSION")
+	lock, err := filelock.AcquireFileLock(filepath.Join(f.data, "trees", "writer-xx.lock"))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, lock.Release()) }()
+	f.removeReindexRegistry(t)
+	code, _, stderr := f.exit(t, "", "sessions", "reindex")
+	require.NotZero(t, code)
+	require.Contains(t, stderr, "writer-xx.lock")
 }
 
 // backdate makes the session, its messages and its lock three days old. The

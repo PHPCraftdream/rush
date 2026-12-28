@@ -204,7 +204,8 @@ func (s *Store) writerPath(writerID string) string {
 	return filepath.Join(s.dir, "writer-"+writerID+".lock")
 }
 
-// holdWriterLocked holds the file lock that tells others this writer is alive.
+// holdWriterLocked holds the file lock that tells others this writer is alive,
+// from New on: a rebuild must see every process that uses the registry.
 func (s *Store) holdWriterLocked() error {
 	if s.closed {
 		return ErrClosed
@@ -497,10 +498,10 @@ func (s *Store) closeLocked() error {
 		errs = append(errs, e.conns.close())
 		delete(s.entries, id)
 	}
-	errs = append(errs, s.releaseWriterLocked())
 	if s.registry != nil {
 		errs = append(errs, s.registry.Close())
 	}
+	errs = append(errs, s.releaseWriterLocked()) // after the registry: see holdWriterLocked
 	s.wakeLocked()
 	return errors.Join(errs...)
 }
