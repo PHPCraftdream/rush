@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -202,7 +203,7 @@ func writeLockRecord(t *testing.T, dataDir, sessionID, pid string, age time.Dura
 }
 
 // Polling facts, as an open web tab does, does not count as use of a tree. Fails
-// without treestore.Observing in SessionActivityBatch.
+// without treestore.Observing in routed.Polling.
 func TestSessionActivityBatchOnlyObservesTrees(t *testing.T) {
 	h := newLoopHarness(t, func(_ *loopHarness, w http.ResponseWriter, _ []byte, _ bool, _ int) {
 		loopText(w, "a", "x", 1, 1)
@@ -221,4 +222,29 @@ func TestSessionActivityBatchOnlyObservesTrees(t *testing.T) {
 	after, open := trees.LastUse("polled")
 	require.True(t, open)
 	require.Equal(t, before, after)
+}
+
+// Fails without routed.Polling in SessionActivityBatch: the registry is then read
+// again for every session, at several steps.
+func TestSessionActivityBatchReadsTheRegistryOnce(t *testing.T) {
+	h := newLoopHarness(t, func(_ *loopHarness, w http.ResponseWriter, _ []byte, _ bool, _ int) {
+		loopText(w, "a", "x", 1, 1)
+	})
+	ctx := context.Background()
+	lookups := func(sessions int) int64 {
+		t.Helper()
+		var ids []string
+		for i := range sessions {
+			id := "shared-" + strconv.Itoa(sessions) + "-" + strconv.Itoa(i)
+			_, err := h.app.DB().ExecContext(ctx, `INSERT INTO sessions(id, title, updated_at, created_at) VALUES(?, ?, 1, 1)`, id, id)
+			require.NoError(t, err)
+			ids = append(ids, id)
+		}
+		var n atomic.Int64
+		batch, err := h.app.SessionActivityBatch(treestore.CountLookups(ctx, &n), ids)
+		require.NoError(t, err)
+		require.Len(t, batch.ByID, sessions)
+		return n.Load()
+	}
+	require.Equal(t, lookups(2), lookups(20))
 }

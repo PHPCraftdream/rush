@@ -240,16 +240,60 @@ const factWork = treestore.HasDriver | treestore.HasDebt | treestore.HasLiveBatc
 // CalmSession returns a tree session without parent from the registry, if its
 // summary can be believed and holds no factWork: those facts of it are empty.
 func CalmSession(ctx context.Context, tree *treestore.Store, id string) (coresession.Session, bool) {
+	if known, ok := ctx.Value(calmKey{}).(map[string]*coresession.Session); ok {
+		if session, asked := known[id]; asked {
+			if session == nil {
+				return coresession.Session{}, false
+			}
+			return *session, true
+		}
+	}
 	summary, ok := tree.SummaryOf(ctx, id)
-	if !ok || summary.Work&factWork != 0 {
+	if !ok {
 		return coresession.Session{}, false
+	}
+	session := calmOf(summary)
+	if session == nil {
+		return coresession.Session{}, false
+	}
+	return *session, true
+}
+
+func calmOf(summary treestore.SessionSummary) *coresession.Session {
+	if summary.Work&factWork != 0 {
+		return nil
 	}
 	roots, err := decodeRoots([]treestore.SessionSummary{summary})
 	if err != nil {
-		slog.Warn("Tree summary cannot be decoded", "session_id", id, "error", err)
-		return coresession.Session{}, false
+		slog.Warn("Tree summary cannot be decoded", "session_id", summary.SessionID, "error", err)
+		return nil
 	}
-	return roots[0].session, true
+	return &roots[0].session
+}
+
+type calmKey struct{}
+
+// Polling prepares one read of the facts of ids: with its context their summaries
+// and whereabouts are read from the registry once, not at every step, and their
+// trees are looked at, not used. sessions is a Service.
+func Polling(ctx context.Context, sessions any, ids []string) context.Context {
+	ctx = treestore.Observing(ctx)
+	tree := treesOf(sessions)
+	if tree == nil || tree.Unavailable() != nil {
+		return ctx
+	}
+	summaries, err := tree.SummariesOf(ctx, ids)
+	if err != nil {
+		return ctx
+	}
+	calm := make(map[string]*coresession.Session, len(ids))
+	for _, id := range ids {
+		calm[id] = nil
+		if summary, ok := summaries[id]; ok {
+			calm[id] = calmOf(summary)
+		}
+	}
+	return tree.WithShared(context.WithValue(ctx, calmKey{}, calm), ids)
 }
 
 // ReadableSessions returns the ids whose facts have to be read: not the calm

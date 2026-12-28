@@ -121,6 +121,9 @@ func (s *Store) TreeResident(ctx context.Context, sessionID string) (bool, error
 
 // residentTree returns the tree holding the session's data, or "" for shared.
 func (s *Store) residentTree(ctx context.Context, sessionID string) (string, error) {
+	if knownShared(ctx, sessionID) {
+		return "", nil
+	}
 	treeID, residency, err := s.locate(ctx, sessionID)
 	if errors.Is(err, ErrUnknownSession) || err == nil && residency != ResidencyTree {
 		return "", nil

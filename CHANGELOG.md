@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Per-tree store: the session list of the web UI reads the tree registry a fixed number of times per refresh instead of several times per session, and opening one tree database no longer delays work in the others.
+
 - Per-tree store: the start of `rush run` no longer opens every tree with finished batch work to look for expired rows, only those old enough to hold any; an open web tab no longer keeps idle trees marked as in use.
 
 - Per-tree store: `rush sessions reindex` rebuilds a missing or damaged tree registry from the tree folders and restores lost index entries and work pointers; before, such sessions could not be opened although their data was intact.

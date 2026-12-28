@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -124,21 +125,93 @@ func (s *Store) ReadNamed(ctx context.Context, treeIDs []string, read func(strin
 	return &UnreadableError{Sessions: failed, Err: errors.Join(errs...)}
 }
 
-// SummaryOf returns the summary of a session without parent, with the work of
-// its tree, if it has one that can be believed.
-func (s *Store) SummaryOf(ctx context.Context, sessionID string) (SessionSummary, bool) {
-	if !s.Reserving() || s.unavailable != nil {
-		return SessionSummary{}, false
+type lookupsKey struct{}
+
+// CountLookups makes the registry reads by session id done with ctx add to n: a
+// seam for tests of their number.
+func CountLookups(ctx context.Context, n *atomic.Int64) context.Context {
+	return context.WithValue(ctx, lookupsKey{}, n)
+}
+
+func countLookup(ctx context.Context) {
+	if n, ok := ctx.Value(lookupsKey{}).(*atomic.Int64); ok {
+		n.Add(1)
 	}
-	out := SessionSummary{SessionID: sessionID}
-	// Any error, a registry without the tables included, means "read the tree".
-	err := s.registry.QueryRowContext(ctx, `SELECT r.workspace_root, r.updated_at, r.active_at, r.spent, r."row", m.work
+}
+
+// inList is "?,?" and the arguments for ids, after first.
+func inList(ids []string, first ...any) (string, []any) {
+	for _, id := range ids {
+		first = append(first, id)
+	}
+	return strings.TrimSuffix(strings.Repeat("?,", len(ids)), ","), first
+}
+
+type sharedKey struct{}
+
+// WithShared reads once where the data of ids lives: with the returned context
+// Route finds those in the shared store without another registry read.
+func (s *Store) WithShared(ctx context.Context, ids []string) context.Context {
+	if !s.Reserving() || s.unavailable != nil || len(ids) == 0 {
+		return ctx
+	}
+	countLookup(ctx)
+	marks, args := inList(ids, ResidencyTree)
+	resident, err := s.registryStrings(ctx, `SELECT i.session_id FROM session_index i JOIN trees t ON t.tree_id = i.tree_id
+		WHERE t.residency = ? AND i.session_id IN (`+marks+`)`, args...)
+	if err != nil {
+		return ctx // each Route reads for itself and reports it
+	}
+	shared := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		shared[id] = true
+	}
+	for _, id := range resident {
+		delete(shared, id)
+	}
+	return context.WithValue(ctx, sharedKey{}, shared)
+}
+
+func knownShared(ctx context.Context, id string) bool {
+	shared, _ := ctx.Value(sharedKey{}).(map[string]bool)
+	return shared[id]
+}
+
+// SummariesOf is SummaryOf for many sessions in one query; those without a
+// summary that can be believed are left out.
+func (s *Store) SummariesOf(ctx context.Context, ids []string) (map[string]SessionSummary, error) {
+	if !s.Reserving() || s.unavailable != nil || len(ids) == 0 {
+		return nil, nil
+	}
+	countLookup(ctx)
+	marks, args := inList(ids, summaryFormat, ResidencyTree)
+	rows, err := s.registry.QueryContext(ctx, `SELECT r.session_id, r.workspace_root, r.updated_at, r.active_at, r.spent, r."row", m.work
 		FROM session_summaries r
 		JOIN tree_summaries m ON m.tree_id = r.tree_id AND m.format = ?
 		JOIN trees t ON t.tree_id = r.tree_id AND t.residency = ?
-		WHERE r.session_id = ? AND NOT EXISTS(SELECT 1 FROM tree_dirty d WHERE d.tree_id = r.tree_id)`,
-		summaryFormat, ResidencyTree, sessionID).Scan(&out.WorkspaceRoot, &out.UpdatedAt, &out.ActiveAt, &out.Spent, &out.Row, &out.Work)
-	return out, err == nil
+		WHERE r.session_id IN (`+marks+`) AND NOT EXISTS(SELECT 1 FROM tree_dirty d WHERE d.tree_id = r.tree_id)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]SessionSummary, len(ids))
+	for rows.Next() {
+		var row SessionSummary
+		if err := rows.Scan(&row.SessionID, &row.WorkspaceRoot, &row.UpdatedAt, &row.ActiveAt, &row.Spent, &row.Row, &row.Work); err != nil {
+			return nil, err
+		}
+		out[row.SessionID] = row
+	}
+	return out, rows.Err()
+}
+
+// SummaryOf returns the summary of a session without parent, with the work of
+// its tree, if it has one that can be believed.
+func (s *Store) SummaryOf(ctx context.Context, sessionID string) (SessionSummary, bool) {
+	// Any error, a registry without the tables included, means "read the tree".
+	rows, err := s.SummariesOf(ctx, []string{sessionID})
+	row, ok := rows[sessionID]
+	return row, err == nil && ok
 }
 
 // ReadTreesInTurn is ReadTreesAfter continuing where the previous call of this
