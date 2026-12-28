@@ -131,6 +131,10 @@ type Client struct {
 	// keep it false and inherit the guarded settings-write behavior.
 	trustedSettingsWrite bool
 
+	// settingsPassword is the settings-lock password this connection proved,
+	// held in memory for its lifetime only.
+	settingsPassword atomic.Pointer[string]
+
 	// sendMu orders close(send) (hub goroutine) against replies sent from
 	// handler goroutines, so a reply racing shutdown is dropped instead of
 	// panicking into a recover.
@@ -665,6 +669,17 @@ func (c *Client) ResizeSendChan(n int) { c.send = make(chan []byte, n) }
 // peak_hours_authority_test.go:59 at HEAD); L5/L7 move those tests and remove
 // the need.
 func (c *Client) SetTrustedSettingsWrite(trusted bool) { c.trustedSettingsWrite = trusted }
+
+// SetSettingsPassword keeps a proven settings-lock password.
+func (c *Client) SetSettingsPassword(password string) { c.settingsPassword.Store(&password) }
+
+// SettingsPassword is the proven password, empty when none was.
+func (c *Client) SettingsPassword() string {
+	if p := c.settingsPassword.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
 
 // SetAuth installs the connection's command authorization. Production caller:
 // gate.handleWS via NewClientAuth only. Exported for root call sites that set
