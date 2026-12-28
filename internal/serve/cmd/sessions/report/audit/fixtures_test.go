@@ -94,11 +94,19 @@ func seedBatchReadRoot(t *testing.T, a *app.App, owner string) batchReadFixture 
 	t.Helper()
 	ctx := context.Background()
 	store := sessionhosts.NewHostStore(a.DB(), a.DataDirectory(), os.Getpid(), "batch-read-fixture")
+	// Batch rows and host rows of a per_tree session live in its tree database;
+	// the host store must reserve there or the batch_nodes host FK fails.
+	store.RouteSessions(session.NewBatchStore(a.DB()).Routed(a.Sessions).TreeWriter)
 	closeAsync := func() { _ = store.Close(context.Background()) }
 	t.Cleanup(closeAsync)
 	host, err := store.EnsureHost(ctx)
 	require.NoError(t, err)
-	bs := session.NewBatchStore(a.DB())
+	// Reserve routes stay on the shared store by design; a per_tree owner's
+	// rows must be written through its tree writer (session FK on batch_nodes).
+	ownerWriter, releaseOwner, err := session.NewBatchStore(a.DB()).Routed(a.Sessions).OwnerWriter(ctx, owner, a.DB())
+	require.NoError(t, err)
+	t.Cleanup(releaseOwner)
+	bs := session.NewBatchStore(ownerWriter)
 	reserved, err := bs.Reserve(ctx, session.BatchReservation{
 		Owner: owner, Host: host, RunnerID: "batch-read-runner",
 		ToolCallID: "batch-read-call", InputHash: "batch-read-hash", Sequence: 1,

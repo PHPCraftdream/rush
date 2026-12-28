@@ -165,29 +165,33 @@ func sessionsGcCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Comma
 		if reason == "" {
 			continue
 		}
-		// A tree session is listed only if its own database allows it.
-		resident, protection := sesslocks.TreeSessionProtection(cmd.Context(), a, s.ID)
-		if protection != "" {
-			fmt.Fprintf(os.Stderr, "kept session %s (%s): %s\n", cliout.Short(session.HashID(s.ID)), cliout.Truncate(s.Title, 40), protection)
+		toDelete = append(toDelete, sessbatch.GcItem{ID: s.ID, Title: s.Title, AgeHours: age.Hours(), Reason: reason})
+	}
+
+	// Batch guards run once; the specific batch reason precedes generic tree protection.
+	toDelete = sessbatch.GcDropBatchProtected(a, toDelete)
+	protected := toDelete[:0]
+	for _, item := range toDelete {
+		if protectionReason := liveOwnerProtection(cmd.Context(), a, item.ID); protectionReason != "" {
+			fmt.Fprintf(os.Stderr, "kept session %s (%s): %s\n", cliout.Short(session.HashID(item.ID)), cliout.Truncate(item.Title, 40), protectionReason)
 			continue
 		}
-		inTree[s.ID] = resident
-		toDelete = append(toDelete, sessbatch.GcItem{
-			ID:       s.ID,
-			Title:    s.Title,
-			AgeHours: age.Hours(),
-			Reason:   reason,
-		})
+		resident, protection := sesslocks.TreeSessionProtection(cmd.Context(), a, item.ID)
+		if protection != "" {
+			fmt.Fprintf(os.Stderr, "kept session %s (%s): %s\n", cliout.Short(session.HashID(item.ID)), cliout.Truncate(item.Title, 40), protection)
+			continue
+		}
+		inTree[item.ID] = resident
+		protected = append(protected, item)
 	}
+	toDelete = protected
 
 	// Cap deletions if --max-sessions is set.
 	if maxSessions > 0 && len(toDelete) > maxSessions {
 		toDelete = toDelete[:maxSessions]
 	}
 
-	// Never collect a session that owns live or unknown batch work (or
-	// unreacted batch debt); each keep is reported.
-	toDelete = sessbatch.GcDropBatchProtected(a, toDelete)
+	// Batch protection was applied before live/tree checks to preserve its reason.
 	toDelete = sessbatch.GcDropServiceBatchOwners(cmd.Context(), a, toDelete, sessions)
 	toDelete = gcDropMaintenanceProtected(cmd.Context(), a, toDelete)
 
