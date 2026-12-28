@@ -162,9 +162,7 @@ func TestRunCustomRoleProviderDispatch(t *testing.T) {
 					require.NotEqual(t, "smart-only-model", req.model)
 				}
 				require.True(t, found, "top-level prompt missed custom model: %+v", observed)
-				conn, err := db.Connect(context.Background(), dataDir)
-				require.NoError(t, err)
-				t.Cleanup(func() { require.NoError(t, db.ReleaseConn(conn)) })
+				conn := runRoleDB(t, dataDir)
 				store := service.NewService(db.New(conn), conn).(service.SessionRootRoleContractStore)
 				_, contract, found, err := store.GetRootRoleContract(context.Background(), result.SessionID)
 				require.NoError(t, err)
