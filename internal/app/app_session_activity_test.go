@@ -10,11 +10,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/session"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	sessionfacts "github.com/PHPCraftdream/rush/internal/session/state/sessionfacts"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	sessionwake "github.com/PHPCraftdream/rush/internal/session/state/sessionwake"
+	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/stretchr/testify/require"
 )
@@ -247,4 +249,36 @@ func TestSessionActivityBatchReadsTheRegistryOnce(t *testing.T) {
 		return n.Load()
 	}
 	require.Equal(t, lookups(2), lookups(20))
+}
+
+// A test binary is a development build. Fails if New does not pass
+// treestore.KeepSchema when the config bars migrations.
+func TestDevBuildCreatesNoTreesInASharedDirectory(t *testing.T) {
+	for _, shared := range []bool{false, true} {
+		t.Run("shared="+strconv.FormatBool(shared), func(t *testing.T) {
+			isolateAppNewTestEnv(t)
+			ctx := context.Background()
+			dataDir := t.TempDir()
+			store, err := config.Init(dataDir, dataDir, false)
+			require.NoError(t, err)
+			if shared {
+				*store.DataDirSourceForTest() = config.DataDirSourceShared
+			}
+			require.Equal(t, !shared, store.MayMigrateData())
+			conn, err := db.Connect(ctx, dataDir)
+			require.NoError(t, err)
+			application, err := New(ctx, conn, store, SkipAgentSetup())
+			if err != nil {
+				_ = db.ReleaseConn(conn) // else Shutdown releases it
+			}
+			require.NoError(t, err)
+			t.Cleanup(application.Shutdown)
+
+			_, err = application.Sessions.CreateWithID(ctx, "root", "root")
+			require.NoError(t, err)
+			trees, err := filepath.Glob(filepath.Join(dataDir, "trees", "*", "tree.db"))
+			require.NoError(t, err)
+			require.Equal(t, shared, len(trees) == 0)
+		})
+	}
 }
