@@ -109,7 +109,7 @@ func e3ReserveDelegationWithToken(t *testing.T, application *App, owner, toolCal
 	t.Helper()
 	ctx := context.Background()
 	store := session.NewBatchStore(application.DB()).Routed(application.Sessions)
-	res, err := store.Reserve(ctx, session.BatchReservation{
+	res := reserveBatch(t, application, session.BatchReservation{
 		Owner: owner, Host: f6HostID(t, application), RunnerID: f6BatchRunner, ToolCallID: toolCallID,
 		InputHash: "e3-hash-" + toolCallID, Sequence: 1,
 		Root: session.BatchReservationNode{Values: db.ReserveBatchNodeParams{
@@ -120,7 +120,6 @@ func e3ReserveDelegationWithToken(t *testing.T, application *App, owner, toolCal
 			State:          "running", ControlState: "none", Token: 1,
 		}}}},
 	})
-	require.NoError(t, err)
 	root, node = res.Snapshot.Root.RootID, res.Snapshot.Nodes[1].NodeID
 	start, err := store.BatchAnnounceStarted(ctx, application.Messages, owner, root,
 		message.CreateMessageParams{

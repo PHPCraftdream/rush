@@ -58,8 +58,14 @@ func f6a2CompleteDelegation(t *testing.T, ctx context.Context, application *App,
 // path returns instead of failing the test, so a caller goroutine can always
 // deliver the outcome on its channel.
 func f6a2CompleteDelegationErr(ctx context.Context, application *App, owner, toolCallID, summary string, wake bool) error {
+	writer, release, err := session.NewBatchStore(application.DB()).Routed(application.Sessions).
+		OwnerWriter(ctx, owner, application.DB())
+	if err != nil {
+		return err
+	}
+	defer release()
 	var rootID string
-	err := application.DB().QueryRowContext(ctx,
+	err = writer.QueryRowContext(ctx,
 		`SELECT node_id FROM batch_nodes
 		 WHERE owner_session_id = ? AND tool_call_id = ? AND node_id = root_id
 		 ORDER BY rowid DESC LIMIT 1`,
@@ -95,7 +101,7 @@ func f6a2CompleteDelegationErr(ctx context.Context, application *App, owner, too
 			NoticeOrdinal: sql.NullInt64{Int64: 1, Valid: true}, NoticeCompleted: 1, Wake: 1,
 		}}
 	}
-	return session.NewBatchStore(application.DB()).Routed(application.Sessions).Project(ctx, proj)
+	return session.NewBatchStore(writer).Project(ctx, proj)
 }
 
 // f6a2ClaimOwnCommandJob is the own command job seed: it reserves and
