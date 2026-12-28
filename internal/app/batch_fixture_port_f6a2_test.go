@@ -25,14 +25,16 @@ import (
 // carrying tool_call_id) and takes the child from the snapshot Read.
 func f6a2FindDelegationNodes(t *testing.T, application *App, owner, toolCallID string) (root, node string) {
 	t.Helper()
+	writer := ownerDB(t, application, owner)
 	var rootID string
-	require.NoError(t, application.DB().QueryRowContext(context.Background(),
+	require.NoError(t, writer.QueryRowContext(context.Background(),
 		`SELECT node_id FROM batch_nodes
 		 WHERE owner_session_id = ? AND tool_call_id = ? AND node_id = root_id
 		 ORDER BY rowid DESC LIMIT 1`,
 		owner, toolCallID).Scan(&rootID),
 		"fixture delegation root row missing for tool call %s", toolCallID)
-	snap, err := session.NewBatchStore(application.DB()).Routed(application.Sessions).Read(context.Background(), owner, rootID)
+	store := session.NewBatchStore(writer)
+	snap, err := store.Read(context.Background(), owner, rootID)
 	require.NoError(t, err)
 	for _, n := range snap.Nodes {
 		if n.NodeID != rootID {
@@ -73,7 +75,7 @@ func f6a2CompleteDelegationErr(ctx context.Context, application *App, owner, too
 	if err != nil {
 		return fmt.Errorf("fixture delegation root row missing for tool call %s: %w", toolCallID, err)
 	}
-	snap, err := session.NewBatchStore(application.DB()).Routed(application.Sessions).Read(ctx, owner, rootID)
+	snap, err := session.NewBatchStore(writer).Read(ctx, owner, rootID)
 	if err != nil {
 		return fmt.Errorf("fixture delegation snapshot read failed: %w", err)
 	}
@@ -123,12 +125,13 @@ func f6a2ClaimOwnCommandJob(t *testing.T, ctx context.Context, application *App,
 func f6a2OwnJobReadback(t *testing.T, application *App, owner, toolCallID string) (count int, state, delivery string) {
 	t.Helper()
 	_ = toolCallID
-	require.NoError(t, application.DB().QueryRowContext(context.Background(),
+	writer := ownerDB(t, application, owner)
+	require.NoError(t, writer.QueryRowContext(context.Background(),
 		`SELECT COUNT(*) FROM batch_nodes WHERE owner_session_id = ? AND node_id = root_id AND state = 'completed'`,
 		owner).Scan(&count))
 	if count > 0 {
 		state = "completed"
-		require.NoError(t, application.DB().QueryRowContext(context.Background(),
+		require.NoError(t, writer.QueryRowContext(context.Background(),
 			`SELECT delivery FROM batch_nodes
 			 WHERE owner_session_id = ? AND state = 'completed' AND notice_selected = 1
 			 ORDER BY rowid LIMIT 1`,
@@ -149,7 +152,7 @@ func f6a2OwnJobReadback(t *testing.T, application *App, owner, toolCallID string
 func f6a2ChildSessionOf(t *testing.T, application *App, owner string) string {
 	t.Helper()
 	var child string
-	require.NoError(t, application.DB().QueryRowContext(context.Background(),
+	require.NoError(t, ownerDB(t, application, owner).QueryRowContext(context.Background(),
 		`SELECT child_session_id FROM batch_nodes
 		 WHERE owner_session_id = ? AND child_session_id IS NOT NULL AND child_session_id != ''
 		 ORDER BY rowid DESC LIMIT 1`,

@@ -295,7 +295,7 @@ func TestExecuteRunMailboxCancelAfterLastMutationGateSkipsCleanupWrites(t *testi
 	readEndedReason := func() string {
 		t.Helper()
 		var reason string
-		require.NoError(t, application.DB().QueryRowContext(context.Background(),
+		require.NoError(t, ownerDB(t, application, sessionID).QueryRowContext(context.Background(),
 			`SELECT ended_reason FROM sessions WHERE id = ?`, sessionID).Scan(&reason))
 		return reason
 	}

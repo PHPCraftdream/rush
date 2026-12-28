@@ -177,6 +177,7 @@ func testCLIQuotaLiveChildAndBash(t *testing.T, question bool) {
 	})
 	var application *App
 	var sid string
+	var ownerWriter *sql.DB
 	// No provider retries: the root latches quota on its first attempt and
 	// the child is released by the active-work diagnostic, not by backoff.
 	setProviderMaxRetriesForTest(t, 0)
@@ -191,7 +192,7 @@ func testCLIQuotaLiveChildAndBash(t *testing.T, question bool) {
 			t.Logf("timeline: %s", event)
 		}
 		if application != nil {
-			rows, err := application.DB().QueryContext(context.Background(),
+			rows, err := ownerWriter.QueryContext(context.Background(),
 				`SELECT node_id, root_id, kind, state, announced, outcome_summary, announce_message_id, datetime(updated_at, 'unixepoch'), delivery FROM batch_nodes WHERE owner_session_id = ?`, sid)
 			if err != nil {
 				t.Logf("batch nodes query: %v", err)
@@ -271,6 +272,7 @@ func testCLIQuotaLiveChildAndBash(t *testing.T, question bool) {
 		}
 	})
 	t.Cleanup(dumpFailure)
+	ownerWriter = ownerDB(t, application, sid)
 	cfg := application.config.Config()
 	p, _ := cfg.Providers.Get("openaicompat")
 	p.Models = append(p.Models, catwalk.Model{ID: "worker-probe", Name: "worker-probe", ContextWindow: 200000, DefaultMaxTokens: 1000})
@@ -314,7 +316,7 @@ func testCLIQuotaLiveChildAndBash(t *testing.T, question bool) {
 		require.Len(t, held, 1)
 		require.Equal(t, res.PendingChildQuestions[0].SessionID, held[0].ChildSessionID)
 		var noticeText string
-		require.NoError(t, application.DB().QueryRowContext(ctx,
+		require.NoError(t, ownerDB(t, application, sid).QueryRowContext(ctx,
 			`SELECT text FROM session_notices WHERE id = ? AND owner = ?`, held[0].ID, sid).Scan(&noticeText))
 		parsed, ok := sessionnotice.ParseBatchChildQuestionNotice(noticeText)
 		require.True(t, ok)

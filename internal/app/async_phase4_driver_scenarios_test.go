@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/session"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -161,7 +162,10 @@ func TestTwoAppScenarioE_WebJobWhileCLIDrives_RootAnswersInCLI(t *testing.T) {
 	require.EqualValues(t, 1, row.Reacted, "the reaction was recorded")
 
 	// The loop released its durable marker on exit.
-	_, err = db.New(appC.DB()).GetSessionDriver(ctx, sessionID)
+	writer, release, err := session.NewBatchStore(appC.DB()).Routed(appC.Sessions).OwnerWriter(ctx, sessionID, appC.DB())
+	require.NoError(t, err)
+	_, err = db.New(writer).GetSessionDriver(ctx, sessionID)
+	release()
 	require.ErrorIs(t, err, sql.ErrNoRows, "the exited loop must not leave a driver marker behind")
 }
 
@@ -290,7 +294,7 @@ func TestRunLoop_DrivenSession_FailsBeforeTurnOrMutation(t *testing.T) {
 	require.Equal(t, before.UpdatedAt, after.UpdatedAt)
 
 	// The refused loop must not have disturbed the live driver's marker.
-	row, err := db.New(appLate.DB()).GetSessionDriver(ctx, sessionID)
+	row, err := db.New(ownerDB(t, appLate, sessionID)).GetSessionDriver(ctx, sessionID)
 	require.NoError(t, err)
 	require.Equal(t, pp4DriverHostID(t, appDriver), row.HostID)
 }
@@ -316,6 +320,9 @@ func TestRunLoop_DurableDriverReleasedInNonPersistentMode(t *testing.T) {
 	require.NotNil(t, res)
 	require.EqualValues(t, 1, requestsC.Load())
 
-	_, err = db.New(appC.DB()).GetSessionDriver(ctx, sessionID)
+	writer, release, err := session.NewBatchStore(appC.DB()).Routed(appC.Sessions).OwnerWriter(ctx, sessionID, appC.DB())
+	require.NoError(t, err)
+	_, err = db.New(writer).GetSessionDriver(ctx, sessionID)
+	release()
 	require.True(t, errors.Is(err, sql.ErrNoRows), "the loop's exit must delete the durable marker even in non-persistent mode; got %v", err)
 }

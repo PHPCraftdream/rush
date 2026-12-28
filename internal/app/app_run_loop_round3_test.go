@@ -144,7 +144,7 @@ func TestRunNonInteractive_FirstTurnFailsBeforeSubmission_EndsTheRun(t *testing.
 		t.Error("nothing may reach the provider: the user's turn never ran")
 		loopText(w, "x", "unexpected", 1, 1)
 	})
-	_, err := h.app.DB().ExecContext(context.Background(), `CREATE TRIGGER fx_block_prompt BEFORE UPDATE OF system_prompt ON sessions
+	_, err := ownerDB(t, h.app, h.sessionID).ExecContext(context.Background(), `CREATE TRIGGER fx_block_prompt BEFORE UPDATE OF system_prompt ON sessions
 		BEGIN SELECT RAISE(ABORT, 'fx: system prompt write blocked'); END`)
 	require.NoError(t, err)
 	h.seedDebt() // an unrelated notice a Drain would happily react to
@@ -212,12 +212,13 @@ func TestRunNonInteractive_DrainTurnsMutationFree(t *testing.T) {
 	}
 	var mu sync.Mutex
 	var snap rowSnap
+	var writer *sql.DB
 	snapped := false
 	h := newLoopHarness(t, func(h *loopHarness, w http.ResponseWriter, _ []byte, drain bool, _ int) {
 		if drain {
 			sess, err := h.app.Sessions.Get(context.Background(), h.sessionID)
 			cur := rowSnap{Session: sess}
-			rerr := h.app.DB().QueryRowContext(context.Background(),
+			rerr := writer.QueryRowContext(context.Background(),
 				`SELECT ended_reason, COALESCE(budget_max_cost, 0), COALESCE(budget_max_tokens, 0), COALESCE(budget_timeout_sec, 0) FROM sessions WHERE id = ?`,
 				h.sessionID).Scan(&cur.endedReason, &cur.maxCost, &cur.maxTokens, &cur.timeoutSec)
 			if err == nil && rerr == nil {
@@ -230,6 +231,7 @@ func TestRunNonInteractive_DrainTurnsMutationFree(t *testing.T) {
 		}
 		loopText(w, "a", r3FirstAnswer, 11, 3)
 	})
+	writer = ownerDB(t, h.app, h.sessionID)
 	cfg, ok := h.app.config.Config().Providers.Get("openaicompat")
 	require.True(t, ok)
 	cfg.Models = append(cfg.Models, catwalk.Model{ID: "web-model", Name: "web-model", ContextWindow: 200000, DefaultMaxTokens: 1000})

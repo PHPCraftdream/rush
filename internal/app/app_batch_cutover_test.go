@@ -219,10 +219,11 @@ func TestQuotaFinishedWork_BatchNodes(t *testing.T) {
 	})
 	ctx := context.Background()
 	parent, child := "batch-quota-parent", "batch-quota-child"
-	for _, id := range []string{parent, child} {
-		_, err := h.app.Sessions.CreateWithID(ctx, id, id)
-		require.NoError(t, err)
-	}
+	_, err := h.app.Sessions.CreateWithID(ctx, parent, parent)
+	require.NoError(t, err)
+	childSession, err := h.app.Sessions.CreateTaskSession(ctx, "call-one", parent, "batch-quota-child")
+	require.NoError(t, err)
+	child = childSession.ID
 	// root-one: terminal AND announced, delegating to the child session.
 	rootOne := testBatchRoot(parent, "root-one", "call-one", "completed", 1)
 	rootOne.childSessionID = nullString(child)

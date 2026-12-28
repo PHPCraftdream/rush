@@ -137,7 +137,6 @@ func TestSDKRunConstructionOwnersReturnToEmpty(t *testing.T) {
 	agent.BindCoordinatorBatchCutoverFacts(application.AgentCoordinator,
 		agent.NewBatchCutoverNodeFacts(session.NewBatchStore(cutoverWriter).Routed(application.Sessions), application.batchLiveReader, cutoverWriter))
 	workDir := application.config.WorkingDir()
-	conn := application.DB()
 	dir := filepath.Join(workDir, "scope")
 	fake := newLeakFakeDisk()
 	fake.seedDir(dir)
@@ -184,7 +183,8 @@ func TestSDKRunConstructionOwnersReturnToEmpty(t *testing.T) {
 		}
 		require.True(t, readResult, "run %d must persist a successful fs_read result", run)
 		var roots int
-		require.NoError(t, conn.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM batch_nodes WHERE owner_session_id = ?1 AND kind = 'task'`, sessionID).Scan(&roots))
+		writer := ownerDB(t, application, sessionID)
+		require.NoError(t, writer.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM batch_nodes WHERE owner_session_id = ?1 AND kind = 'task'`, sessionID).Scan(&roots))
 		require.GreaterOrEqual(t, roots, 2, "run %d must create write and read batch roots", run)
 		require.Eventually(t, func() bool {
 			owners, constructs, registries := application.batchInstall.DiskBindings.OwnerDiagnostics()

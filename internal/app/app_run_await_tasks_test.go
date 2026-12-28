@@ -51,16 +51,17 @@ func cliScopeOf(t *testing.T, application *App, sessionID string) agent.CLIScope
 func hoistOnceWake(t *testing.T, application *App, sessionID string) {
 	t.Helper()
 	ctx := context.Background()
+	store := wakeScheduleStore(t, application, sessionID)
 	var id string
 	require.Eventually(t, func() bool {
-		rows, err := application.WakeScheduleStore().ListSchedules(ctx, sessionID)
+		rows, err := store.ListSchedules(ctx, sessionID)
 		if err != nil || len(rows) != 1 {
 			return false
 		}
 		id = rows[0].ID
 		return rows[0].State == "active"
 	}, 10*time.Second, 20*time.Millisecond, "the max_wait once schedule is active")
-	_, err := application.DB().ExecContext(ctx,
+	_, err := ownerDB(t, application, sessionID).ExecContext(ctx,
 		`UPDATE wake_schedules SET next_run_at = ? WHERE id = ?`,
 		time.Now().Add(time.Second).Unix(), id)
 	require.NoError(t, err)

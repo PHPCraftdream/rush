@@ -106,6 +106,11 @@ func (l *cliLoop) describeOpenWorkBatch(schedule []string, generic string) strin
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(l.ctx), 2*time.Second)
 	defer cancel()
 	readQ := db.New(l.host.batchCutoverReader(writer))
+	ownerQ, release, err := batchsession.BatchSessionQueries(ctx, l.env.Sessions(), l.sessionID, readQ)
+	if err != nil {
+		return joinOpenWork(schedule, generic)
+	}
+	defer release()
 	reader := batchsession.RouteBatchLiveReader(batchsession.NewBatchLiveReader(readQ, l.env.DataDir()), l.env.Sessions())
 	// TxStarter: every live read runs in ONE read-only tx on the writer.
 	reader.TxStarter = writer
@@ -119,7 +124,7 @@ func (l *cliLoop) describeOpenWorkBatch(schedule []string, generic string) strin
 			parts = append(parts, fmt.Sprintf("%d more", len(res.Own)-cliOpenWorkNamed))
 			break
 		}
-		what := pt2SoleTaskLabel(ctx, readQ, n)
+		what := pt2SoleTaskLabel(ctx, ownerQ, n)
 		if what == "" {
 			what = n.TaskKind
 		}

@@ -59,7 +59,7 @@ func sessionEndedReason(t *testing.T, application *App, sessionID string) string
 // leaves "end_turn" while the loop waits and adds a write to the log.
 func TestRunLoop_EndedReasonStaysEmptyWhileTheLoopWaits(t *testing.T) {
 	h := r6HeldFirstJobHarness(t)
-	writes := logEndedReasonWrites(t, h.app)
+	writes := logEndedReasonWrites(t, h.app, h.sessionID)
 	ctx, cancel := context.WithCancel(loopCtx(t))
 	var whileWaiting string
 	stderr := &onWrite{substr: "still has open work", fn: func() {
@@ -96,7 +96,7 @@ func TestRunLoop_OnlyTheExitWritesEndedReason(t *testing.T) {
 		}
 		loopText(w, "a", "R8-FIRST", 11, 3)
 	})
-	writes := logEndedReasonWrites(t, h.app)
+	writes := logEndedReasonWrites(t, h.app, h.sessionID)
 	h.afterFirstTurn(h.seedDebt)
 
 	res, _, err := h.run(loopCtx(t), RunOverrides{})
@@ -118,7 +118,7 @@ func TestRunLoop_OnlyTheExitWritesEndedReason(t *testing.T) {
 // runTurn) adds the turn's own write to the log.
 func TestRunLoop_ReviewerPassWritesEndedReasonOnlyAtTheExit(t *testing.T) {
 	rh := newReviewerHarness(t, true)
-	writes := logEndedReasonWrites(t, rh.app)
+	writes := logEndedReasonWrites(t, rh.app, rh.sessionID)
 	var afterTurns []string // parent row as each turn returns: first, Drain, reviewer
 	cliLoopTurnDoneSeam = func() { afterTurns = append(afterTurns, sessionEndedReason(t, rh.app, rh.sessionID)) }
 	t.Cleanup(func() { cliLoopTurnDoneSeam = nil })
@@ -147,7 +147,7 @@ func TestExecuteRun_NonLoopCallerKeepsThePerTurnEndedReason(t *testing.T) {
 	h := newLoopHarness(t, func(_ *loopHarness, w http.ResponseWriter, _ []byte, _ bool, _ int) {
 		loopText(w, "a", "R8-SDK", 11, 3)
 	})
-	writes := logEndedReasonWrites(t, h.app)
+	writes := logEndedReasonWrites(t, h.app, h.sessionID)
 
 	round8Req := RunRequest{
 		Prompt: "do it", Mode: RunModeJSON, ContinueSessionID: h.sessionID,
@@ -348,7 +348,7 @@ func TestRunLoop_LockBusyRefusalLeavesTheOwnersSessionAlone(t *testing.T) {
 	foreign, err := sessionlock.TryAcquireSessionLock(h.dataDir, h.sessionID)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = foreign.Release() })
-	writes := logEndedReasonWrites(t, h.app)
+	writes := logEndedReasonWrites(t, h.app, h.sessionID)
 	h.afterFirstTurn(func() {
 		require.NoError(t, h.app.Sessions.RequestCancel(context.Background(), h.sessionID))
 	})

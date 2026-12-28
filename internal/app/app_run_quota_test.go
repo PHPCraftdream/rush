@@ -384,7 +384,7 @@ func TestCLIQuotaPhaseExportsUnannouncedFinishAfterLatch(t *testing.T) {
 	// No completion notice was selected for the projected finish.
 	for _, node := range []string{rootID, taskID} {
 		var selected int
-		require.NoError(t, h.app.DB().QueryRowContext(ctx,
+		require.NoError(t, ownerDB(t, h.app, owner).QueryRowContext(ctx,
 			`SELECT notice_selected FROM batch_nodes WHERE node_id = ?`, node).Scan(&selected))
 		require.Zero(t, selected, "the finish was projected without any completion notice")
 	}

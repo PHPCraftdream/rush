@@ -298,7 +298,7 @@ func TestRunNonInteractive_CancelExitCostIncludesRunningChildSpend(t *testing.T)
 			}
 			if f6BatchOn() {
 				var pcfRootCount, pcfChildCount int
-				pcfDB := h.app.DB()
+				pcfDB := ownerDB(t, h.app, h.sessionID)
 				require.NoError(t, pcfDB.QueryRowContext(context.Background(), `SELECT count(*) FROM batch_nodes WHERE owner_session_id=? AND node_id=root_id AND kind='batch' AND tool_call_id='call-agent'`, h.sessionID).Scan(&pcfRootCount))
 				require.Equal(t, 1, pcfRootCount)
 				require.NoError(t, pcfDB.QueryRowContext(context.Background(), `SELECT count(*) FROM batch_nodes n JOIN batch_nodes r ON r.root_id=n.root_id WHERE n.owner_session_id=? AND n.kind='task' AND n.child_session_id IS NOT NULL AND n.child_session_id!='' AND r.node_id=r.root_id AND r.kind='batch' AND r.tool_call_id='call-agent'`, h.sessionID).Scan(&pcfChildCount))

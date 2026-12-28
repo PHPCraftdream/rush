@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"io"
 	"net/http"
 	"strings"
@@ -108,6 +109,7 @@ func testRunNonInteractiveChildReceivesBatchBashResultFinishedMidTurn(t *testing
 	helperCtx, cancelHelper := context.WithCancel(context.Background())
 	var liveApp atomic.Pointer[App]
 	var liveSession atomic.Value
+	var ownerWriter atomic.Pointer[sql.DB]
 	router := newRBRouter()
 	application, sessionID := newAdmissionRaceApp(t, func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -124,7 +126,7 @@ func testRunNonInteractiveChildReceivesBatchBashResultFinishedMidTurn(t *testing
 			admissionWriteSSE(w, []string{admissionSSEToolCall("delegate", "call-agent", "agent", `{"prompt":"WORKER-MARKER build it"}`), admissionSSEStop("delegate", "tool_calls")})
 		case "child:bash":
 			var id string
-			err := liveApp.Load().DB().QueryRowContext(r.Context(), `
+			err := ownerWriter.Load().QueryRowContext(r.Context(), `
 SELECT t.child_session_id
 FROM batch_nodes r
 JOIN batch_nodes t
@@ -170,7 +172,7 @@ ORDER BY t.ordinal LIMIT 1`, liveSession.Load().(string)).Scan(&id)
 			// already be terminal "completed".
 			childSawMarker.Store(strings.Contains(lastUser, marker))
 			var state string
-			err := liveApp.Load().DB().QueryRowContext(r.Context(), `SELECT state FROM batch_nodes WHERE owner_session_id = ? AND root_id = ? AND task_kind = 'shell'`, childID.Load().(string), commandRoot.Load().(string)).Scan(&state)
+			err := ownerWriter.Load().QueryRowContext(r.Context(), `SELECT state FROM batch_nodes WHERE owner_session_id = ? AND root_id = ? AND task_kind = 'shell'`, childID.Load().(string), commandRoot.Load().(string)).Scan(&state)
 			if err != nil || state != "completed" {
 				http.Error(w, "child completion notice before terminal completed row: "+state, http.StatusServiceUnavailable)
 				return
@@ -200,7 +202,7 @@ ORDER BY t.ordinal LIMIT 1`, liveSession.Load().(string)).Scan(&id)
 				rootFinalSeen.Store(true)
 			}
 			var state string
-			err := liveApp.Load().DB().QueryRowContext(r.Context(), `SELECT state FROM batch_nodes WHERE owner_session_id = ? AND root_id = ? AND task_kind = 'shell'`, childID.Load().(string), commandRoot.Load().(string)).Scan(&state)
+			err := ownerWriter.Load().QueryRowContext(r.Context(), `SELECT state FROM batch_nodes WHERE owner_session_id = ? AND root_id = ? AND task_kind = 'shell'`, childID.Load().(string), commandRoot.Load().(string)).Scan(&state)
 			if err != nil || state != "completed" {
 				http.Error(w, "parent final before the child command completed: "+state, http.StatusServiceUnavailable)
 				return
@@ -210,6 +212,7 @@ ORDER BY t.ordinal LIMIT 1`, liveSession.Load().(string)).Scan(&id)
 			http.Error(w, "unexpected batch midturn route system="+pr2Excerpt(system)+" lastUser="+pr2Excerpt(lastUser)+" lastTool="+pr2Excerpt(lastTool), http.StatusBadRequest)
 		}
 	})
+	ownerWriter.Store(ownerDB(t, application, sessionID))
 	liveApp.Store(application)
 	liveSession.Store(sessionID)
 	grantChildBackgroundShellTools(t, application)
