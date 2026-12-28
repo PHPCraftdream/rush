@@ -38,7 +38,7 @@ func (s *Store) DeleteDamaged(ctx context.Context, sessionID string, prepare fun
 	}
 	// Damage inside the file lets this process open it: our handles go first.
 	if err := s.evict(ctx, treeID); err != nil {
-		return nil, "", err
+		slog.Warn("Failed to close a damaged tree", "tree_id", treeID, "error", err)
 	}
 	ids, err = s.registryStrings(ctx, `SELECT session_id FROM session_index WHERE tree_id = ? UNION SELECT session_id FROM session_summaries WHERE tree_id = ?`, treeID, treeID)
 	if err != nil {

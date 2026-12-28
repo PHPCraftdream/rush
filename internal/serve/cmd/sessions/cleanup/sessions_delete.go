@@ -49,9 +49,13 @@ rush sessions delete 8a3f0c  # match by hash prefix
 
 func NewSessionsDeleteCmd(setup func(*cobra.Command) (*app.App, error)) *cobra.Command {
 	cmd := cmdkit.DeepFreshCmd(sessionsDeleteCmd)
-	damaged := false
-	cmd.Flags().BoolVar(&damaged, "damaged", false, "Delete a missing or corrupt per-tree database and all sessions in its tree")
+	cmd.Flags().Bool("damaged", false, "Delete a missing or corrupt per-tree database and all sessions in its tree")
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
+		// Not a bound variable: the command tree is copied.
+		damaged, err := cmd.Flags().GetBool("damaged")
+		if err != nil {
+			return err
+		}
 		a, err := setup(cmd)
 		if err != nil {
 			return err
