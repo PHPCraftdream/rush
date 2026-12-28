@@ -3,6 +3,7 @@ package clibatchtest
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -16,7 +17,9 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/stretchr/testify/require"
 )
 
@@ -85,12 +88,49 @@ func TestBatchCLIRunTextJSONAndConsecutiveRuns(t *testing.T) {
 	old := runBatchCLIRunSubprocessArgs(t, dir, []string{"batch", "show", root})
 	require.Empty(t, old.Error)
 	require.Contains(t, old.Output, root)
-	conn, err := db.Connect(context.Background(), dir)
-	require.NoError(t, err)
+	shared, conn := batchCLIRootWriter(t, dir, root)
 	var rows int
 	require.NoError(t, conn.QueryRowContext(context.Background(), `SELECT count(*) FROM batch_nodes WHERE root_id=?`, root).Scan(&rows))
 	require.Greater(t, rows, 0, "Runner.Release disposes handles but does not delete durable batch rows")
-	require.NoError(t, db.ReleaseConn(conn))
+	require.NoError(t, db.ReleaseConn(shared))
+}
+
+func batchCLIDurableCounts(t *testing.T, dataDir string, shared *sql.DB) (int, int) {
+	t.Helper()
+	var profiles, roots int
+	read := func(conn *sql.DB) error {
+		var n int
+		if err := conn.QueryRowContext(context.Background(), `SELECT count(*) FROM batch_local_question_profiles`).Scan(&n); err != nil {
+			return err
+		}
+		profiles += n
+		if err := conn.QueryRowContext(context.Background(), `SELECT count(*) FROM batch_resume_roots`).Scan(&n); err != nil {
+			return err
+		}
+		roots += n
+		return nil
+	}
+	require.NoError(t, read(shared))
+	trees := treestore.OpenForLayout(context.Background(), dataDir, "")
+	if trees != nil {
+		defer func() { require.NoError(t, trees.Close()) }()
+		require.NoError(t, routed.EachTreeWriter(context.Background(), routed.Trees{Store: trees}, read))
+	}
+	return profiles, roots
+}
+
+func batchCLIRootWriter(t *testing.T, dataDir, root string) (*sql.DB, *sql.DB) {
+	t.Helper()
+	shared, err := db.Connect(context.Background(), dataDir)
+	require.NoError(t, err)
+	trees := treestore.OpenForLayout(context.Background(), dataDir, "")
+	require.NotNil(t, trees)
+	t.Cleanup(func() { require.NoError(t, trees.Close()) })
+	store := session.NewBatchStore(shared).Routed(routed.Trees{Store: trees})
+	writer, release, err := store.RootWriter(context.Background(), root, shared)
+	require.NoError(t, err)
+	t.Cleanup(release)
+	return shared, writer
 }
 
 func TestBatchCLIRunRootDisposalAfterPurge(t *testing.T) {
@@ -108,13 +148,12 @@ func TestBatchCLIRunRootDisposalAfterPurge(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(run.Output), &result), run.Output)
 	require.NotEmpty(t, result.RootID)
 
-	conn, err := db.Connect(context.Background(), dir)
-	require.NoError(t, err)
+	shared, conn := batchCLIRootWriter(t, dir, result.RootID)
 	store := session.NewBatchStore(conn)
 	purged, err := store.BatchPurgeExpired(context.Background(), time.Now().Add(time.Second).Unix())
 	require.NoError(t, err)
 	require.Greater(t, purged, int64(0))
-	require.NoError(t, db.ReleaseConn(conn))
+	require.NoError(t, db.ReleaseConn(shared))
 
 	show := runBatchCLIRunSubprocessArgs(t, dir, []string{"batch", "show", result.RootID})
 	require.Contains(t, show.Error, "not found: ")
@@ -748,14 +787,12 @@ func TestBatchCLIRunResumableSpecIsDurable(t *testing.T) {
 		batchCLIUUIDPattern.ReplaceAllString(run.Output, "UUID"), "a durable run that asks nothing prints the same bytes")
 
 	for dataDir, want := range map[string]int{dir: 1, plainDir: 0} {
-		conn, err := db.Connect(context.Background(), dataDir)
+		shared, err := db.Connect(context.Background(), dataDir)
 		require.NoError(t, err)
-		var n int
-		require.NoError(t, conn.QueryRowContext(context.Background(), `SELECT count(*) FROM batch_local_question_profiles`).Scan(&n))
-		require.Equal(t, want, n, "durable profile rows")
-		require.NoError(t, conn.QueryRowContext(context.Background(), `SELECT count(*) FROM batch_resume_roots`).Scan(&n))
-		require.Equal(t, want, n, "resume roots")
-		require.NoError(t, db.ReleaseConn(conn))
+		defer func() { require.NoError(t, db.ReleaseConn(shared)) }()
+		profiles, roots := batchCLIDurableCounts(t, dataDir, shared)
+		require.Equal(t, want, profiles, "durable profile rows")
+		require.Equal(t, want, roots, "resume roots")
 	}
 }
 
