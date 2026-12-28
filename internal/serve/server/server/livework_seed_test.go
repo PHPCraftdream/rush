@@ -9,6 +9,7 @@ package server
 // liveWorkSeedSpec, mapping the terminal state to the batch cause.
 
 import (
+	"context"
 	"database/sql"
 	"testing"
 
@@ -21,10 +22,10 @@ import (
 )
 
 // ownerDB is the writer of the database holding owner: its tree's, or the
-// shared one. The tree lease lasts until the test ends.
+// shared one. The tree lease lasts until the test ends; cleanups may call it.
 func ownerDB(t *testing.T, a *appPkg.App, owner string) *sql.DB {
 	t.Helper()
-	writer, release, err := session.NewBatchStore(a.DB()).Routed(a.Sessions).OwnerWriter(t.Context(), owner, a.DB())
+	writer, release, err := session.NewBatchStore(a.DB()).Routed(a.Sessions).OwnerWriter(context.Background(), owner, a.DB())
 	require.NoError(t, err)
 	t.Cleanup(release)
 	return writer
@@ -33,7 +34,7 @@ func ownerDB(t *testing.T, a *appPkg.App, owner string) *sql.DB {
 // rootDB is ownerDB for a caller that knows only the batch root.
 func rootDB(t *testing.T, a *appPkg.App, root string) *sql.DB {
 	t.Helper()
-	writer, release, err := session.NewBatchStore(a.DB()).Routed(a.Sessions).RootWriter(t.Context(), root, a.DB())
+	writer, release, err := session.NewBatchStore(a.DB()).Routed(a.Sessions).RootWriter(context.Background(), root, a.DB())
 	require.NoError(t, err)
 	t.Cleanup(release)
 	return writer
