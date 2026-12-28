@@ -333,7 +333,8 @@ func TestSessionsReindexRefusesHeldWriterLock(t *testing.T) {
 	f.removeReindexRegistry(t)
 	code, _, stderr := f.exit(t, "", "sessions", "reindex")
 	require.NotZero(t, code)
-	require.Contains(t, stderr, "writer-xx.lock")
+	// The error report wraps lines.
+	require.Contains(t, strings.Join(strings.Fields(stderr), " "), "while a rush process uses it")
 }
 
 // backdate makes the session, its messages and its lock three days old. The
