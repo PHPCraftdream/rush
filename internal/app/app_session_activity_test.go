@@ -14,6 +14,7 @@ import (
 	sessionfacts "github.com/PHPCraftdream/rush/internal/session/state/sessionfacts"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	sessionwake "github.com/PHPCraftdream/rush/internal/session/state/sessionwake"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/stretchr/testify/require"
 )
 
@@ -198,4 +199,26 @@ func writeLockRecord(t *testing.T, dataDir, sessionID, pid string, age time.Dura
 		return os.Chtimes(path, past, past)
 	}
 	return nil
+}
+
+// Polling facts, as an open web tab does, does not count as use of a tree. Fails
+// without treestore.Observing in SessionActivityBatch.
+func TestSessionActivityBatchOnlyObservesTrees(t *testing.T) {
+	h := newLoopHarness(t, func(_ *loopHarness, w http.ResponseWriter, _ []byte, _ bool, _ int) {
+		loopText(w, "a", "x", 1, 1)
+	})
+	ctx := context.Background()
+	_, err := h.app.Sessions.CreateWithID(ctx, "polled", "polled")
+	require.NoError(t, err)
+	trees := h.app.Sessions.(interface{ Trees() *treestore.Store }).Trees()
+	before, open := trees.LastUse("polled")
+	require.True(t, open)
+
+	batch, err := h.app.SessionActivityBatch(ctx, []string{"polled"})
+	require.NoError(t, err)
+	require.Empty(t, batch.ByID["polled"].Facts.Unreadable)
+
+	after, open := trees.LastUse("polled")
+	require.True(t, open)
+	require.Equal(t, before, after)
 }

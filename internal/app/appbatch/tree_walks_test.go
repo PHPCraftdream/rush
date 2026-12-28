@@ -141,6 +141,10 @@ func TestTreeWalksOpenOnlyTreesWithTheirWork(t *testing.T) {
 	t.Run("retention", func(t *testing.T) {
 		f := newWalkFixture(t)
 		store := routed.NewBatchStore(f.shared, nil).Routed(f.sessions)
+		// Fails if ReadTreesInTurn ignores createdBefore.
+		_, err := routed.Retention(store, f.sessions).BatchPurgeExpiredWithin(ctx, time.Now().Add(-time.Hour).Unix(), 0)
+		require.NoError(t, err)
+		require.Empty(t, f.walked())
 		n, err := routed.Retention(store, f.sessions).BatchPurgeExpiredWithin(ctx, time.Now().Unix(), 0)
 		require.NoError(t, err)
 		require.Positive(t, n)

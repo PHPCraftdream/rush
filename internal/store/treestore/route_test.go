@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
 	"github.com/stretchr/testify/require"
@@ -187,4 +188,30 @@ func TestReserveTreeRoot(t *testing.T) {
 	resident, err := s.TreeResident(ctx, "old")
 	require.NoError(t, err)
 	require.True(t, resident)
+}
+
+// Fails if Route or Lease counts an observer's lease as use.
+func TestObservingDoesNotKeepATreeInUse(t *testing.T) {
+	ctx := context.Background()
+	s := summaryStore(t, newSummarized(t), titles)
+	look := func(ctx context.Context) time.Time {
+		t.Helper()
+		_, release, err := s.Route(ctx, "root", Conns{})
+		require.NoError(t, err)
+		release()
+		_, release, err = s.Lease(ctx, "root")
+		require.NoError(t, err)
+		release()
+		used, open := s.LastUse("root")
+		require.True(t, open)
+		return used
+	}
+	look(ctx)
+	past := time.Now().Add(-time.Hour)
+	s.mu.Lock()
+	s.entries["root"].idle = past
+	s.mu.Unlock()
+
+	require.True(t, look(Observing(ctx)).Equal(past))
+	require.True(t, look(ctx).After(past))
 }
