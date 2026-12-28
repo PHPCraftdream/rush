@@ -96,7 +96,7 @@ func (c *durableCLI) oldRows(t *testing.T) []db.BatchNode {
 
 func (c *durableCLI) fenced(t *testing.T) string {
 	t.Helper()
-	return c.query(t, `SELECT count(*) FROM goose_db_version WHERE version_id = 99999999999999`)
+	return c.sharedQuery(t, `SELECT count(*) FROM goose_db_version WHERE version_id = 99999999999999`)
 }
 
 // composedSpec is one durable batch with every opt-in: typed inputs and
@@ -250,7 +250,7 @@ func TestBatchReleaseComposedResume(t *testing.T) {
 			if tc.upgraded {
 				require.Equal(t, oldRows, c.oldRows(t))
 				require.Equal(t, oldShow, show())
-				require.Equal(t, "0", c.query(t,
+				require.Equal(t, "0", c.sharedQuery(t,
 					`SELECT (SELECT count(*) FROM batch_logic_definitions WHERE root_id = ?1)
 					+ (SELECT count(*) FROM batch_resume_roots WHERE root_id = ?1)
 					+ (SELECT count(*) FROM batch_questions WHERE root_id = ?1)`, oldRoot))

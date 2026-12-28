@@ -263,14 +263,10 @@ func TestHandleGetSessionLiveWork_CrossProcessRowsReadFromDB(t *testing.T) {
 	sess, err := a.Sessions.Create(ctx, "lw cross-process")
 	require.NoError(t, err)
 
-	dataDir := a.Config().Options.DataDirectory
-	// The root is written through db.Connect's pooled handle for the same
-	// data directory under a foreign host id: the snapshot must come from
-	// the durable batch_nodes table, not from this process's memory.
-	other, err := db.Connect(ctx, dataDir)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.ReleaseConn(other) })
-	_, err = session.NewBatchStore(other).Reserve(ctx, session.BatchReservation{
+	// The root is written past the session service under a foreign host id: the
+	// snapshot must come from the durable batch_nodes table, not from this
+	// process's memory.
+	reserveBatch(t, a, session.BatchReservation{
 		Owner: sess.ID, Host: "lw-foreign-host", RunnerID: "lw-foreign-runner",
 		ToolCallID: "tc-remote", InputHash: "hash-tc-remote", Sequence: 1,
 		Root: session.BatchReservationNode{Values: db.ReserveBatchNodeParams{
@@ -278,7 +274,6 @@ func TestHandleGetSessionLiveWork_CrossProcessRowsReadFromDB(t *testing.T) {
 			State: "running", ControlState: "none",
 		}},
 	})
-	require.NoError(t, err)
 
 	snap := requestSnapshot(t, a, client, sess.ID)
 	require.NotNil(t, snap)
@@ -454,7 +449,7 @@ func TestLiveWorkTitles_InputChangeInvalidates(t *testing.T) {
 
 	// Simulate id reuse with different input: the root's input_hash changes,
 	// and the history now carries the new call's text instead of the old.
-	_, err = a.DB().ExecContext(ctx, "UPDATE batch_nodes SET input_hash = 'reused-hash' WHERE tool_call_id = 'tc-reuse'")
+	_, err = ownerDB(t, a, sess.ID).ExecContext(ctx, "UPDATE batch_nodes SET input_hash = 'reused-hash' WHERE tool_call_id = 'tc-reuse'")
 	require.NoError(t, err)
 	require.NoError(t, a.Messages.ForceDelete(ctx, msg.SessionID, msg.ID))
 	_, err = a.Messages.Create(ctx, sess.ID, message.CreateMessageParams{
@@ -595,12 +590,12 @@ func TestBuildSessionLiveWork_TerminalCap(t *testing.T) {
 	for i := 0; i < totalTerminal; i++ {
 		id := fmt.Sprintf("tc-cap-%02d", i)
 		seedLiveWorkTerminal(t, a, liveWorkSeedSpec{owner: sess.ID, toolCallID: id, taskKind: "bash"}, "completed")
-		_, err = a.DB().ExecContext(ctx, "UPDATE batch_nodes SET updated_at = ? WHERE tool_call_id = ?", 1_700_000_000+int64(i), id)
+		_, err = ownerDB(t, a, sess.ID).ExecContext(ctx, "UPDATE batch_nodes SET updated_at = ? WHERE tool_call_id = ?", 1_700_000_000+int64(i), id)
 		require.NoError(t, err)
 	}
 	for _, id := range []string{"tc-cap-run-a", "tc-cap-run-b"} {
 		seedLiveWorkRow(t, a, liveWorkSeedSpec{owner: sess.ID, toolCallID: id, taskKind: "bash", state: "running"})
-		_, err = a.DB().ExecContext(ctx, "UPDATE batch_nodes SET updated_at = ? WHERE tool_call_id = ?", 1_700_000_100, id)
+		_, err = ownerDB(t, a, sess.ID).ExecContext(ctx, "UPDATE batch_nodes SET updated_at = ? WHERE tool_call_id = ?", 1_700_000_100, id)
 		require.NoError(t, err)
 	}
 

@@ -6,6 +6,7 @@ package clibatchtest
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -41,13 +42,15 @@ func pastDeadline() int64 { return time.Now().Unix() - 5 }
 // move rewrites one stored deadline of a step's question into the past.
 func (c *durableCLI) move(t *testing.T, statement, node string) {
 	t.Helper()
-	conn, err := db.Connect(context.Background(), c.data)
-	require.NoError(t, err)
-	defer func() { require.NoError(t, db.ReleaseConn(conn)) }()
-	result, err := conn.ExecContext(context.Background(), statement, pastDeadline(), node)
-	require.NoError(t, err)
-	changed, err := result.RowsAffected()
-	require.NoError(t, err)
+	changed := int64(0)
+	c.onBatchWriters(t, func(conn *sql.DB) error {
+		result, err := conn.ExecContext(context.Background(), statement, pastDeadline(), node)
+		if err != nil {
+			return err
+		}
+		changed, err = result.RowsAffected()
+		return err
+	})
 	require.Equal(t, int64(1), changed, statement)
 }
 
@@ -199,25 +202,20 @@ func TestBatchDurableQuestionExpiresDuringResume(t *testing.T) {
 	root := hints[0].root
 	c.answer(t, hintsByNode(hints)[root+".2"], "eu")
 
-	// STEP-TWO's answered request stays open until STEP-ONE has ended.
+	sharedHook, hookConn := batchCLIRootWriter(t, c.data, root)
+	t.Cleanup(func() { require.NoError(t, db.ReleaseConn(sharedHook)) })
 	var state string
 	var hookErr error
 	c.provider.before = func(step string, results int) {
 		if step != "STEP-TWO" || results != 1 {
 			return
 		}
-		conn, err := db.Connect(context.Background(), c.data)
-		if err != nil {
-			hookErr = err
-			return
-		}
-		defer func() { _ = db.ReleaseConn(conn) }()
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		_, hookErr = conn.ExecContext(ctx, expireQuestionSQL, pastDeadline(), root+".1")
+		_, hookErr = hookConn.ExecContext(ctx, expireQuestionSQL, pastDeadline(), root+".1")
 		for hookErr == nil && state != "timed_out" {
 			time.Sleep(50 * time.Millisecond)
-			hookErr = conn.QueryRowContext(ctx, `SELECT state FROM batch_nodes WHERE node_id = ?`, root+".1").Scan(&state)
+			hookErr = hookConn.QueryRowContext(ctx, `SELECT state FROM batch_nodes WHERE node_id = ?`, root+".1").Scan(&state)
 		}
 	}
 

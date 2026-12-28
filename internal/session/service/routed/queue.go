@@ -20,8 +20,10 @@ import (
 // treeBudget bounds one tree within a pump scan.
 const treeBudget = 2 * time.Second
 
+const activeWebQueueStates = "'pending','leased','executing'"
+
 var workLeft = map[treestore.WorkKind]string{
-	treestore.WorkQueue:  `SELECT EXISTS(SELECT 1 FROM session_run_queue WHERE status IN ('pending','leased'))`,
+	treestore.WorkQueue:  `SELECT EXISTS(SELECT 1 FROM session_run_queue WHERE status IN ('pending','leased')) OR EXISTS(SELECT 1 FROM web_queue_items WHERE state IN (` + activeWebQueueStates + `))`,
 	treestore.WorkOutbox: `SELECT EXISTS(SELECT 1 FROM orphan_call_outbox WHERE status = 'pending')`,
 }
 
@@ -327,4 +329,45 @@ func (s *Service) RecordOrphanOutboxFailure(ctx context.Context, id, lastError s
 		s.endRow(ctx, id, treestore.WorkOutbox)
 	}
 	return out, err
+}
+
+// WebQueueSessions returns distinct sessions with active web queue items from
+// shared storage and trees currently carrying WorkQueue leases.
+func (s *Service) WebQueueSessions(ctx context.Context) ([]string, error) {
+	query := `SELECT DISTINCT session_id FROM web_queue_items WHERE state IN (` + activeWebQueueStates + `)`
+	ids := make(map[string]struct{})
+	read := func(ctx context.Context, h *sql.DB) error {
+		rows, err := h.QueryContext(ctx, query)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			ids[id] = struct{}{}
+		}
+		return rows.Err()
+	}
+	if err := read(ctx, s.shared.Read); err != nil {
+		return nil, err
+	}
+	stale := s.eachWorkTree(ctx, treestore.WorkQueue, func(ctx context.Context, t store) error {
+		_, h, ok := coresession.Handles(t)
+		if !ok {
+			return nil
+		}
+		return read(ctx, h)
+	})
+	for _, treeID := range stale {
+		s.settle(ctx, treeID, treestore.WorkQueue)
+	}
+	out := make([]string, 0, len(ids))
+	for id := range ids {
+		out = append(out, id)
+	}
+	slices.Sort(out)
+	return out, nil
 }

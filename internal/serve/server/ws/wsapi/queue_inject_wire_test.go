@@ -50,6 +50,10 @@ func queueInjectSSEToolCall(callID string) string {
 // `if outcome == queuewire.InterruptStale {` to `if false {` (compiles) —
 // a stale-token inject settles accepted, so the runnable-count fails.
 func TestQueueWireStaleTokenInjectSparesNewerGeneration(t *testing.T) {
+	onBothLayouts(t, testQueueWireStaleTokenInjectSparesNewerGeneration)
+}
+
+func testQueueWireStaleTokenInjectSparesNewerGeneration(t *testing.T, layout string) {
 	var seen atomic.Int32
 	hitA, hitB := make(chan struct{}), make(chan struct{})
 	doneB := make(chan struct{})
@@ -57,7 +61,7 @@ func TestQueueWireStaleTokenInjectSparesNewerGeneration(t *testing.T) {
 	var bCanceled atomic.Bool
 	var hitAOnce, hitBOnce sync.Once
 	gateA, gateB := make(chan struct{}), make(chan struct{})
-	f, calls := newQueueExecutionWireFixture(t, func(calls *atomic.Int32) http.HandlerFunc {
+	f, calls := newQueueExecutionWireFixtureLayout(t, layout, func(calls *atomic.Int32) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			body, _ := io.ReadAll(r.Body)
 			if strings.Contains(string(body), "Generate a concise title") {
@@ -160,16 +164,16 @@ func TestQueueWireStaleTokenInjectSparesNewerGeneration(t *testing.T) {
 	require.Equal(t, "expired", r.Outcome)
 	require.Equal(t, "generation_gone", r.Error)
 	var runnable, canceled int
-	require.NoError(t, f.app.DB().QueryRowContext(t.Context(),
+	require.NoError(t, perTreeDB(t, f, true).QueryRowContext(t.Context(),
 		`SELECT COUNT(*) FROM web_queue_items WHERE session_id = ? AND state IN ('pending','leased')`,
 		f.sessionID).Scan(&runnable))
-	require.NoError(t, f.app.DB().QueryRowContext(t.Context(),
+	require.NoError(t, perTreeDB(t, f, true).QueryRowContext(t.Context(),
 		`SELECT COUNT(*) FROM web_queue_items WHERE session_id = ? AND state = 'canceled' AND last_error = 'generation_gone'`,
 		f.sessionID).Scan(&canceled))
 	require.Equal(t, 0, runnable, "a stale inject must leave no pending or leased work")
 	require.Equal(t, 2, canceled, "the idle and the stale intents are canceled with generation_gone")
 	var userRows int
-	require.NoError(t, f.app.DB().QueryRowContext(t.Context(),
+	require.NoError(t, perTreeDB(t, f, true).QueryRowContext(t.Context(),
 		`SELECT COUNT(*) FROM messages WHERE session_id = ? AND role = 'user' AND parts LIKE '%inject draft%'`,
 		f.sessionID).Scan(&userRows))
 	require.Equal(t, 0, userRows, "an expired inject never writes a transcript row")
@@ -190,6 +194,15 @@ func TestQueueWireStaleTokenInjectSparesNewerGeneration(t *testing.T) {
 	require.Equal(t, int32(2), calls.Load())
 }
 
+// onBothLayouts runs a scenario with the session in the shared store and in its
+// own tree database.
+func onBothLayouts(t *testing.T, scenario func(*testing.T, string)) {
+	t.Helper()
+	for _, layout := range []string{"single", "per_tree"} {
+		t.Run(layout, func(t *testing.T) { scenario(t, layout) })
+	}
+}
+
 // TestQueueWireInjectSplicesIntoLiveTurn: a live turn is held at its first
 // provider request, an inject with a draft and one queued item is accepted,
 // and the turn's later steps each carry the injected text exactly once. The
@@ -197,12 +210,16 @@ func TestQueueWireStaleTokenInjectSparesNewerGeneration(t *testing.T) {
 //
 // MUTATION: Mailbox.DrainWebInjects returning nil never splices the row.
 func TestQueueWireInjectSplicesIntoLiveTurn(t *testing.T) {
+	onBothLayouts(t, testQueueWireInjectSplicesIntoLiveTurn)
+}
+
+func testQueueWireInjectSplicesIntoLiveTurn(t *testing.T, layout string) {
 	var mu sync.Mutex
 	var bodies []string
 	stepOne, gate := make(chan struct{}), make(chan struct{})
 	var stepOneOnce, gateOnce sync.Once
 	release := func() { gateOnce.Do(func() { close(gate) }) }
-	f, calls := newQueueExecutionWireFixture(t, func(calls *atomic.Int32) http.HandlerFunc {
+	f, calls := newQueueExecutionWireFixtureLayout(t, layout, func(calls *atomic.Int32) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			body, _ := io.ReadAll(r.Body)
 			if strings.Contains(string(body), "Generate a concise title") {
@@ -269,7 +286,7 @@ func TestQueueWireInjectSplicesIntoLiveTurn(t *testing.T) {
 	deadline := time.Now().Add(60 * time.Second)
 	for {
 		var dispatched int
-		require.NoError(t, f.app.DB().QueryRowContext(t.Context(),
+		require.NoError(t, perTreeDB(t, f, true).QueryRowContext(t.Context(),
 			`SELECT COUNT(*) FROM web_queue_ops WHERE session_id = ? AND client_op_id = 'op-inj-live' AND outcome = 'dispatched'`,
 			f.sessionID).Scan(&dispatched))
 		if dispatched == 1 && calls.Load() == 3 {
@@ -287,12 +304,12 @@ func TestQueueWireInjectSplicesIntoLiveTurn(t *testing.T) {
 		require.Equal(t, 1, strings.Count(body, "injected splice text"), "every later step carries it exactly once")
 	}
 	var rows int
-	require.NoError(t, f.app.DB().QueryRowContext(t.Context(),
+	require.NoError(t, perTreeDB(t, f, true).QueryRowContext(t.Context(),
 		`SELECT COUNT(*) FROM messages WHERE session_id = ? AND id = ? AND role = 'user'`,
 		f.sessionID, queueplan.WebUserMessageID(r.ItemID)).Scan(&rows))
 	require.Equal(t, 1, rows, "one deterministic transcript row")
 	var canceled int
-	require.NoError(t, f.app.DB().QueryRowContext(t.Context(),
+	require.NoError(t, perTreeDB(t, f, true).QueryRowContext(t.Context(),
 		`SELECT COUNT(*) FROM web_queue_items WHERE session_id = ? AND state = 'canceled'`, f.sessionID).Scan(&canceled))
 	require.Equal(t, 1, canceled, "the reserved item is folded into the inject")
 }

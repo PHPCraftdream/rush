@@ -28,7 +28,6 @@ import (
 	wire "github.com/PHPCraftdream/rush/internal/serve/server/wire"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/PHPCraftdream/rush/internal/store/db"
-	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 )
@@ -49,7 +48,6 @@ type queueWireFixture struct {
 // App.QueueWired is true and the production gate serves the queue; pass
 // appPkg.SkipAgentSetup for the flag-off fixture: no queuewire wiring ever
 // installs and the gate refuses every frame.
-// The server queue serves the shared store only, so the layout is explicit.
 func newQueueWireFixture(t *testing.T, opts ...appPkg.Option) *queueWireFixture {
 	return newQueueWireFixtureLayout(t, "single", opts...)
 }
@@ -278,6 +276,11 @@ type queueStatePayload struct {
 		State      string `json:"state"`
 		Content    string `json:"content"`
 	} `json:"items"`
+	DoneItems []struct {
+		ID      string `json:"id"`
+		State   string `json:"state"`
+		Content string `json:"content"`
+	} `json:"doneItems"`
 }
 
 type queueReceiptPayload struct {
@@ -593,48 +596,30 @@ func TestQueueWireFlagOffRefusesAdmission(t *testing.T) {
 	require.Zero(t, ops)
 }
 
-// TestQueueWirePerTreeSessionRefusedTyped drives the per-tree refusal over
-// REAL sockets against an ACTUAL per-tree fixture: under the per_tree store
-// layout the app's routed sessions service reserves every new root session
-// as a tree-resident tree root (routed.Create -> ReserveTreeRoot), so the
-// fixture session's rows really live in its own tree database. The frame
-// passes the pre-handler workspace authorization (hub AuthorizeIncoming
-// scope/pin/permission, then RefuseForeignSession -- the session is owned)
-// and is then refused by the per-app gate with the machine-readable
-// queue_per_tree_unsupported reason in the event payload, before any
-// admission.
-func TestQueueWirePerTreeSessionRefusedTyped(t *testing.T) {
+// TestQueueWireSnapshotStatusPositive pins the admitted queue snapshot and
+// status receipts over the live gate.
+func TestQueueWireSnapshotStatusPositive(t *testing.T) {
 	f := newPerTreeQueueWireFixture(t)
-	// Independent residency proof: the app worker's own registry says the
-	// fixture session is tree-resident (not just the accessor under test).
-	trees, ok := f.app.Sessions.(interface{ Trees() *treestore.Store })
-	require.True(t, ok, "the routed sessions service must expose its tree registry")
-	require.NotNil(t, trees.Trees())
-	resident, err := trees.Trees().TreeResident(t.Context(), f.sessionID)
-	require.NoError(t, err)
-	require.True(t, resident, "the per-tree fixture session must be tree-resident")
-
 	tok := f.token(t, "full", []string{"read", "run", "admin"}, "auto", config.APITokenBinding{})
 	conn := dialQueueWire(t, f, tok)
+	sendFrame(t, conn, "probe", wire.CmdQueueSnapshot, map[string]any{"sessionID": f.sessionID, "queueProtocol": 1})
+	var snapshot queueStatePayload
+	payloadOf(t, waitFor(t, conn, "probe", wire.EventQueueState), &snapshot)
+	require.Equal(t, f.sessionID, snapshot.SessionID)
+	require.Equal(t, 1, snapshot.QueueProtocol)
 
-	for _, frame := range []struct {
-		id, cmd string
-	}{
-		{"pt1", wire.CmdQueueSnapshot},
-		{"pt2", wire.CmdQueueEnqueue},
-	} {
-		sendFrame(t, conn, frame.id, frame.cmd, map[string]any{
-			"sessionID": f.sessionID, "clientOpId": "op-" + frame.id, "content": "x", "queueProtocol": 1,
-		})
-		msg := waitFor(t, conn, frame.id, wire.EventError)
-		var p map[string]any
-		payloadOf(t, msg, &p)
-		require.Equal(t, "queue_per_tree_unsupported", p["reason"],
-			"payload %s: the refusal must carry the machine-readable per-tree reason", msg.Payload)
-	}
+	sendFrame(t, conn, "enqueue", wire.CmdQueueEnqueue, map[string]any{"sessionID": f.sessionID, "clientOpId": "op-positive", "content": "snapshot/status hello"})
+	var receipt queueReceiptPayload
+	payloadOf(t, waitFor(t, conn, "enqueue", wire.EventQueueReceipt), &receipt)
+	require.Equal(t, "accepted", receipt.Outcome)
+	sendFrame(t, conn, "snapshot", wire.CmdQueueSnapshot, map[string]any{"sessionID": f.sessionID})
+	payloadOf(t, waitFor(t, conn, "snapshot", wire.EventQueueState), &snapshot)
+	require.Len(t, snapshot.Items, 1)
+	require.Equal(t, receipt.ItemID, snapshot.Items[0].ID)
+	require.Equal(t, "pending", snapshot.Items[0].State)
 
-	// DB proof: nothing was admitted.
-	items, ops := queueWireCounts(t, f)
-	require.Zero(t, items)
-	require.Zero(t, ops)
+	sendFrame(t, conn, "status", wire.CmdQueueStatus, map[string]any{"sessionID": f.sessionID, "clientOpIds": []string{"op-positive"}})
+	payloadOf(t, waitFor(t, conn, "status", wire.EventQueueReceipt), &receipt)
+	require.Equal(t, "accepted", receipt.Outcome)
+	require.Equal(t, "op-positive", receipt.ClientOpID)
 }

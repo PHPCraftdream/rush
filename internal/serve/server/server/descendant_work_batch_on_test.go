@@ -68,7 +68,7 @@ func (c countingBatchSource) BatchLevelNodes(ctx context.Context, p db.BatchLeve
 // root held nonterminal ("running") so the live walk keeps it.
 func reserveLiveDelegationRoot(t *testing.T, ctx context.Context, a *app.App, host, owner, toolCallID, childID string) {
 	t.Helper()
-	_, err := session.NewBatchStore(a.DB()).Reserve(ctx, session.BatchReservation{
+	reserveBatch(t, a, session.BatchReservation{
 		Owner: owner, Host: host, RunnerID: "on-test-runner",
 		ToolCallID: toolCallID, InputHash: "hash-" + toolCallID, Sequence: 1,
 		Root: session.BatchReservationNode{Values: db.ReserveBatchNodeParams{
@@ -82,7 +82,6 @@ func reserveLiveDelegationRoot(t *testing.T, ctx context.Context, a *app.App, ho
 			}},
 		}},
 	})
-	require.NoError(t, err)
 }
 
 func TestHandleGetSessionLiveWork_BatchOnSnapshotReaderChunkedReads(t *testing.T) {

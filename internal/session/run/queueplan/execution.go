@@ -342,7 +342,7 @@ func (e *Executor) BeginExecution(ctx context.Context, sessionID, executionID st
 	for _, att := range attachments {
 		parts = append(parts, message.BinaryContent{Path: att.FilePath, MIMEType: att.MimeType, Data: att.Content})
 	}
-	msg, err := e.messages.CreateTx(ctx, tx, sessionID, message.CreateMessageParams{
+	msg, err := message.OnHandles(e.messages, h, h).CreateTx(ctx, tx, sessionID, message.CreateMessageParams{
 		Role:       message.User,
 		Parts:      parts,
 		Origin:     message.OriginWeb,

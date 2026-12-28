@@ -243,7 +243,7 @@ func TestAPIBatchAnswerExactWaitDisconnectKeepsAnswerAccepted(t *testing.T) {
 		t.Fatal("the cancelled wait did not return")
 	}
 	var acceptedRevision int64
-	require.NoError(t, w.f.app.DB().QueryRowContext(t.Context(),
+	require.NoError(t, rootDB(t, w.f.app, w.root).QueryRowContext(t.Context(),
 		`SELECT accepted_revision FROM batch_answers WHERE root_id = ? AND node_id = ?`, w.root, w.node).Scan(&acceptedRevision))
 	ref := appbatch.BatchOwnerAnswerRef(w.root, w.node, w.token, 1, acceptedRevision)
 	statusResp := w.f.do(t, w.owner, http.MethodGet, w.path+"/"+ref, nil)
@@ -351,7 +351,7 @@ func TestAPIBatchParkedQuestion_TextAnswerNeedsTheIdentity(t *testing.T) {
 	// must find nothing: the asking turn is finished.
 	_, held := f.waitAwaiting(t, token, root)
 	stored := func(query string, args ...any) (n int) {
-		require.NoError(t, f.app.DB().QueryRowContext(t.Context(), query, args...).Scan(&n))
+		require.NoError(t, rootDB(t, f.app, root).QueryRowContext(t.Context(), query, args...).Scan(&n))
 		return n
 	}
 	require.Positive(t, stored(`SELECT count(*) FROM messages WHERE session_id = ? AND role = 'assistant'`, held.ChildSessionID))

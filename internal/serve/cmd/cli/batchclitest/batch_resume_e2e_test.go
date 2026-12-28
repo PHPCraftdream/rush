@@ -7,6 +7,7 @@ package clibatchtest
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,7 +25,9 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
+	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/stretchr/testify/require"
 )
 
@@ -284,7 +287,40 @@ func (c *durableCLI) submit(t *testing.T, mode string, steps ...string) []string
 	return []string{"batch", "run", "-f", spec}
 }
 
+func (c *durableCLI) onBatchWriters(t *testing.T, fn func(*sql.DB) error) {
+	t.Helper()
+	ctx := context.Background()
+	shared, err := db.Connect(ctx, c.data)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.ReleaseConn(shared)) }()
+	trees := treestore.OpenForLayout(ctx, c.data, "")
+	if trees == nil {
+		require.NoError(t, fn(shared))
+		return
+	}
+	defer func() { require.NoError(t, trees.Close()) }()
+	count := 0
+	err = routed.EachTreeWriter(ctx, routed.Trees{Store: trees}, func(conn *sql.DB) error {
+		count++
+		return fn(conn)
+	})
+	require.NoError(t, err)
+	require.LessOrEqual(t, count, 1, "durableCLI fixture has at most one batch tree")
+	if count == 0 {
+		require.NoError(t, fn(shared))
+	}
+}
+
 func (c *durableCLI) query(t *testing.T, query string, args ...any) string {
+	t.Helper()
+	var value string
+	c.onBatchWriters(t, func(conn *sql.DB) error {
+		return conn.QueryRowContext(context.Background(), query, args...).Scan(&value)
+	})
+	return value
+}
+
+func (c *durableCLI) sharedQuery(t *testing.T, query string, args ...any) string {
 	t.Helper()
 	conn, err := db.Connect(context.Background(), c.data)
 	require.NoError(t, err)

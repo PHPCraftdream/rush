@@ -9,6 +9,7 @@ package agent
 import (
 	"context"
 	"io"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -278,4 +279,50 @@ func TestDiscardIncompleteAttemptTruncatesStreamedContent(t *testing.T) {
 	clean := byID[untouched.ID]
 	require.Equal(t, "a clean answer", clean.FullText(), "a non-incomplete row must be left untouched")
 	require.Equal(t, message.FinishReasonEndTurn, clean.FinishPart().Reason)
+}
+
+// finishingModel answers with text, or first calls a tool when toolStep is set.
+type finishingModel struct {
+	mockModel
+	toolStep bool
+	steps    atomic.Int32
+}
+
+func (m *finishingModel) Stream(_ context.Context, call fantasy.Call) (fantasy.StreamResponse, error) {
+	if isTitleRequest(call.Prompt) {
+		return func(yield func(fantasy.StreamPart) bool) {
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonStop})
+		}, nil
+	}
+	useTool := m.steps.Add(1) == 1 && m.toolStep
+	return func(yield func(fantasy.StreamPart) bool) {
+		if useTool {
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeToolCall, ID: "call-1", ToolCallName: "absent", ToolCallInput: "{}"})
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonToolCalls})
+			return
+		}
+		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextStart, ID: "t"})
+		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextDelta, ID: "t", Delta: "done"})
+		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonStop})
+	}, nil
+}
+
+// fantasy drops OnStepFinish's error, so a refused finish write must still
+// fail the turn: after the last step, and before a next provider call.
+func TestStepFinishPersistFailureFailsTheTurn(t *testing.T) {
+	t.Parallel()
+	for name, toolStep := range map[string]bool{"last step": false, "tool step": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			env := testEnv(t)
+			env.messages = failingUpdateMessages{Service: message.NewService(db.New(env.conn))}
+			model := &finishingModel{toolStep: toolStep}
+			sa := testSessionAgent(env, model, model, "test system prompt").(*sessionAgent)
+			sess, err := env.sessions.Create(t.Context(), "refused finish")
+			require.NoError(t, err)
+			_, runErr := sa.Run(t.Context(), SessionAgentCall{SessionID: sess.ID, Prompt: "finish now"})
+			require.ErrorContains(t, runErr, "assistant finish persist refused")
+			require.EqualValues(t, 1, model.steps.Load())
+		})
+	}
 }
