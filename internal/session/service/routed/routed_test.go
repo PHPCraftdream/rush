@@ -390,7 +390,7 @@ func TestSessionDriverRowsReadTheTrees(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, tree.Release("resident"))
 
-	rows, err := routed.SessionDriverRows(ctx, f.sessions, db.New(f.shared))
+	rows, _, err := routed.SessionDriverRows(ctx, f.sessions, db.New(f.shared))
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
 	require.Equal(t, "resident", rows[0].SessionID)

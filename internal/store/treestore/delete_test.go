@@ -177,3 +177,21 @@ func TestDeleteDamagedIgnoresItsOwnMark(t *testing.T) {
 	require.NoError(t, err)
 	require.DirExists(t, aside)
 }
+
+// Fails if CommitDelete drops a tree that still has an indexed session: a child
+// created while its parent is deleted would go with the folder.
+func TestCommitDeleteKeepsATreeWithANewChild(t *testing.T) {
+	ctx := context.Background()
+	s := newStore(t, t.TempDir(), 2)
+	require.NoError(t, s.register(ctx, "root", true))
+	require.NoError(t, s.AddChild(ctx, "child", "root"))
+	require.NoError(t, s.CommitDelete(ctx, "root", []string{"root"}, true))
+	require.NoError(t, s.DropTrees(ctx))
+	requireTree(t, s, "child", "root")
+	requireUnindexed(t, s, "root")
+	require.FileExists(t, filepath.Join(s.treeDir("root"), treeDBName))
+
+	require.NoError(t, s.CommitDelete(ctx, "root", []string{"child"}, true))
+	require.NoError(t, s.DropTrees(ctx))
+	require.NoDirExists(t, s.treeDir("root"))
+}

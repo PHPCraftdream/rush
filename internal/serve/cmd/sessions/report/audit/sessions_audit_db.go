@@ -10,11 +10,13 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sessobs"
 	"github.com/PHPCraftdream/rush/internal/store/db/storepath"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 )
 
 // Columns an audited schema must have. Anything else is reported as an
@@ -51,6 +53,9 @@ type auditDBHealth struct {
 	AutoVacuum    string  `json:"auto_vacuum"`
 	WALBytes      int64   `json:"wal_bytes,omitempty"`
 	SHMBytes      int64   `json:"shm_bytes,omitempty"`
+	// Sessions with a database of their own.
+	Trees     int   `json:"trees,omitempty"`
+	TreeBytes int64 `json:"tree_bytes,omitempty"`
 }
 
 // auditSessionRow is the per-session summary a report line is built from.
@@ -286,6 +291,9 @@ func auditCollectHealth(ctx context.Context, db *sql.DB, dbPath string) (auditDB
 		*dest = sidecar.Size()
 	}
 
+	if health.Trees, health.TreeBytes, err = treestore.DiskUsage(filepath.Dir(dbPath)); err != nil {
+		return health, fmt.Errorf("measure the tree databases: %w", err)
+	}
 	return health, nil
 }
 

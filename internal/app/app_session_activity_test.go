@@ -282,3 +282,33 @@ func TestDevBuildCreatesNoTreesInASharedDirectory(t *testing.T) {
 		})
 	}
 }
+
+// A tree that opens but lacks one table spoils only its own session. Fails
+// without routed.Separately for the fact of the case, or, for session_drivers,
+// if SessionActivityBatch ignores the unread trees.
+func TestSessionActivityBatchIsolatesADamagedTree(t *testing.T) {
+	ctx := context.Background()
+	for _, table := range []string{"session_notices", "wake_schedules", "session_drivers"} {
+		t.Run(table, func(t *testing.T) {
+			h := newLoopHarness(t, func(_ *loopHarness, w http.ResponseWriter, _ []byte, _ bool, _ int) {
+				loopText(w, "a", "x", 1, 1)
+			})
+			for _, id := range []string{"good", "bad"} {
+				_, err := h.app.Sessions.CreateWithID(ctx, id, id)
+				require.NoError(t, err)
+			}
+			trees := h.app.Sessions.(interface{ Trees() *treestore.Store }).Trees()
+			conns, release, err := trees.Lease(ctx, "bad")
+			require.NoError(t, err)
+			_, err = conns.Write.ExecContext(ctx, `ALTER TABLE `+table+` RENAME TO lost_table`)
+			release()
+			require.NoError(t, err)
+
+			batch, err := h.app.SessionActivityBatch(ctx, []string{"good", "bad"})
+			require.NoError(t, err)
+			require.NotEmpty(t, batch.ByID["bad"].Facts.Unreadable)
+			require.Empty(t, batch.ByID["good"].Facts.Unreadable)
+			require.False(t, batch.ByID["good"].Facts.EndUnreadable)
+		})
+	}
+}

@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Per-tree store: one damaged session database no longer makes the activity of every other session unknown; a sub-agent session created while its parent is deleted is kept; a cost that leaves out sub-agents says so; `rush sessions audit` also shows the number and size of the per-session databases.
+
 - A wake timer that is a day overdue in a checkout that no longer exists is cancelled: nothing could fire it any more, but it kept its dead session listed as running and out of `rush sessions purge`. `rush sessions compact` no longer refuses because of undelivered notices of finished work.
 
 - Per-tree store: a session whose `rush run` was killed can be removed by `rush sessions purge` and `rush sessions gc` again; the marker of the dead process counted as unfinished work forever.

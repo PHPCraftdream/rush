@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io/fs"
 	"path/filepath"
 	"time"
 
@@ -52,6 +53,33 @@ func OpenReadOnly(ctx context.Context, dataDir string) *Store {
 	}
 	s.unhook = dbconn.OnClose(dataDir, s.forceClose)
 	return s
+}
+
+// DiskUsage counts the tree databases of a data directory and the bytes of all
+// files next to them, the registry included; it opens none.
+func DiskUsage(dataDir string) (trees int, bytes int64, err error) {
+	dir := filepath.Join(dataDir, "trees")
+	err = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil // removed meanwhile, or there are no trees
+			}
+			return err
+		}
+		info, err := d.Info()
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if d.Name() == treeDBName {
+			trees++
+		}
+		bytes += info.Size()
+		return nil
+	})
+	return trees, bytes, err
 }
 
 func openReadOnlyDB(ctx context.Context, path string) (*sql.DB, error) {

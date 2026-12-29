@@ -212,7 +212,8 @@ func (s *Store) PendingDeletes(ctx context.Context) (map[string][]string, error)
 }
 
 // CommitDelete removes the registry entries of deleted sessions; with empty the
-// whole tree goes and its folder is left to DropTrees.
+// whole tree goes and its folder is left to DropTrees, unless another session is
+// indexed in it: a child is indexed before its row is written.
 func (s *Store) CommitDelete(ctx context.Context, treeID string, sessionIDs []string, empty bool) error {
 	return s.inRegistry(ctx, func(tx *sql.Tx) error {
 		for _, id := range sessionIDs {
@@ -230,7 +231,11 @@ func (s *Store) CommitDelete(ctx context.Context, treeID string, sessionIDs []st
 		if _, err := tx.ExecContext(ctx, `DELETE FROM tree_summaries WHERE tree_id = ?`, treeID); err != nil {
 			return err
 		}
-		if !empty {
+		var others bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM session_index WHERE tree_id = ?)`, treeID).Scan(&others); err != nil {
+			return err
+		}
+		if !empty || others {
 			return nil
 		}
 		if err := forgetTree(ctx, tx, treeID); err != nil {

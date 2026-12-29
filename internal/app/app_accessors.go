@@ -565,28 +565,32 @@ func (app *App) SessionActivityBatch(ctx context.Context, ids []string) (Session
 	hostLiveness := app.batchCutoverHostLiveness()
 	liveDrivers := map[string]sessionhosts.SessionDriver{}
 	deadDrivers := map[string]bool{}
-	driversFailed := false
+	driversFailed, unread := false, []string(nil)
 	if app.activityConn() != nil {
 		var driversErr error
-		liveDrivers, deadDrivers, driversErr = app.sessionDriverFacts(ctx, ids, hostLiveness)
+		liveDrivers, deadDrivers, unread, driversErr = app.sessionDriverFacts(ctx, ids, hostLiveness)
 		driversFailed = driversErr != nil
 	}
 
 	// Calm trees have no facts to read; an unreadable one marks its own only.
 	readable, broken := routed.ReadableSessions(ctx, app.Sessions, ids)
+	for _, id := range unread {
+		broken[id] = true
+	}
 
 	// Fact kind 2: reaction debt, one statement (same predicates as the
 	// single-owner query, decision 13).
-	debts, debtErr := app.batchCutoverDebtOwners(ctx, readable)
+	debts, debtFailed := routed.Separately(ctx, readable, app.batchCutoverDebtOwners)
 
-	// Fact kind 3: live own jobs and descendant delegations, one batched
-	// walk (one query per BFS level, one probe per distinct host).
+	// Fact kind 3: live own jobs and descendant delegations, one batched walk.
 	work := app.batchCutoverLiveWork(ctx, readable)
 
 	// Fact kind 5: open once wake schedules, one statement.
-	schedules, wakeErr := map[string][]sessionwake.OpenWakeSchedule{}, error(nil)
+	schedules, wakeFailed := map[string][]sessionwake.OpenWakeSchedule{}, map[string]bool(nil)
 	if app.WakeScheduleStore() != nil {
-		schedules, wakeErr = sessionwake.OpenOnceWakeSchedulesForOwners(ctx, app.WakeScheduleStore(), readable)
+		schedules, wakeFailed = routed.Separately(ctx, readable, func(ctx context.Context, ids []string) (map[string][]sessionwake.OpenWakeSchedule, error) {
+			return sessionwake.OpenOnceWakeSchedulesForOwners(ctx, app.WakeScheduleStore(), ids)
+		})
 	}
 
 	// Fact kind 6: ended reasons, one statement over the requested ids --
@@ -595,9 +599,9 @@ func (app *App) SessionActivityBatch(ctx context.Context, ids []string) (Session
 	// database handle at all: no end facts, no unreadable flag (the
 	// configless-App rule above).
 	var ends map[string]string
-	var endErr error
+	var endFailed map[string]bool
 	if app.activityConn() != nil {
-		ends, endErr = app.sessionEndReasons(ctx, slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return broken[id] }))
+		ends, endFailed = routed.Separately(ctx, slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return broken[id] }), app.sessionEndReasons)
 	}
 
 	for _, id := range ids {
@@ -609,7 +613,7 @@ func (app *App) SessionActivityBatch(ctx context.Context, ids []string) (Session
 		switch {
 		case driversFailed:
 			f.Unreadable = append(f.Unreadable, "the session's driver markers")
-		case debtErr != nil:
+		case debtFailed[id]:
 			f.Unreadable = append(f.Unreadable, "the session's reaction debt")
 		default:
 			f.DriverOwes = debts[id]
@@ -625,7 +629,7 @@ func (app *App) SessionActivityBatch(ctx context.Context, ids []string) (Session
 				f.Unreadable = append(f.Unreadable, "the session's delegations")
 			}
 		}
-		if wakeErr != nil {
+		if wakeFailed[id] {
 			f.Unreadable = append(f.Unreadable, "the session's wake schedules")
 		} else {
 			f.OpenSchedules = schedules[id]
@@ -633,12 +637,8 @@ func (app *App) SessionActivityBatch(ctx context.Context, ids []string) (Session
 		if broken[id] {
 			f.Unreadable, f.EndUnreadable = append(f.Unreadable, "the session's tree database"), true
 		}
-		switch {
-		case endErr != nil:
-			f.EndUnreadable = true
-		default:
-			f.EndedReason = ends[id]
-		}
+		f.EndUnreadable = f.EndUnreadable || endFailed[id]
+		f.EndedReason = ends[id]
 		f.Lock = sessionfacts.InspectSessionLockFact(app.dataDir, id)
 
 		v := sessionfacts.ClassifySessionActivity(f)
@@ -651,16 +651,16 @@ func (app *App) SessionActivityBatch(ctx context.Context, ids []string) (Session
 // session id) and dead-host markers, deciding each distinct
 // host's liveness once. The liveness predicate is injected: the shared
 // host probe.
-func (app *App) sessionDriverFacts(ctx context.Context, ids []string, hostLiveness func(string) sessionhosts.HostLockStatus) (live map[string]sessionhosts.SessionDriver, dead map[string]bool, err error) {
+func (app *App) sessionDriverFacts(ctx context.Context, ids []string, hostLiveness func(string) sessionhosts.HostLockStatus) (live map[string]sessionhosts.SessionDriver, dead map[string]bool, unread []string, err error) {
 	live = map[string]sessionhosts.SessionDriver{}
 	dead = map[string]bool{}
 	conn := app.activityConn()
 	if conn == nil {
-		return live, dead, fmt.Errorf("session activity: no database handle")
+		return live, dead, nil, fmt.Errorf("session activity: no database handle")
 	}
-	rows, err := routed.SessionDriverRows(ctx, app.Sessions, conn)
+	rows, unread, err := routed.SessionDriverRows(ctx, app.Sessions, conn)
 	if err != nil {
-		return live, dead, fmt.Errorf("session activity: driver markers: %w", err)
+		return live, dead, nil, fmt.Errorf("session activity: driver markers: %w", err)
 	}
 	hostStatus := make(map[string]sessionhosts.HostLockStatus)
 	statusOf := func(hostID string) sessionhosts.HostLockStatus {
@@ -684,7 +684,7 @@ func (app *App) sessionDriverFacts(ctx context.Context, ids []string, hostLivene
 			PID: int64(row.Pid), Status: statusOf(row.HostID),
 		}
 	}
-	return live, dead, nil
+	return live, dead, unread, nil
 }
 
 // sessionEndReasons reads ended_reason for every requested id in one
@@ -743,7 +743,7 @@ func (app *App) LiveSessionDrivers(ctx context.Context) (map[string]sessionhosts
 	if conn == nil {
 		return nil, nil
 	}
-	rows, err := routed.SessionDriverRows(ctx, app.Sessions, db.New(conn))
+	rows, _, err := routed.SessionDriverRows(ctx, app.Sessions, db.New(conn))
 	if err != nil {
 		return nil, fmt.Errorf("session drivers: read: %w", err)
 	}

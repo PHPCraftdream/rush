@@ -176,7 +176,7 @@ func TestTreeWalksOpenOnlyTreesWithTheirWork(t *testing.T) {
 
 	t.Run("driver rows", func(t *testing.T) {
 		f := newWalkFixture(t)
-		rows, err := routed.SessionDriverRows(ctx, f.sessions, db.New(f.shared))
+		rows, _, err := routed.SessionDriverRows(ctx, f.sessions, db.New(f.shared))
 		require.NoError(t, err)
 		require.Len(t, rows, 1)
 		require.Equal(t, []string{"driver"}, f.walked())

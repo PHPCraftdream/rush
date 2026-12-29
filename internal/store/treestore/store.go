@@ -61,6 +61,7 @@ type Store struct {
 	unavailable error
 	readOnly    bool // OpenReadOnly: nothing is created or migrated
 	keepSchema  bool // KeepSchema: writes, but migrates nothing
+	owed        int  // leases a forced close left with their holders
 }
 
 // New opens <dataDir>/trees and its registry.
