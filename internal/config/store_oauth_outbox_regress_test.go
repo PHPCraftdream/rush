@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -95,12 +96,21 @@ func TestOAuthRound7_P1_1_InvalidWALWorkerRepair(t *testing.T) {
 	awaitCodexSignal(t, attempts)
 	require.Same(t, entry, f.store.OAuthOutboxCurrent(f.path, f.used.ID))
 	failing.Store(false)
+	// The attempt may wait this long for a lock, and over a second for a busy
+	// file: a shorter limit fails on a slow disk.
+	watchdog := max(configWriteLockTimeout, *codexRefreshLockWait) + 5*time.Second
+	stuck := func(what string, attempt int, since time.Time) {
+		stacks := make([]byte, 1<<20)
+		t.Fatalf("%s: attempt=%d waited=%s journal writes=%d\n%s", what, attempt, time.Since(since),
+			writes.Load(), stacks[:runtime.Stack(stacks, true)])
+	}
 	// Three bounded real-worker attempts cover write, commit and removal.
-	for range 3 {
+	for attempt := range 3 {
+		began := time.Now()
 		select {
 		case permits <- struct{}{}:
-		case <-time.After(time.Second):
-			t.Fatal("worker did not accept repair permit")
+		case <-time.After(watchdog):
+			stuck("worker did not accept repair permit", attempt, began)
 		}
 		select {
 		case <-idle:
@@ -111,8 +121,8 @@ func TestOAuthRound7_P1_1_InvalidWALWorkerRepair(t *testing.T) {
 			require.True(t, os.IsNotExist(err))
 			return
 		case <-attempts:
-		case <-time.After(time.Second):
-			t.Fatal("worker repair attempt did not finish")
+		case <-time.After(watchdog):
+			stuck("worker repair attempt did not finish", attempt, began)
 		}
 	}
 	f.store.StopOAuthJournalWorkers()
