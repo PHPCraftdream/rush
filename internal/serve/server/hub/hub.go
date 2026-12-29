@@ -410,7 +410,10 @@ func (h *Hub) Broadcast(msgType string, payload any) {
 		slog.Error("ws: marshal broadcast payload", "type", msgType, "err", err)
 		return
 	}
-	env, err := json.Marshal(wire.WSMessage{Type: msgType, Payload: raw})
+	env, err := json.Marshal(wire.WSMessage{
+		Type: msgType, Payload: raw,
+		SessionRequestCorrelation: msgType == wire.EventSessionCreated,
+	})
 	if err != nil {
 		slog.Error("ws: marshal broadcast envelope", "err", err)
 		return

@@ -54,8 +54,14 @@ interface SessionState {
   negotiated: boolean;
   /** Active-control capability echoed by the granting probe. */
   capActive: boolean;
-  /** A probe failed or hit an unknown server: no periodic reprobe. */
+  /** The last probe failed: an owned session retries it after a growing delay. */
   probeFailed: boolean;
+  /** Recovery ticks since the failure. */
+  probeRetryTicks: number;
+  /** Ticks to wait before the next probe. */
+  probeRetryDelay: number;
+  /** A definitive server response says this connection cannot use queue v1. */
+  probeUnsupported: boolean;
   /** A valid probe arrived while the legacy gate blocked: confirmed waiting. */
   confirmedWaiting: boolean;
   items: QueueItem[];
@@ -155,9 +161,8 @@ export class QueueClient {
   }
 
   /**
-   * Reconnects: re-probes the selected session and asks status (with
-   * reportMissing) for every outstanding op of every session, then parks
-   * replay until the handshake confirmation.
+   * Reconnects: re-probes the selected session and every owned one with parked
+   * ops, and asks status for outstanding sent ops; replay waits for the handshake.
    *
    * Rollback disables probes and ownership entirely.
    */
@@ -169,9 +174,14 @@ export class QueueClient {
       state.page = undefined;
       state.activeTarget = undefined;
       state.capActive = false;
+      state.probeRetryTicks = 0;
+      state.probeUnsupported = false;
     }
     this.frames.clear();
-    if (this.selected) this.probe(this.selected);
+    for (const sessionID of this.owned) {
+      if (sessionID === this.selected || this.parkedCount(sessionID) > 0) this.probe(sessionID);
+    }
+    if (this.selected && !this.owned.has(this.selected)) this.probe(this.selected);
     this.pollStatus();
     this.changed();
   }
@@ -187,6 +197,7 @@ export class QueueClient {
       state.page = undefined;
       state.activeTarget = undefined;
       state.capActive = false;
+      state.probeRetryTicks = 0;
     }
     this.frames.clear();
     this.changed();
@@ -199,9 +210,13 @@ export class QueueClient {
    */
   public select(sessionID: string): void {
     this.selected = sessionID;
-    // An explicit selection may retry a failed probe; periodic refreshes may not.
+    // An explicit selection retries a failed probe at once. An owned session on an
+    // unsupported server waits for a reconnect: enqueue must go on refusing.
     const state = this.sessions.get(sessionID);
-    if (state) state.probeFailed = false;
+    if (state) {
+      state.probeFailed = false;
+      if (!this.owned.has(sessionID)) state.probeUnsupported = false;
+    }
     this.refresh(sessionID);
   }
 
@@ -217,27 +232,22 @@ export class QueueClient {
     const state = this.sessions.get(sessionID);
     // Owned but unnegotiated (e.g. not selected during reconnect) re-probes.
     if (!this.owned.has(sessionID) || !state?.negotiated) {
-      // No periodic reprobe after a probe error or an unknown server.
-      if (state?.probeFailed) return;
+      if (state?.probeUnsupported) return;
+      if (state?.probeFailed) {
+        if (!this.owned.has(sessionID)) return;
+        state.probeRetryTicks += 1;
+        if (state.probeRetryTicks < state.probeRetryDelay) return;
+        state.probeFailed = false;
+        state.probeRetryTicks = 0;
+      }
       this.probe(sessionID);
       this.changed();
       return;
     }
     const live = state;
+    this.replayParked(sessionID);
     // A fresh head always recovers a dropped continuation buffer.
     this.requestHead(sessionID, live);
-    this.changed();
-  }
-
-  /**
-   * Periodic recovery: a fresh head for the session plus a correlated status
-   * poll for every outstanding sent op everywhere, disconnect or not.
-   *
-   * @param sessionID - the session to refresh
-   */
-  public recover(sessionID: string): void {
-    this.refresh(sessionID);
-    this.pollStatus();
     this.changed();
   }
 
@@ -331,7 +341,7 @@ export class QueueClient {
    * @returns whether the client took the draft
    */
   public enqueue(sessionID: string, content: string, attachments: readonly WireAttachment[]): boolean {
-    if (QUEUE_ROLLBACK || !this.owns(sessionID)) return false;
+    if (QUEUE_ROLLBACK || !this.owns(sessionID) || this.sessions.get(sessionID)?.probeUnsupported) return false;
     const state = this.session(sessionID);
     const opID = this.opID();
     const payload: Record<string, unknown> = {
@@ -341,7 +351,8 @@ export class QueueClient {
       attachments: toWireAll(attachments),
     };
     const draft: Draft = { content, attachments: attachments.map(copyInput) };
-    const ok = this.sendFrame("mutation", sessionID, "queue_enqueue", payload, opID);
+    const parked = this.parkedCount(sessionID) > 0;
+    const ok = parked ? false : this.sendFrame("mutation", sessionID, "queue_enqueue", payload, opID);
     state.pending.set(opID, { type: "queue_enqueue", payload, opID, draft, parked: !ok });
     this.changed();
     return true;
@@ -364,7 +375,7 @@ export class QueueClient {
     content: string,
     attachments: readonly WireAttachment[],
   ): boolean {
-    if (QUEUE_ROLLBACK || !this.owns(sessionID)) return false;
+    if (QUEUE_ROLLBACK || !this.owns(sessionID) || this.sessions.get(sessionID)?.probeUnsupported) return false;
     const state = this.session(sessionID);
     const target = state.activeTarget;
     if (!target) {
@@ -398,7 +409,7 @@ export class QueueClient {
     content?: string,
     attachments: readonly WireAttachment[] = [],
   ): boolean {
-    if (QUEUE_ROLLBACK || !this.owns(sessionID)) return false;
+    if (QUEUE_ROLLBACK || !this.owns(sessionID) || this.sessions.get(sessionID)?.probeUnsupported) return false;
     const state = this.session(sessionID);
     const clientOpId = this.opID();
     if (action === "edit") {
@@ -462,6 +473,32 @@ export class QueueClient {
       if (state.pending.size) return true;
     }
     return false;
+  }
+
+  /** Counts the ops waiting for a connection, in one session or in all. */
+  public parkedCount(sessionID?: string): number {
+    let count = 0;
+    for (const [sid, state] of this.sessions) {
+      if (sessionID && sid !== sessionID) continue;
+      for (const op of state.pending.values()) if (op.parked) count += 1;
+    }
+    return count;
+  }
+
+  /**
+   * Periodic recovery: refreshes the active session and every owned one with
+   * parked ops or a failed probe, and asks status for all outstanding sent ops.
+   */
+  public recoverOwned(activeID?: string | null): void {
+    if (QUEUE_ROLLBACK) return;
+    if (activeID) this.refresh(activeID);
+    for (const sessionID of this.owned) {
+      if (sessionID === activeID) continue;
+      const state = this.sessions.get(sessionID);
+      if (this.parkedCount(sessionID) > 0 || state?.probeFailed) this.refresh(sessionID);
+    }
+    this.pollStatus();
+    this.changed();
   }
 
   /**
@@ -577,8 +614,9 @@ export class QueueClient {
       state.probeID = undefined;
       const capable = p.queueProtocol === PROTOCOL && p.capabilities?.capNormal === true;
       if (!capable) {
-        // Unknown server: remember it, never periodically reprobe.
-        state.probeFailed = true;
+        // Unsupported servers never take ownership or receive queue mutations.
+        state.probeUnsupported = true;
+        state.probeFailed = false;
         this.changed();
         return;
       }
@@ -596,6 +634,9 @@ export class QueueClient {
       state.probeFailed = false;
       state.negotiated = true;
       state.capActive = p.capabilities?.capActive === true;
+      state.probeUnsupported = false;
+      state.probeRetryTicks = 0;
+      state.probeRetryDelay = 1;
       this.replayParked(sessionID);
     } else if (!this.owned.has(sessionID)) {
       return;
@@ -720,7 +761,13 @@ export class QueueClient {
     const error = msg.error ?? "queue wire error";
     if (reg.kind === "probe") {
       state.probeID = undefined;
-      state.probeFailed = true;
+      state.probeUnsupported =
+        error === "queue wire disabled" ||
+        error === "queue protocol not negotiated" ||
+        error === "unsupported queue protocol";
+      state.probeFailed = !state.probeUnsupported;
+      state.probeRetryTicks = 0;
+      if (state.probeFailed) state.probeRetryDelay = Math.min(8, Math.max(2, state.probeRetryDelay * 2));
       state.error = error;
     } else if (reg.kind === "mutation") {
       failOp(state, reg.opID, error);
@@ -742,8 +789,11 @@ export class QueueClient {
     const state = this.session(sessionID);
     for (const op of state.pending.values()) {
       if (!op.parked) continue;
+      if (!this.sendFrame("mutation", sessionID, op.type, op.payload, op.opID)) {
+        op.parked = true;
+        break;
+      }
       op.parked = false;
-      this.sendFrame("mutation", sessionID, op.type, op.payload, op.opID);
     }
   }
 
@@ -760,6 +810,9 @@ export class QueueClient {
         negotiated: false,
         capActive: false,
         probeFailed: false,
+        probeRetryTicks: 0,
+        probeRetryDelay: 1,
+        probeUnsupported: false,
         confirmedWaiting: false,
         items: [],
         revision: 0,

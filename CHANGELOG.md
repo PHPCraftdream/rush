@@ -8,6 +8,10 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Web queue: a message sent without a connection is delivered after the reconnect even if another session was opened meanwhile; before, it stayed in the tab until its session was selected again. A failed queue check of a session is retried by itself, a server that no longer supports the queue leaves the text in the composer, and the offline notice counts these messages.
+
+- Web UI: a tab opens only the session it asked for; before, a session with the same title created at the same moment elsewhere could take its place.
+
 - A wake timer that is a day overdue in a checkout that no longer exists is cancelled: nothing could fire it any more, but it kept its dead session listed as running and out of `rush sessions purge`. `rush sessions compact` no longer refuses because of undelivered notices of finished work.
 
 - Per-tree store: a session whose `rush run` was killed can be removed by `rush sessions purge` and `rush sessions gc` again; the marker of the dead process counted as unfinished work forever.

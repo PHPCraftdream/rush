@@ -231,6 +231,35 @@ function backendItemCount(backend: QueueBackend, sessionID: string) {
   return () => backend.items(sessionID).length;
 }
 
+// Mutation: replay only the selected session's parked queue op after reconnect.
+test("§5.4 reconnect recovers parked owned A after switching to B and admits once", async ({ page }) => {
+  queueBackend = createQueueBackend();
+  await page.clock.install({ time: new Date("2025-01-01T00:00:00.000Z") });
+  await attachQueueV1Mock(page, queueBackend);
+  await page.goto("/");
+  await sendMockWSMessage(page, {
+    type: "sessions_list",
+    payload: [makeSession({ ID: "parked-A", Title: "Parked A" }), makeSession({ ID: "parked-B", Title: "Parked B" })],
+  });
+  await page.getByText("Parked A").first().click();
+  await expect(page.getByText("Queue · 0")).toBeVisible({ timeout: 5_000 });
+  await page.clock.pauseAt(new Date("2025-01-01T00:01:00.000Z"));
+  await goOffline(page);
+  await page.getByTestId("chat-input-textarea").fill("owned A parked once");
+  await page.getByTestId("chat-input-send-button").click();
+  await expect(page.getByTestId("chat-input-textarea")).toHaveValue("");
+  await expect(page.getByTestId("chat-input-offline-indicator")).toContainText("1 queued");
+  await page.getByText("Parked B").first().click();
+  await page.clock.runFor(2_000);
+  await expect(page.getByText("Parked B").first()).toBeVisible({ timeout: 5_000 });
+  await expect(page.getByTestId("chat-input-offline-indicator")).toBeHidden({ timeout: 15_000 });
+  await expect.poll(backendItemCount(queueBackend, "parked-A"), { timeout: 5_000 }).toBe(1);
+  expect(queueBackend.items("parked-A")[0].content).toBe("owned A parked once");
+  const sent = await framesOfType(page, "queue_enqueue");
+  expect(sent).toHaveLength(1);
+  expect(payloadOf(sent[0]).sessionID).toBe("parked-A");
+});
+
 // Mutation (one production TS line, must fail this test): in QueueClient
 // connect() (web/src/state/queue/client/queueClient.ts) delete the queue_status
 // send over the outstanding op ids -- the lost-ack op never settles and the

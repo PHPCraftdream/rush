@@ -454,6 +454,41 @@ func TestQueueWireMutationWithoutHandshakeStaysLegacy(t *testing.T) {
 	require.Zero(t, ops)
 }
 
+func TestCreateAndForkReturnCorrelatedSessionIDs(t *testing.T) {
+	// Break: dropping either requester response or the broadcast capability marker fails.
+	f := newQueueWireFixture(t)
+	tok := f.token(t, "session correlation", []string{"read", "run", "admin"}, "auto", config.APITokenBinding{})
+	conn := dialQueueWire(t, f, tok)
+
+	requestSession := func(requestID, command string, payload any) string {
+		t.Helper()
+		sendFrame(t, conn, requestID, command, payload)
+		var result wire.SessionRequestResult
+		marked := make(map[string]bool, 2)
+		for result.SessionID == "" || !marked[result.SessionID] {
+			msg, ok := readFrame(t, conn)
+			require.True(t, ok, "waiting for correlated session response and broadcast")
+			if msg.Type == wire.EventResponse && msg.ID == requestID {
+				require.NoError(t, json.Unmarshal(msg.Payload, &result))
+			} else if msg.Type == wire.EventSessionCreated {
+				require.True(t, msg.SessionRequestCorrelation)
+				var session struct {
+					ID string `json:"ID"`
+				}
+				require.NoError(t, json.Unmarshal(msg.Payload, &session))
+				marked[session.ID] = true
+			}
+		}
+		require.True(t, result.CorrelationSupported)
+		require.True(t, marked[result.SessionID], "request response must match its session_created marker")
+		return result.SessionID
+	}
+
+	created := requestSession("create-request", wire.CmdCreateSession, map[string]any{"title": "correlated create"})
+	forked := requestSession("fork-request", wire.CmdForkSession, map[string]any{"sessionID": created, "title": "correlated fork"})
+	require.NotEqual(t, created, forked)
+}
+
 // TestQueueWireAuthMatrix walks the pinned / scope / permission-mode /
 // foreign-session rules over the live gate (plan 2.0.3).
 func TestQueueWireAuthMatrix(t *testing.T) {
