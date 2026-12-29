@@ -135,7 +135,7 @@ func TestTreeWalksOpenOnlyTreesWithTheirWork(t *testing.T) {
 		}
 		StartBatchMaintenance(params)
 		StopBatchMaintenance(params)
-		require.Equal(t, []string{"adopted", "checkin", "live", "question"}, f.walked())
+		require.Equal(t, []string{"adopted", "checkin", "driver", "live", "question"}, f.walked())
 	})
 
 	t.Run("retention", func(t *testing.T) {

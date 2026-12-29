@@ -152,6 +152,22 @@ func TestSupervisionCheckInReachesTreeSession(t *testing.T) {
 	f.requireNothingShared(t)
 }
 
+// Fails without HasDriver in purgeRetention: the killed run's driver marker stays
+// and counts as unfinished work.
+func TestPurgeDeletesASessionOfAKilledRun(t *testing.T) {
+	f := newFixture(t)
+	f.killWithWake(t, 3600)
+	f.ageTree(t, "moved", `DELETE FROM wake_schedules`)
+	f.ageTree(t, "moved", `UPDATE sessions SET created_at = created_at - 172800`)
+	f.inTree(t, "moved", func(count func(string) int) {
+		require.Equal(t, 1, count(`SELECT COUNT(*) FROM session_drivers`))
+	})
+
+	f.rush(t, "sessions", "purge", "1h", "--yes")
+
+	f.requireUnregistered(t, "moved")
+}
+
 // strandWake leaves session "moved" with a wake two days overdue, and without a
 // checkout.
 func (f *fixture) strandWake(t *testing.T) {
