@@ -776,7 +776,7 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
 
     return (
       <div className="px-5 pt-2 pb-4 bg-canvas shrink-0">
-        {offline && <OfflineBanner outboxCount={outboxCount} />}
+        {offline && <OfflineBanner outboxCount={outboxCount} parkedCount={serverQueue.parkedCount()} />}
         {activeSessionID && <UnconfirmedBanner sessionID={activeSessionID} />}
         {serverOwned && serverView && serverView.pending > 0 && (
           <div data-test-id="queue-pending-note" className="mb-2 text-xs text-text-subtle">

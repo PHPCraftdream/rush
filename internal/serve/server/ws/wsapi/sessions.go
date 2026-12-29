@@ -180,7 +180,8 @@ func handleCreateSession(ctx context.Context, a *appPkg.App, c *hub.Client, msg 
 		}
 	}
 
-	// Broadcast to all clients so every tab sees the new session.
+	// The requester learns which session is its own; the broadcast below goes to every tab.
+	c.Reply(msg.ID, wire.EventResponse, wire.SessionRequestResult{SessionID: sess.ID, CorrelationSupported: true}, "")
 	c.Hub().Broadcast(wire.EventSessionCreated, sess)
 }
 
@@ -207,7 +208,8 @@ func handleForkSession(ctx context.Context, a *appPkg.App, c *hub.Client, msg wi
 	// Web sessions never prompt for permissions — arm auto-approve at birth.
 	autoApproveWebSession(a, c, fork.ID)
 
-	// Broadcast so all tabs see the fork and switch to it
+	// The requester learns which session is its own; the broadcast below goes to every tab.
+	c.Reply(msg.ID, wire.EventResponse, wire.SessionRequestResult{SessionID: fork.ID, CorrelationSupported: true}, "")
 	c.Hub().Broadcast(wire.EventSessionCreated, fork)
 }
 

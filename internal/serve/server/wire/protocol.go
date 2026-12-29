@@ -10,6 +10,14 @@ type WSMessage struct {
 	Type    string          `json:"type"`
 	Payload json.RawMessage `json:"payload,omitempty"`
 	Error   string          `json:"error,omitempty"`
+	// SessionRequestCorrelation marks session_created from a server that answers create and fork requests.
+	SessionRequestCorrelation bool `json:"sessionRequestCorrelation,omitempty"`
+}
+
+// SessionRequestResult answers create_session and fork_session to the requester.
+type SessionRequestResult struct {
+	SessionID            string `json:"sessionID"`
+	CorrelationSupported bool   `json:"correlationSupported"`
 }
 
 // Outbound event types (server → client).
