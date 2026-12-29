@@ -9,25 +9,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
-	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"text/tabwriter"
 	"time"
 
-	"github.com/PHPCraftdream/rush/internal/config/domains/datadir"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	cliout "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/out"
-	runwtree "github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtree"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sesskit"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sessobs"
-	"github.com/PHPCraftdream/rush/internal/session/heartbeat"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	sessionfacts "github.com/PHPCraftdream/rush/internal/session/state/sessionfacts"
 	sessionnotice "github.com/PHPCraftdream/rush/internal/session/state/sessionnotice"
@@ -75,7 +68,13 @@ could not be read in time.
 
 With --json, each row is one NDJSON object with the stable snake_case
 fields: session, worktree, branch, state, last_activity, elapsed_seconds,
-store.`,
+store. --all-projects reads registered project stores read-only, deduplicates
+existing data directories and uses the most recently accessed project as
+representative. This mode cannot be combined with --all-stores or --store;
+it adds a PROJECT table column and JSON field.
+
+Cross-store rows are ordered newest first. Unreadable stores produce one
+unreadable row; directories without store files are skipped.`,
 	Example: `
 # Human-readable table
 rush sessions list
@@ -93,7 +92,19 @@ rush sessions list --all-stores
 		// the pre-existing single-store behavior below is untouched and
 		// its output stays byte-identical.
 		allStores, _ := cmd.Flags().GetBool("all-stores")
+		allProjects, _ := cmd.Flags().GetBool("all-projects")
 		storeOverrides, _ := cmd.Flags().GetStringSlice("store")
+		if allProjects && allStores {
+			return fmt.Errorf("--all-projects cannot be combined with --all-stores")
+		}
+		if allProjects && len(storeOverrides) > 0 {
+			return fmt.Errorf("--all-projects cannot be combined with --store")
+		}
+		if allProjects {
+			since, _ := cmd.Flags().GetDuration("since")
+			states, _ := cmd.Flags().GetStringSlice("state")
+			return runAllProjectsList(cmd, asJSON, since, states)
+		}
 		if allStores || len(storeOverrides) > 0 {
 			since, _ := cmd.Flags().GetDuration("since")
 			states, _ := cmd.Flags().GetStringSlice("state")
@@ -292,6 +303,9 @@ func NewSessionsListCmd() *cobra.Command {
 		if sessionsListCmd.Flags().Lookup("all-stores") == nil {
 			sessionsListCmd.Flags().Bool("all-stores", false, "List sessions from every discovered store (see the long help for what is and is not discovered)")
 		}
+		if sessionsListCmd.Flags().Lookup("all-projects") == nil {
+			sessionsListCmd.Flags().Bool("all-projects", false, "List sessions from registered projects")
+		}
 		if sessionsListCmd.Flags().Lookup("store") == nil {
 			sessionsListCmd.Flags().StringSlice("store", nil, "Additional store data directory to include (repeatable); implies cross-store listing")
 		}
@@ -427,361 +441,4 @@ func makeSessionListItem(s coresession.Session, costUSD float64) sessionListItem
 		WorkspaceRoot: s.WorkspaceRoot,
 		GitBranch:     s.GitBranch,
 	}
-}
-
-// --- Cross-store listing (--all-stores / --store) ---
-//
-// One table spans every store the datadir discovery helper names. Every
-// store is opened ONLY through the strictly read-only observer
-// (sessobs.Read: mode=ro + PRAGMA query_only, no writer-init, no lock
-// acquire, no migration); a store that cannot be read becomes an
-// "unreadable" row and never aborts the command.
-
-// crossStoreOpenBudget bounds each store's open+read so one hung store
-// cannot hang the listing.
-const crossStoreOpenBudget = 3 * time.Second
-
-// crossStoreActivityBudget bounds the separate liveness read of one store.
-const crossStoreActivityBudget = 10 * time.Second
-
-// crossStoreRow is one output row of the cross-store table / NDJSON stream.
-type crossStoreRow struct {
-	session      string
-	worktree     string
-	branch       string
-	state        string
-	lastActivity int64
-	store        string
-}
-
-// runCrossStoreList implements the --all-stores / --store path.
-func runCrossStoreList(cmd *cobra.Command, asJSON bool, since time.Duration, states, storeOverrides []string) error {
-	if err := validateCrossStoreStates(states); err != nil {
-		return err
-	}
-	ctx := cmd.Context()
-	cwd, err := cmdkit.ResolveCwd(cmd)
-	if err != nil {
-		return err
-	}
-	selected, err := sessobs.ResolveDataDirFrom(cwd, cmd)
-	if err != nil {
-		return err
-	}
-	mainRoot, mainErr := runwtree.MainCheckoutRoot(ctx, cwd)
-	if mainErr != nil {
-		// Outside a git repository there is no main checkout: discovery
-		// degrades to cwd (agent-dbs and --store still work there).
-		mainRoot = cwd
-	}
-
-	worktrees := sessobs.WorktreeRefsForDiscovery(ctx, mainRoot)
-	cands, err := datadir.DiscoverStoreCandidates(mainRoot, selected, worktrees, storeOverrides)
-	if err != nil {
-		return fmt.Errorf("failed to discover stores: %w", err)
-	}
-
-	beats := crossStoreHeartbeats()
-	now := time.Now()
-	rows := make([]crossStoreRow, 0, len(cands))
-	for _, cand := range cands {
-		rows = append(rows, crossStoreRowsForStore(ctx, mainRoot, cand, worktrees, beats, now, since)...)
-	}
-
-	// Newest first; the session id breaks ties deterministically.
-	sort.Slice(rows, func(i, j int) bool {
-		if rows[i].lastActivity != rows[j].lastActivity {
-			return rows[i].lastActivity > rows[j].lastActivity
-		}
-		return rows[i].session < rows[j].session
-	})
-	if len(states) > 0 {
-		rows = filterCrossStoreRowsByState(rows, states)
-	}
-
-	if asJSON {
-		enc := json.NewEncoder(os.Stdout)
-		for _, r := range rows {
-			if err := enc.Encode(crossStoreListItem{
-				Session:        r.session,
-				Worktree:       r.worktree,
-				Branch:         r.branch,
-				State:          r.state,
-				LastActivity:   r.lastActivity,
-				ElapsedSeconds: int64(now.Sub(time.Unix(r.lastActivity, 0)).Seconds()),
-				Store:          r.store,
-			}); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
-	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "SESSION\tWORKTREE\tBRANCH\tSTATE\tLAST ACTIVITY\tELAPSED\tSTORE")
-	for _, r := range rows {
-		elapsed := now.Sub(time.Unix(r.lastActivity, 0)).Truncate(time.Second)
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			r.session,
-			statusOrDash(r.worktree),
-			statusOrDash(r.branch),
-			r.state,
-			time.Unix(r.lastActivity, 0).Format("2006-01-02 15:04"),
-			elapsed,
-			r.store,
-		)
-	}
-	return tw.Flush()
-}
-
-// crossStoreHeartbeats indexes the global heartbeat snapshots by session
-// id. A read failure degrades to no heartbeat evidence (lock liveness
-// still applies); this scan never acquires anything.
-func crossStoreHeartbeats() map[string]heartbeat.Entry {
-	entries, err := heartbeat.ReadAll()
-	if err != nil {
-		return nil
-	}
-	m := make(map[string]heartbeat.Entry, len(entries))
-	for _, e := range entries {
-		if e.Session != "" {
-			m[e.Session] = e
-		}
-	}
-	return m
-}
-
-// crossStoreRowsForStore reads one store read-only and returns its rows.
-// An unreadable store yields exactly one row naming the reason, with
-// absolute paths folded into the store's relative label. A discovered
-// directory with no session store file yields no rows: it holds no
-// sessions and is not an error.
-func crossStoreRowsForStore(ctx context.Context, mainRoot string, cand datadir.StoreCandidate, worktrees []datadir.WorktreeRef, beats map[string]heartbeat.Entry, now time.Time, since time.Duration) []crossStoreRow {
-	storeCell := cand.Label
-	if rel, err := filepath.Rel(mainRoot, cand.Path); err == nil && !strings.HasPrefix(rel, "..") {
-		storeCell = filepath.ToSlash(rel)
-	}
-
-	openCtx, cancel := context.WithTimeout(ctx, crossStoreOpenBudget)
-	defer cancel()
-	var rows []crossStoreRow
-	err := sessobs.Read(openCtx, cand.Path, func(obs *sessobs.Observer) error {
-		rows = crossStoreRowsObserved(ctx, openCtx, obs, storeCell, cand, worktrees, beats, now, since)
-		return nil
-	})
-	if err != nil {
-		if errors.Is(err, sessobs.ErrStoreMissing) {
-			return nil
-		}
-		reason := strings.ReplaceAll(err.Error(), cand.Path, storeCell)
-		return []crossStoreRow{{
-			state: "unreadable: " + reason,
-			store: storeCell,
-		}}
-	}
-	return rows
-}
-
-// crossStoreRowsObserved builds the rows of one opened store.
-func crossStoreRowsObserved(ctx, openCtx context.Context, obs *sessobs.Observer, storeCell string, cand datadir.StoreCandidate, worktrees []datadir.WorktreeRef, beats map[string]heartbeat.Entry, now time.Time, since time.Duration) []crossStoreRow {
-	// Trees that cannot be read get one row; the other sessions are still listed.
-	var rows []crossStoreRow
-	sessions, err := obs.App.Sessions.List(openCtx)
-	if err != nil {
-		rows = []crossStoreRow{{
-			state: "unreadable: session list failed: " + strings.ReplaceAll(err.Error(), cand.Path, storeCell),
-			store: storeCell,
-		}}
-		if !treestore.IsUnreadable(err) {
-			return rows
-		}
-	}
-
-	var cutoff int64
-	if since > 0 {
-		cutoff = now.Add(-since).Unix()
-	}
-	visible := make([]coresession.Session, 0, len(sessions))
-	ids := make([]string, 0, len(sessions))
-	for _, s := range sessions {
-		// Top-level rows only, same as the single-store listing.
-		if s.ParentSessionID != "" {
-			continue
-		}
-		if cutoff > 0 && s.UpdatedAt < cutoff {
-			continue
-		}
-		visible = append(visible, s)
-		ids = append(ids, s.ID)
-	}
-	// The same activity reader `sessions status` uses: lock, run-driver
-	// markers, batch work, wake schedules and the shared classifier.
-	// It gets its own budget: a slow open must not turn a store whose
-	// sessions were already read into an unreadable one.
-	actCtx, cancelAct := context.WithTimeout(ctx, crossStoreActivityBudget)
-	defer cancelAct()
-	activities, err := obs.App.SessionActivityBatch(actCtx, ids)
-	if err != nil {
-		return []crossStoreRow{{
-			state: "unreadable: session activity failed: " + strings.ReplaceAll(err.Error(), cand.Path, storeCell),
-			store: storeCell,
-		}}
-	}
-	rows = slices.Grow(rows, len(visible))
-	for _, s := range visible {
-		worktree, branch := crossStoreRowWorktree(s, cand, worktrees)
-		rows = append(rows, crossStoreRow{
-			session:      s.ID,
-			worktree:     worktree,
-			branch:       branch,
-			state:        crossStoreState(activities.ByID[s.ID].Verdict, s, beats, now),
-			lastActivity: s.UpdatedAt,
-			store:        storeCell,
-		})
-	}
-	return rows
-}
-
-// crossStoreRowWorktree resolves the WORKTREE/BRANCH cells from the
-// worktree the run recorded on the session row, not from the store
-// directory name (an isolated store is named by the session id).
-func crossStoreRowWorktree(s coresession.Session, cand datadir.StoreCandidate, worktrees []datadir.WorktreeRef) (string, string) {
-	if s.WorkspaceRoot != "" {
-		for _, wt := range worktrees {
-			if wt.Path == "" || !datadir.SameDir(wt.Path, s.WorkspaceRoot) {
-				continue
-			}
-			slug := wt.Slug
-			if slug == "" {
-				slug = cand.Worktree
-			}
-			branch := s.GitBranch
-			if branch == "" {
-				branch = wt.Branch
-			}
-			return slug, branch
-		}
-		// No git worktree ref (probe failed): a worktree-scoped store
-		// still names the recorded checkout, never the store dir.
-		if cand.Worktree != "" {
-			branch := s.GitBranch
-			if branch == "" {
-				branch = cand.Branch
-			}
-			return filepath.Base(filepath.Clean(s.WorkspaceRoot)), branch
-		}
-	}
-	return cand.Worktree, cand.Branch
-}
-
-// crossStoreState classifies one session from the same activity verdict
-// `sessions status` reads:
-//   - "waiting" only on a live heartbeat entry carrying a future provider
-//     rate-limit deadline (the reliable signal; it outranks running for a
-//     live process currently rate-limit-waiting);
-//   - "running" when the shared classifier reports live work (a held
-//     session lock, a live `rush run` driver marker or running batch work;
-//     an open wake schedule alone runs nothing);
-//   - "finished (driver died)" when that work is held only by a provably dead
-//     driver;
-//   - "unreadable: <facts>" when liveness facts could not be read and nothing
-//     else proves live work;
-//   - "finished" otherwise, with the recorded exit reason as a suffix.
-func crossStoreState(v sessionfacts.ActivityVerdict, s coresession.Session, beats map[string]heartbeat.Entry, now time.Time) string {
-	if e, ok := beats[s.ID]; ok && e.Alive && crossStoreRateLimitedUntilFuture(e, now) {
-		return "waiting"
-	}
-	if sesskit.KindIsLive(v.Kind) && !crossStoreNoWorkProven(v) {
-		// Work left by a killed driver stays open on paper; nothing runs it.
-		if v.DriverDead {
-			return "finished (driver died)"
-		}
-		return "running"
-	}
-	// Facts that were not read prove neither running nor finished.
-	if len(v.Unreadable) > 0 && !v.DriverDead {
-		if beats[s.ID].Alive {
-			return "running"
-		}
-		return "unreadable: " + strings.Join(v.Unreadable, ", ")
-	}
-	if s.EndedReason != "" {
-		return "finished (exit " + s.EndedReason + ")"
-	}
-	return "finished"
-}
-
-// crossStoreNoWorkProven reports a "live" verdict without a driver that rests
-// only on an open wake schedule (a plan, not a process) or on unread facts.
-func crossStoreNoWorkProven(v sessionfacts.ActivityVerdict) bool {
-	if v.Kind != sessionfacts.ActivityBetweenTurns || v.PID != 0 || v.DriverDead || len(v.WaitingOn) == 0 {
-		return false
-	}
-	for _, w := range v.WaitingOn {
-		if w != sessionfacts.WaitSchedule && w != sessionfacts.WaitUnknown {
-			return false
-		}
-	}
-	return true
-}
-
-// crossStoreRateLimitedUntilFuture reports whether the entry's
-// rate_limited_until is a parseable timestamp still in the future.
-func crossStoreRateLimitedUntilFuture(e heartbeat.Entry, now time.Time) bool {
-	if e.RateLimitedUntil == "" {
-		return false
-	}
-	t, err := time.Parse(time.RFC3339, e.RateLimitedUntil)
-	return err == nil && t.After(now)
-}
-
-// crossStoreAllowedStates are the classified states --state accepts.
-var crossStoreAllowedStates = []string{"running", "waiting", "finished", "unreadable"}
-
-// validateCrossStoreStates rejects any --state token outside the
-// documented vocabulary, naming the allowed states.
-func validateCrossStoreStates(states []string) error {
-	for _, st := range states {
-		ok := false
-		for _, allowed := range crossStoreAllowedStates {
-			if st == allowed {
-				ok = true
-				break
-			}
-		}
-		if !ok {
-			return fmt.Errorf("invalid --state %q: allowed states are %s",
-				st, strings.Join(crossStoreAllowedStates, ", "))
-		}
-	}
-	return nil
-}
-
-// filterCrossStoreRowsByState keeps rows whose classified state starts
-// with any requested state token (so "finished" also matches
-// "finished (exit done)").
-func filterCrossStoreRowsByState(rows []crossStoreRow, states []string) []crossStoreRow {
-	out := rows[:0]
-	for _, r := range rows {
-		for _, want := range states {
-			if strings.HasPrefix(r.state, want) {
-				out = append(out, r)
-				break
-			}
-		}
-	}
-	return out
-}
-
-// crossStoreListItem is the wire-stable NDJSON shape of the cross-store
-// listing: fields session, worktree, branch, state, last_activity,
-// elapsed_seconds, store.
-type crossStoreListItem struct {
-	Session        string `json:"session"`
-	Worktree       string `json:"worktree"`
-	Branch         string `json:"branch"`
-	State          string `json:"state"`
-	LastActivity   int64  `json:"last_activity"`
-	ElapsedSeconds int64  `json:"elapsed_seconds"`
-	Store          string `json:"store"`
 }

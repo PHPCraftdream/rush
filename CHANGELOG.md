@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- All projects in one place: `rush projects du` shows how much disk the data of every registered project takes, `rush projects prune` drops registrations whose folders are gone (`--yes`; nothing is deleted from disk), and `rush sessions list --all-projects` lists the sessions of all of them, read-only. `rush projects` prints to stdout instead of stderr and hides projects whose data directory is missing (`--all` shows them; `--json` always has every one, with `exists`).
+
 - A wake timer that is a day overdue in a checkout that no longer exists is cancelled: nothing could fire it any more, but it kept its dead session listed as running and out of `rush sessions purge`. `rush sessions compact` no longer refuses because of undelivered notices of finished work.
 
 - Per-tree store: a session whose `rush run` was killed can be removed by `rush sessions purge` and `rush sessions gc` again; the marker of the dead process counted as unfinished work forever.

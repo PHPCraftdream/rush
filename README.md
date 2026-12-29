@@ -17,7 +17,7 @@ rush run --role smart "summarize what this repo does"
 
 Rush keeps project data in `<cwd>/.rush` by default. To opt in to a user-folder store, set `RUSH_PROJECT_STORE=1`; set `RUSH_PROJECT_DATA_DIR` to choose its parent directory (default: Rush's platform-specific global data directory under `projects`, e.g. `%LOCALAPPDATA%/rush/projects` on Windows). Existing data is not moved or deleted. After moving a project, run `rush projects relink <old-root> <new-root>` to write a pointer to its existing store. Linked git worktrees continue sharing the main checkout store.
 
-A project that already has sessions in `.rush` keeps using them: opting in moves no data.
+A project that already has sessions in `.rush` keeps using them: opting in moves no data. `rush projects` lists registered projects; `rush projects ls --all` includes registrations whose data directories are missing. `rush projects du [--limit N]` reports data usage without opening databases, and `rush projects prune` previews confirmed-missing registrations (`--yes` removes them). `rush projects relink <old-root> <new-root>` reconnects a moved project to its existing user-folder store.
 
 ## Remote API
 
@@ -734,8 +734,7 @@ For safe retry, require physical process exit and no live or unknown batch scope
 
 `rush sessions status <id> [--json]` answers all of this in one read-only, machine-readable snapshot: process liveness (a real OS probe, not a recorded fact), phase, seconds since real activity (sub-agent tree included), live children, and whether the session's batch work is terminal. It combines what `why`, `locks`, `last` and `watch` each show partially. Its honesty rule: anything the evidence cannot establish is the literal value `"unknown"` instead of a guess, and a recorded `ended_reason` is never treated as proof that a process exited. Field reference and guarantees: [sessions status](docs/sessions-status.md).
 
-**Cross-store visibility (`sessions list --all-stores`, `sessions
-status|last|why`, `rush ps`).** `rush sessions list --all-stores` prints
+**Cross-store visibility (`sessions list --all-stores`, `--all-projects`, `--store`; `sessions status|last|why`, `rush ps`).** `rush sessions list --all-stores` prints
 ONE table across the discovered stores, ordered by last activity (newest
 first), with columns SESSION / WORKTREE / BRANCH / STATE / LAST ACTIVITY
 / ELAPSED / STORE; `--json` emits one NDJSON object per row with fields
@@ -752,7 +751,7 @@ the listing. STATE is `running`, `waiting` (a live heartbeat reports a
 future rate-limit deadline), `finished` (optionally `finished (exit
 <reason>)`) or `unreadable: <reason>`. `--since <duration>` omits rows
 whose last activity is older; `--state` (repeatable) filters by the
-classified state (`running`, `waiting`, `finished`, `unreadable`).
+classified state (`running`, `waiting`, `finished`, `unreadable`). `--all-projects` lists registered project stores read-only, deduplicates existing data directories and labels rows with a PROJECT column (plus a `project` JSON field); it cannot be combined with `--all-stores` or `--store`.
 `rush sessions status <id>`, `rush sessions last <id>` and `rush sessions
 why <id>` also search the other known stores (`--store <path>` adds
 candidates) and print `found in store <path>` (relative to the main
@@ -1477,7 +1476,7 @@ four slots. Missing keys are a no-op.
 - `rush verify guards [path]` — check a worktree against repository guard rules
 - `rush result <session-id|path>` — print a stored run's envelope as text/JSON/review/field (see [Reading a run's result](#reading-a-runs-result-rush-result) above)
 - `rush stats` — usage statistics
-- `rush projects` — list project directories
+- `rush projects` — list project directories; `rush projects ls --all --json` includes missing registrations with `exists`, `rush projects du --json --limit` limits displayed roots while `total` includes all roots, and `rush projects prune --yes` removes gone registrations but keeps live projects with missing data directories
 - `rush roles list|show|set|remove` — custom model roles (see docs/custom-roles.md)
 - `rush system-prompt` — print the system prompt that would be sent to the model
 - `rush batch` — run and inspect durable job batches, and `answer`/`resume` one paused on a question ([docs/jobbatch.md](docs/jobbatch.md),

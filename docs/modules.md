@@ -231,7 +231,8 @@ Registry layout notes (verified this pass):
 `internal/serve/cmd/admin/install/targets` | 7 | Install target classification (`ClassifyDeployTarget`, `DeployTargetKind`) | — | serve
 `internal/serve/cmd/admin/login` | 4 | Login/auth commands | login commands | serve
 `internal/serve/cmd/admin/migrate` | 4 | Store migration commands | migrate commands | serve
-`internal/serve/cmd/admin/reports` | 6 | Report commands: `stats.go` renders the usage-statistics report (token usage, costs, activity patterns; embedded HTML/CSS/JS assets under the `stats/` subdir) plus projects, result, roles, stop and system-prompt reports | report commands | serve
+`internal/serve/cmd/admin/reports` | 5 | Report commands: `stats.go` renders the usage-statistics report (token usage, costs, activity patterns; embedded HTML/CSS/JS assets under the `stats/` subdir) plus result, roles, stop and system-prompt reports | report commands | serve
+`internal/serve/cmd/admin/projectctl` | 1 | Project registry and data-usage commands (`projects`, `ls`, `du`, `prune`, `relink`) | project commands | serve
 `internal/serve/cmd/admin/serverctl/api` | 4 | Server-control API client commands | serverctl api commands | serve
 `internal/serve/cmd/admin/serverctl/api/remote` | 3 | Remote management commands | — | serve
 `internal/serve/cmd/admin/serverctl/api/runs` | 3 | Runs management commands | — | serve
