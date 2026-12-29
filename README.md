@@ -17,7 +17,7 @@ rush run --role smart "summarize what this repo does"
 
 Rush keeps project data in `<cwd>/.rush` by default. To opt in to a user-folder store, set `RUSH_PROJECT_STORE=1`; set `RUSH_PROJECT_DATA_DIR` to choose its parent directory (default: Rush's platform-specific global data directory under `projects`, e.g. `%LOCALAPPDATA%/rush/projects` on Windows). Existing data is not moved or deleted. After moving a project, run `rush projects relink <old-root> <new-root>` to write a pointer to its existing store. Linked git worktrees continue sharing the main checkout store.
 
-A project that already has sessions in `.rush` keeps using them: opting in moves no data. `rush projects` lists registered projects; `rush projects ls --all` includes registrations whose data directories are missing. `rush projects du [--limit N]` reports data usage without opening databases, and `rush projects prune` previews confirmed-missing registrations (`--yes` removes them). `rush projects relink <old-root> <new-root>` reconnects a moved project to its existing user-folder store.
+A project that already has sessions in `.rush` keeps using them: opting in moves no data. `rush projects` lists registered projects; `rush projects ls --all` includes registrations whose data directories are missing. `rush projects du [--limit N]` reports data usage without opening databases, and `rush projects prune` previews confirmed-missing registrations (`--yes` removes them). `rush projects purge <age>` counts the sessions older than that in every project, and with `--yes` deletes them, keeping those in use or with unfinished work. `rush projects relink <old-root> <new-root>` reconnects a moved project to its existing user-folder store.
 
 ## Remote API
 

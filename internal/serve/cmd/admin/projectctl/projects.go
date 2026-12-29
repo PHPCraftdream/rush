@@ -42,7 +42,7 @@ func NewProjectsCmd() *cobra.Command {
 	cmd.AddCommand(du)
 	prune := &cobra.Command{Use: "prune", Short: "Remove confirmed missing project registrations", Long: "Preview candidates; --yes removes only registrations whose project and data paths are confirmed missing on accessible volumes.", Args: cobra.NoArgs, RunE: pruneRun}
 	prune.Flags().Bool("yes", false, "Remove confirmed missing registrations")
-	cmd.AddCommand(prune)
+	cmd.AddCommand(prune, newPurgeCmd())
 	return cmd
 }
 

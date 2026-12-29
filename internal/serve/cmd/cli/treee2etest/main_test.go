@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -16,6 +17,8 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
 	"github.com/PHPCraftdream/rush/internal/kit/diag/log"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/admin/projectctl"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -86,6 +89,16 @@ func TestExecuteHelperProcess(t *testing.T) {
 	log.Setup("", false)
 	if err := cmdtest.TrustProject(args); err != nil {
 		t.Fatal(err)
+	}
+	self := os.Args[0]
+	projectctl.SelfCommand = func(ctx context.Context, args ...string) (*exec.Cmd, error) {
+		encoded, err := json.Marshal(args)
+		if err != nil {
+			return nil, err
+		}
+		cmd := platform.Command(ctx, self, "-test.run=^TestExecuteHelperProcess$")
+		cmd.Env = append(os.Environ(), helperArgsEnv+"="+string(encoded))
+		return cmd, nil
 	}
 	os.Args = append([]string{"rush"}, args...)
 	cli.Execute()
