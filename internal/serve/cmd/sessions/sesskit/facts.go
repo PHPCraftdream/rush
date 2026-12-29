@@ -7,14 +7,12 @@ import (
 	"database/sql"
 	"fmt"
 	"maps"
-	"os"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	sessionnotice "github.com/PHPCraftdream/rush/internal/session/state/sessionnotice"
-	"github.com/PHPCraftdream/rush/internal/session/state/sessionwake"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/treestore"
 )
@@ -331,19 +329,6 @@ func SessionTrees(a *app.App) *treestore.Store {
 		return s.Trees()
 	}
 	return nil
-}
-
-// RetireStrandedWakes is sessionwake.RetireStranded before a cleanup: such a wake
-// keeps a dead session from it. A failure only keeps those sessions.
-func RetireStrandedWakes(ctx context.Context, a *app.App) {
-	if a == nil || a.DB() == nil {
-		return
-	}
-	// Not App.WakeScheduleStore, which management commands have not got.
-	wakes := sessionwake.NewWakeScheduleStore(a.DB()).Routed(SessionTrees(a))
-	if _, err := wakes.RetireStranded(ctx, time.Now()); err != nil {
-		fmt.Fprintln(os.Stderr, "warning: overdue wakes could not be checked:", err)
-	}
 }
 
 // ReclaimBatchLiveSessions is the shared store-wide reclaim gate. Held or unknown

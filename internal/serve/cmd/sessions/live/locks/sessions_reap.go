@@ -567,9 +567,6 @@ func sessionsPurgeCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Co
 		return err
 	}
 	defer a.Shutdown()
-	if !dryRun {
-		sesskit.RetireStrandedWakes(cmd.Context(), a)
-	}
 
 	sessions, err := a.Sessions.ListAll(cmd.Context())
 	if err = sesskit.TolerateUnreadable(os.Stderr, err); err != nil {

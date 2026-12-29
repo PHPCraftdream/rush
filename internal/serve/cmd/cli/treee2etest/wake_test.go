@@ -161,12 +161,16 @@ func (f *fixture) strandWake(t *testing.T) {
 	f.ageTree(t, "moved", `UPDATE sessions SET created_at = created_at - 172800, workspace_root = workspace_root || '-removed'`)
 }
 
-// Fails without RetireStrandedWakes in purge: the dead session is kept.
+// The startup maintenance of purge itself retires the wake, so a preview lists the
+// session too. Fails without retireStrandedWakes in BatchMaintenancePass.
 func TestPurgeDeletesASessionWithAStrandedWake(t *testing.T) {
 	f := newFixture(t)
 	f.strandWake(t)
-	require.Contains(t, f.rush(t, "sessions", "purge", "1h", "--dry-run")+f.rush(t, "sessions", "list"), "moved")
-	require.Equal(t, []string{"moved"}, f.wakePointers(t), "a dry run changes nothing")
+	_, preview := f.output(t, "sessions", "purge", "1h", "--dry-run")
+	require.Contains(t, preview, "would delete 1 session(s)")
+	f.inTree(t, "moved", func(count func(string) int) {
+		require.Equal(t, 1, count(`SELECT COUNT(*) FROM sessions`), "a dry run deletes nothing")
+	})
 
 	f.rush(t, "sessions", "purge", "1h", "--yes")
 
