@@ -59,6 +59,9 @@ func stopProjectionPlan(ctx context.Context, q *db.Queries, request StopRequest)
 	if _, ok := byID[request.NodeID]; !ok {
 		return projectionPlan{}, fmt.Errorf("portable stop: target %s not in root %s: %w", request.NodeID, request.RootID, ErrStopUnknown)
 	}
+	leaf := func(id string) bool {
+		return len(children[id]) == 0 && byID[id].Kind == string(jobbatch.KindTask)
+	}
 	var cancel func(string, jobbatch.Cause)
 	cancel = func(id string, cause jobbatch.Cause) {
 		n := byID[id]
@@ -68,7 +71,7 @@ func stopProjectionPlan(ctx context.Context, q *db.Queries, request StopRequest)
 		if finalCause[id] == "" {
 			finalCause[id] = string(cause)
 		}
-		if n.Kind == string(jobbatch.KindTask) {
+		if leaf(id) {
 			finalState[id] = string(jobbatch.AggregateState(jobbatch.Cause(finalCause[id]), jobbatch.Counts{}))
 			changed[id] = true
 			return
@@ -81,7 +84,7 @@ func stopProjectionPlan(ctx context.Context, q *db.Queries, request StopRequest)
 	var settle func(string)
 	settle = func(id string) {
 		n := byID[id]
-		if n.Kind == string(jobbatch.KindTask) || !liveState(n.State) {
+		if leaf(id) || !liveState(n.State) {
 			return
 		}
 		cs := children[id]
@@ -112,7 +115,7 @@ func stopProjectionPlan(ctx context.Context, q *db.Queries, request StopRequest)
 	settle(request.RootID)
 	live, startedLive := 0, 0
 	for id, n := range byID {
-		if liveState(n.State) && !changed[id] && n.Kind == string(jobbatch.KindTask) {
+		if liveState(n.State) && !changed[id] && leaf(id) {
 			live++
 			if resume.ClassifyLeaf(n.State, int64(n.Attempts), n.Token, n.ChildSessionID.String, db.BatchParkImageState{}, 0) != resume.LeafNeverStarted {
 				startedLive++
@@ -373,7 +376,7 @@ func projectStoppedNodes(ctx context.Context, q *db.Queries, request StopRequest
 			continue
 		}
 		cause := finalCause[e.NodeID]
-		if e.Kind == string(jobbatch.KindTask) {
+		if e.children == 0 && e.Kind == string(jobbatch.KindTask) {
 			image, err := leafCancelImage(ctx, q, request, e.BatchNode, sequence)
 			if err != nil {
 				return false, err
