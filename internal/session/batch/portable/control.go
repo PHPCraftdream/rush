@@ -55,6 +55,9 @@ var (
 	// node of the same root and owner, or the stored row is not an answered
 	// receipt of this exact stop.
 	ErrStopConflict = errors.New("portable stop: request id conflict")
+	// ErrStopUnstarted refuses a stop that would leave only never-started
+	// work: without a parked leaf no resume could continue it.
+	ErrStopUnstarted = errors.New("portable stop: the rest of the batch has not started and could not be resumed; answer the question and resume, or stop the whole root")
 )
 
 // StopRequest is one driverless stop of a root subtree. NodeID is the
@@ -86,6 +89,8 @@ type StopReceipt struct {
 	AnswerSequence int64
 	AnsweredAt     int64
 	Replayed       bool
+	// RootEnded reports that no live node is left in the root.
+	RootEnded bool
 }
 
 // stopAnswerCode is the stored answer_code of an accepted stop.

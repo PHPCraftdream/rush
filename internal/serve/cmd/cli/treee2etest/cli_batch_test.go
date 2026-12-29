@@ -156,6 +156,135 @@ func TestBatchRunExecutesBashLeafInTreeSession(t *testing.T) {
 	})
 }
 
+// Fails if settle(request.RootID) starts at request.NodeID.
+func TestDurableBatchNodeStopEndsNestedRoot(t *testing.T) {
+	f := newFixture(t)
+	f.model.scripts["nested-stop"] = []step{func([]string) toolCall {
+		return toolCall{"ask_question", map[string]any{"question": "Nested stop?"}}
+	}}
+	path := f.spec(t, map[string]any{"mode": "parallel", "resumable": true, "items": []any{
+		map[string]any{"mode": "sequential", "items": []any{
+			map[string]any{"tool": "agent", "input": map[string]any{"prompt": "CALL-nested-stop"}},
+		}},
+	}})
+	code, stdout, stderr := f.exit(t, "", "batch", "run", "--json", "-f", path)
+	require.Equal(t, 6, code, "stdout: %s\nstderr: %s", stdout, stderr)
+	var paused batchJSON
+	require.NoError(t, json.Unmarshal([]byte(stdout), &paused), stdout)
+	require.Len(t, paused.Questions, 1)
+	q := paused.Questions[0]
+
+	showBeforeStop := f.rush(t, "batch", "show", paused.Root)
+	require.Contains(t, showBeforeStop, "route_revision="+q.Revision)
+	code, stdout, stderr = f.exit(t, "", "batch", "stop", q.Node, "--json")
+	require.Equal(t, 0, code, "stdout: %s\nstderr: %s", stdout, stderr)
+	var stopped struct {
+		State     string `json:"state"`
+		Node      string `json:"node_id"`
+		Root      string `json:"root_id"`
+		RootEnded bool   `json:"root_ended"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(stdout), &stopped), stdout)
+	require.Equal(t, "settled", stopped.State)
+	require.Equal(t, q.Node, stopped.Node)
+	require.Equal(t, paused.Root, stopped.Root)
+	require.True(t, stopped.RootEnded)
+	show := strings.Join(strings.Fields(f.rush(t, "batch", "show", paused.Root, "--json")), " ")
+	require.Contains(t, show, `"state":"cancelled"`)
+	f.inTree(t, paused.Owner, func(count func(string) int) {
+		require.Equal(t, 1, count(`SELECT COUNT(*) FROM batch_nodes WHERE node_id = root_id AND state = 'cancelled'`))
+		require.Equal(t, 1, count(`SELECT COUNT(*) FROM batch_adoptions WHERE state = 'released'`))
+		require.Equal(t, 1, count(`SELECT COUNT(*) FROM batch_nodes WHERE node_id = root_id AND notice_selected = 1 AND notice_cancelled = 1 AND notice_sequence = root_sequence`))
+	})
+}
+
+// Fails if batchStop always prints the root-stop message.
+func TestDurableBatchNodeStopLeavesOtherQuestionResumable(t *testing.T) {
+	f := newFixture(t)
+	for _, name := range []string{"stop-one", "continue-two"} {
+		f.model.scripts[name] = []step{func([]string) toolCall {
+			return toolCall{"ask_question", map[string]any{"question": "Which task?"}}
+		}}
+	}
+	path := f.spec(t, map[string]any{"mode": "parallel", "resumable": true, "items": []any{
+		map[string]any{"tool": "agent", "input": map[string]any{"prompt": "CALL-stop-one"}},
+		map[string]any{"tool": "agent", "input": map[string]any{"prompt": "CALL-continue-two"}},
+	}})
+	code, stdout, stderr := f.exit(t, "", "batch", "run", "--json", "-f", path)
+	require.Equal(t, 6, code, "stdout: %s\nstderr: %s", stdout, stderr)
+	var paused batchJSON
+	require.NoError(t, json.Unmarshal([]byte(stdout), &paused), stdout)
+	require.Len(t, paused.Questions, 2)
+	q := paused.Questions[0]
+	code, stdout, stderr = f.exit(t, "", "batch", "stop", q.Node)
+	require.Equal(t, 0, code, "stdout: %s\nstderr: %s", stdout, stderr)
+	normalized := strings.Join(strings.Fields(stdout), " ")
+	require.Contains(t, normalized, "node "+q.Node+" was safely stopped")
+	require.Contains(t, normalized, "root "+paused.Root+" remains paused")
+	q = paused.Questions[1]
+	shown := strings.Join(strings.Fields(f.rush(t, "batch", "show", paused.Root, "--json")), " ")
+	require.Contains(t, shown, `"route_revision":"`+q.Revision+`"`)
+	code, stdout, stderr = f.exit(t, "answer-two", "batch", "answer", paused.Root, q.Node, "--token", q.Token,
+		"--sequence", q.Sequence, "--route-revision", q.Revision, "--stdin")
+	require.Equal(t, 0, code, "stdout: %s\nstderr: %s", stdout, stderr)
+	code, stdout, stderr = f.exit(t, "", "batch", "resume", paused.Root, "--json")
+	require.Equal(t, 1, code, "stdout: %s\nstderr: %s", stdout, stderr)
+	var done batchJSON
+	require.NoError(t, json.Unmarshal([]byte(stdout), &done), stdout)
+	require.Equal(t, "cancelled", done.State)
+	f.inTree(t, paused.Owner, func(count func(string) int) {
+		require.Equal(t, 1, count(`SELECT COUNT(*) FROM batch_adoptions WHERE state = 'released'`))
+		require.Equal(t, 1, count(`SELECT COUNT(*) FROM batch_nodes WHERE node_id = '`+q.Node+`' AND state = 'completed'`))
+	})
+}
+
+// Fails if the ErrStopUnstarted guard is removed.
+func TestDurableBatchNodeStopRefusesSequentialTail(t *testing.T) {
+	f := newFixture(t)
+	f.model.scripts["sequential-wait"] = []step{func([]string) toolCall {
+		return toolCall{"ask_question", map[string]any{"question": "Proceed?"}}
+	}}
+	marker := "sequential-prefix.txt"
+	path := f.spec(t, map[string]any{"mode": "sequential", "resumable": true, "items": []any{
+		map[string]any{"tool": "bash", "input": map[string]any{"command": "echo sequential-prefix >> " + marker, "description": "prefix"}},
+		map[string]any{"tool": "agent", "input": map[string]any{"prompt": "CALL-sequential-wait"}},
+		map[string]any{"tool": "bash", "input": map[string]any{"command": "echo sequential-tail >> sequential-tail.txt", "description": "tail"}},
+	}})
+	code, stdout, stderr := f.exit(t, "", "batch", "run", "--json", "-f", path)
+	require.Equal(t, 6, code, "stdout: %s\nstderr: %s", stdout, stderr)
+	var paused batchJSON
+	require.NoError(t, json.Unmarshal([]byte(stdout), &paused), stdout)
+	require.Len(t, paused.Questions, 1)
+	q := paused.Questions[0]
+	contents, err := os.ReadFile(filepath.Join(f.cwd, marker))
+	require.NoError(t, err)
+	require.Equal(t, []string{"sequential-prefix"}, strings.Fields(string(contents)))
+	showBeforeStop := f.rush(t, "batch", "show", paused.Root)
+	require.Contains(t, showBeforeStop, "route_revision="+q.Revision)
+	code, stdout, stderr = f.exit(t, "", "batch", "stop", q.Node)
+	require.NotEqual(t, 0, code, "stdout: %s\nstderr: %s", stdout, stderr)
+	require.Contains(t, strings.Join(strings.Fields(stderr+stdout), " "), "or stop the whole root")
+	_, err = os.Stat(filepath.Join(f.cwd, "sequential-tail.txt"))
+	require.ErrorIs(t, err, os.ErrNotExist)
+	show := strings.Join(strings.Fields(f.rush(t, "batch", "show", paused.Root, "--json")), " ")
+	// Fails if batchShowQuestionLines drops route_revision.
+	require.Contains(t, show, `"route_revision":"`+q.Revision+`"`)
+	code, stdout, stderr = f.exit(t, "continue", "batch", "answer", paused.Root, q.Node, "--token", q.Token,
+		"--sequence", q.Sequence, "--route-revision", q.Revision, "--stdin")
+	require.Equal(t, 0, code, "stdout: %s\nstderr: %s", stdout, stderr)
+	code, stdout, stderr = f.exit(t, "", "batch", "resume", paused.Root, "--json")
+	require.Equal(t, 0, code, "stdout: %s\nstderr: %s", stdout, stderr)
+	var done batchJSON
+	require.NoError(t, json.Unmarshal([]byte(stdout), &done), stdout)
+	require.Equal(t, "completed", done.State)
+	contents, err = os.ReadFile(filepath.Join(f.cwd, marker))
+	require.NoError(t, err)
+	require.Equal(t, []string{"sequential-prefix"}, strings.Fields(string(contents)))
+	contents, err = os.ReadFile(filepath.Join(f.cwd, "sequential-tail.txt"))
+	require.NoError(t, err)
+	require.Equal(t, []string{"sequential-tail"}, strings.Fields(string(contents)))
+}
+
 // An API batch: its service session, replay, sub-agent and notice debt are in
 // one tree. Fails if ensureServiceSession keeps the session shared; without
 // routed.BatchAPIRoots (the retry is not a replay); without

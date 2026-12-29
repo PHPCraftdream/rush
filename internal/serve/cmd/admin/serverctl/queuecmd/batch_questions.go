@@ -263,7 +263,10 @@ func batchAnswerChildSession(ctx context.Context, conn *sql.DB, ref resume.Quest
 		if serr == nil {
 			return "", batchAnswerFail(7, "conflict", sessionbatch.ErrBatchChildAnswerStaleQuestion)
 		}
-		return "", batchAnswerFail(4, "unknown_question", resume.ErrUnknownQuestion)
+		if errors.Is(serr, sql.ErrNoRows) {
+			return "", batchAnswerFail(4, "unknown_question", resume.ErrUnknownQuestion)
+		}
+		return "", batchAnswerFail(8, "unavailable", serr)
 	}
 	if err != nil {
 		return "", batchAnswerFail(8, "unavailable", err)

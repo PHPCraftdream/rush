@@ -10,6 +10,8 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
 	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
+	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/spf13/cobra"
@@ -226,4 +228,56 @@ func TestBatchToleratedFailureRunsNextStepThroughCobra(t *testing.T) {
 	require.Equal(t, "failed", shown[run.RootID+".1"].OutcomeState)
 	require.True(t, shown[run.RootID+".1"].Tolerated)
 	require.False(t, shown[run.RootID+".2"].Tolerated)
+}
+
+// TestBatchAnswerChildSessionStaleLookupClassifiesRealSQLiteErrors reproduces
+// a stale-check query failure after the exact generated lookup misses.
+func TestBatchAnswerChildSessionStaleLookupClassifiesRealSQLiteErrors(t *testing.T) {
+	ctx := t.Context()
+	conn, err := db.Connect(ctx, t.TempDir())
+	require.NoError(t, err)
+	conn.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = db.ReleaseConn(conn) })
+
+	_, err = conn.ExecContext(ctx, `CREATE TEMP TABLE source(logical_token INTEGER PRIMARY KEY, node_id TEXT);
+INSERT INTO source(logical_token, node_id) VALUES (1, 'n');
+CREATE TEMP VIEW batch_questions AS
+SELECT 'r' root_id,
+       CASE WHEN node_id='bad' THEN abs(-9223372036854775808) ELSE node_id END node_id,
+       'owner' owner_session_id, logical_token, 1 question_seq,
+       'child' child_session_id, '' parent_key, '' assistant_message_id, '' tool_call_id,
+       0 call_position, '' question_text, '' options_json, '' export_id, 1 route_revision,
+       'waiting' phase, '' disposition_reason, 1 created_at, 0 expires_at, '' endpoint_kind,
+       '' endpoint_id, 0 hard_deadline, 0 resume_by, 0 time_floor, '' recovery_decision_id
+FROM source`)
+	require.NoError(t, err)
+
+	_, err = conn.ExecContext(ctx, `UPDATE source SET node_id='bad' WHERE logical_token=1`)
+	require.NoError(t, err)
+
+	ref := resume.QuestionRef{RootID: "r", NodeID: "n", Token: 2, Sequence: 1}
+	_, err = db.New(conn).GetBatchQuestion(ctx, db.GetBatchQuestionParams{
+		RootID: ref.RootID, NodeID: ref.NodeID, LogicalToken: ref.Token, QuestionSeq: ref.Sequence,
+	})
+	require.ErrorIs(t, err, sql.ErrNoRows)
+
+	_, err = batchAnswerChildSession(ctx, conn, ref)
+	var refusal *batchAnswerError
+	require.ErrorAs(t, err, &refusal)
+	require.Equal(t, 8, refusal.ExitCode())
+	require.ErrorContains(t, err, "integer overflow") // Fails if batchAnswerChildSession returns unknown_question for every serr.
+
+	_, err = conn.ExecContext(ctx, `UPDATE source SET node_id='n' WHERE logical_token=1`)
+	require.NoError(t, err)
+	_, err = batchAnswerChildSession(ctx, conn, ref)
+	require.ErrorAs(t, err, &refusal)
+	require.Equal(t, 7, refusal.ExitCode())
+	require.ErrorIs(t, err, sessionbatch.ErrBatchChildAnswerStaleQuestion)
+
+	_, err = conn.ExecContext(ctx, `DELETE FROM source`)
+	require.NoError(t, err)
+	_, err = batchAnswerChildSession(ctx, conn, ref)
+	require.ErrorAs(t, err, &refusal)
+	require.Equal(t, 4, refusal.ExitCode())
+	require.ErrorIs(t, err, resume.ErrUnknownQuestion)
 }
