@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- A wake timer that is a day overdue in a checkout that no longer exists is cancelled: nothing could fire it any more, but it kept its dead session listed as running and out of `rush sessions purge`. `rush sessions compact` no longer refuses because of undelivered notices of finished work.
+
 - Per-tree store: a development build run against the shared data directory of a linked worktree neither migrates nor creates tree databases, as it already did not migrate the shared one; its new sessions stay in the shared store.
 
 - Per-tree store: `rush sessions delete <id> --damaged` removes a session whose own database is missing or damaged and keeps its files aside; `rush worktree remove` is no longer blocked by a damaged tree of another worktree.

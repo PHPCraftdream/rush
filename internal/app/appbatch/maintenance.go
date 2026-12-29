@@ -39,6 +39,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	sessionnotice "github.com/PHPCraftdream/rush/internal/session/state/sessionnotice"
+	"github.com/PHPCraftdream/rush/internal/session/state/sessionwake"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/treestore"
 )
@@ -94,6 +95,7 @@ type batchMaintenanceLoop struct {
 	questionTree string
 	expiryTree   string
 	purgeTree    string
+	wakesRetired time.Time
 	stop         chan struct{}
 	done         chan struct{}
 }
@@ -206,6 +208,26 @@ func BatchMaintenancePass(p BatchCLIParams) {
 		slog.Debug("app: batch tree handoff expiry finished with errors", "err", err)
 	}
 	purgeRetention(p, loop, passBudget, limits.MaxRoots)
+	retireStrandedWakes(p, loop, passBudget)
+}
+
+// retireStrandedWakes runs sessionwake.RetireStranded at the start and then once
+// an hour: only wakes overdue for a day matter to it.
+func retireStrandedWakes(p BatchCLIParams, loop *batchMaintenanceLoop, budget time.Duration) {
+	now := time.Now()
+	if now.Sub(loop.wakesRetired) < time.Hour {
+		return
+	}
+	loop.wakesRetired = now
+	ctx, cancel := context.WithTimeout(loop.baseCtx, budget)
+	defer cancel()
+	var tree *treestore.Store
+	if sessions, ok := cutoverSessions(p).(interface{ Trees() *treestore.Store }); ok {
+		tree = sessions.Trees()
+	}
+	if _, err := sessionwake.NewWakeScheduleStore(CutoverWriter(p)).Routed(tree).RetireStranded(ctx, now); err != nil {
+		slog.Debug("app: retiring stranded wakes finished with errors", "err", err)
+	}
 }
 
 // purgeRetention drops old delivered notices and what dead hosts left behind.

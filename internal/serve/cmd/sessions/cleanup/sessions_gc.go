@@ -143,6 +143,9 @@ func sessionsGcCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Comma
 		return err
 	}
 	defer a.Shutdown()
+	if !dryRun {
+		sesskit.RetireStrandedWakes(cmd.Context(), a)
+	}
 
 	// A child and its parent share a database, so a missing tree orphans nobody.
 	sessions, err := a.Sessions.ListAll(cmd.Context())

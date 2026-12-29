@@ -151,3 +151,37 @@ func TestSupervisionCheckInReachesTreeSession(t *testing.T) {
 	})
 	f.requireNothingShared(t)
 }
+
+// strandWake leaves session "moved" with a wake two days overdue, and without a
+// checkout.
+func (f *fixture) strandWake(t *testing.T) {
+	t.Helper()
+	f.killWithWake(t, 3600)
+	f.ageTree(t, "moved", `UPDATE wake_schedules SET next_run_at = next_run_at - 172800`)
+	f.ageTree(t, "moved", `UPDATE sessions SET created_at = created_at - 172800, workspace_root = workspace_root || '-removed'`)
+}
+
+// Fails without RetireStrandedWakes in purge: the dead session is kept.
+func TestPurgeDeletesASessionWithAStrandedWake(t *testing.T) {
+	f := newFixture(t)
+	f.strandWake(t)
+	require.Contains(t, f.rush(t, "sessions", "purge", "1h", "--dry-run")+f.rush(t, "sessions", "list"), "moved")
+	require.Equal(t, []string{"moved"}, f.wakePointers(t), "a dry run changes nothing")
+
+	f.rush(t, "sessions", "purge", "1h", "--yes")
+
+	f.requireUnregistered(t, "moved")
+}
+
+// Fails without retireStrandedWakes in BatchMaintenancePass.
+func TestMaintenanceRetiresAStrandedWake(t *testing.T) {
+	f := newFixture(t)
+	f.strandWake(t)
+
+	f.run(t, "other", "OTHER-TEXT")
+
+	f.inTree(t, "moved", func(count func(string) int) {
+		require.Zero(t, count(activeWakes))
+	})
+	require.Empty(t, f.wakePointers(t))
+}

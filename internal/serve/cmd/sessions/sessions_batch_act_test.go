@@ -517,6 +517,11 @@ func TestSessionsCompact_BatchLiveRootRefuses(t *testing.T) {
 	if f.closeAsync != nil {
 		f.closeAsync()
 	}
+	// Fails if ReclaimBatchLiveSessions counts delivery debt: nobody is left to
+	// deliver it, and compacting deletes nothing.
+	_, err = f.conn.ExecContext(ctx, `INSERT INTO session_notices(owner, kind, text, wake, delivery, reacted, created_at, updated_at)
+		VALUES(?, 'wake_failed', 'owed', 1, 'pending', 0, 1, 1)`, sess.ID)
+	require.NoError(t, err)
 	_, _, runErr = run(t, "--force")
 	require.NoError(t, runErr, "a terminal batch root clears the gate")
 }
