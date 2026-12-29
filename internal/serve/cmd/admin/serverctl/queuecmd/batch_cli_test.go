@@ -265,10 +265,10 @@ func TestBatchAddNestedParentCommandAppendsUnderResolvedTarget(t *testing.T) {
 // TestBatchCLIShowQuestionsSectionTextAndJSON pins the show questions
 // section: a root with NO persisted questions keeps today's exact bytes (no
 // "questions" JSON key, no text section), and a question the scope may read
-// adds the section to both shapes with the exact actionable/read_only split.
+// adds the section to both shapes with the exact actionable/read_only split
+// and the route revision required by batch answer.
 // Revert-check: dropping the omitempty on batchShowTree.Questions, the
-// empty-inbox early return in batchShowQuestionLines, or the status split
-// fails the respective assertion.
+// empty-inbox early return, or the status split fails the assertion.
 func TestBatchCLIShowQuestionsSectionTextAndJSON(t *testing.T) {
 	identity := session.BatchCLIIdentity{Owner: "owner", Host: "host", Root: "root", Runner: "runner"}
 	node := session.BatchLiveNode{NodeID: "root.1", ParentID: "root", Kind: "task", State: "pending"}
@@ -289,8 +289,8 @@ func TestBatchCLIShowQuestionsSectionTextAndJSON(t *testing.T) {
 
 	// One actionable and one read-only question the scope may read.
 	tree.Questions = []appbatch.LocalQuestion{
-		{RootID: "root", NodeID: "root.1", Token: "7", Sequence: "1", Kind: "question", QuestionText: "Proceed with deploy?", Actionable: true},
-		{RootID: "root", NodeID: "root.1", Token: "8", Sequence: "1", Kind: "question", QuestionText: "Rotate keys?", ReadOnly: true},
+		{RootID: "root", NodeID: "root.1", Token: "7", Sequence: "1", RouteRevision: "3", Kind: "question", QuestionText: "Proceed with deploy?", Actionable: true},
+		{RootID: "root", NodeID: "root.1", Token: "8", Sequence: "1", RouteRevision: "4", Kind: "question", QuestionText: "Rotate keys?", ReadOnly: true},
 	}
 	fullJSON, err := json.Marshal(tree)
 	require.NoError(t, err)
@@ -300,9 +300,9 @@ func TestBatchCLIShowQuestionsSectionTextAndJSON(t *testing.T) {
 	lines := batchShowQuestionLines(tree.Questions)
 	require.Len(t, lines, 5)
 	require.Equal(t, "questions:", lines[0])
-	require.Contains(t, lines[1], "node=root.1 seq=1 token=7 status=actionable deadline=0")
+	require.Contains(t, lines[1], "node=root.1 seq=1 token=7 route_revision=3 status=actionable deadline=0")
 	require.Contains(t, lines[2], "Proceed with deploy?")
-	require.Contains(t, lines[3], "status=read_only")
+	require.Contains(t, lines[3], "route_revision=4 status=read_only")
 	require.Contains(t, lines[4], "Rotate keys?")
 }
 

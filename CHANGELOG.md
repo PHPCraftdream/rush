@@ -24,6 +24,10 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 - Web UI: a tab opens only the session it asked for; before, a session with the same title created at the same moment elsewhere could take its place.
 
+- `rush batch stop <node-id>` on a paused durable batch ends the batch when it stops the last waiting node; before, the batch could be neither resumed nor finished. If only tasks that have not started would remain, the stop is refused and says what to do. The output names the stopped node and says whether the batch has ended (`root_ended` in `--json`).
+
+- `rush batch show` prints the `route_revision` that `rush batch answer` requires, and an unreadable database is reported as `unavailable` (exit code 8), not as an unknown question.
+
 - A wake timer that is a day overdue in a checkout that no longer exists is cancelled: nothing could fire it any more, but it kept its dead session listed as running and out of `rush sessions purge`. `rush sessions compact` no longer refuses because of undelivered notices of finished work.
 
 - Per-tree store: a session whose `rush run` was killed can be removed by `rush sessions purge` and `rush sessions gc` again; the marker of the dead process counted as unfinished work forever.

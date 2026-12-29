@@ -393,6 +393,7 @@ func batchCLIQuestionScope() appbatch.LocalQuestionScope {
 // batchShowQuestionLines renders the show text questions section. An empty
 // inbox renders NOTHING, so roots without persisted questions keep today's
 // exact bytes.
+// The route revision is printed because batch answer requires it.
 func batchShowQuestionLines(qs []appbatch.LocalQuestion) []string {
 	if len(qs) == 0 {
 		return nil
@@ -403,7 +404,7 @@ func batchShowQuestionLines(qs []appbatch.LocalQuestion) []string {
 		if q.Actionable {
 			status = "actionable"
 		}
-		lines = append(lines, fmt.Sprintf("  node=%s seq=%s token=%s status=%s deadline=%d", q.NodeID, q.Sequence, q.Token, status, q.Deadline))
+		lines = append(lines, fmt.Sprintf("  node=%s seq=%s token=%s route_revision=%s status=%s deadline=%d", q.NodeID, q.Sequence, q.Token, q.RouteRevision, status, q.Deadline))
 		if q.QuestionText != "" {
 			lines = append(lines, "    "+q.QuestionText)
 		}
@@ -562,13 +563,22 @@ func batchStop(cmd *cobra.Command, args []string) error {
 				OwnerSessionID: identity.Owner, RootID: identity.Root, NodeID: nodeID,
 				RequestID: uuid.NewString(), Now: now, Ownership: portable.StopOwnershipHandedOff,
 			}
-			if _, err := portable.StopAndProjectParkedRoot(cmd.Context(), writeConn, request); err != nil {
+			receipt, err := portable.StopAndProjectParkedRoot(cmd.Context(), writeConn, request)
+			if err != nil {
 				return err
 			}
 			if j, _ := cmd.Flags().GetBool("json"); j {
-				return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]any{"state": "settled", "root_id": identity.Root, "node_id": nodeID})
+				return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]any{"state": "settled", "root_id": receipt.RootID, "node_id": receipt.NodeID, "root_ended": receipt.RootEnded})
 			}
-			_, err = fmt.Fprintf(cmd.OutOrStdout(), "stop settled: paused root %s was safely stopped\n", identity.Root)
+			if receipt.RootEnded && receipt.NodeID == receipt.RootID {
+				_, err = fmt.Fprintf(cmd.OutOrStdout(), "stop settled: paused root %s was safely stopped\n", receipt.RootID)
+				return err
+			}
+			if receipt.RootEnded {
+				_, err = fmt.Fprintf(cmd.OutOrStdout(), "stop settled: node %s was safely stopped; root %s ended\n", receipt.NodeID, receipt.RootID)
+				return err
+			}
+			_, err = fmt.Fprintf(cmd.OutOrStdout(), "stop settled: node %s was safely stopped; root %s remains paused\n", receipt.NodeID, receipt.RootID)
 			return err
 		}
 		if adoptionErr != nil && !errors.Is(adoptionErr, resume.ErrUnknownAdoption) {

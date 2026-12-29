@@ -636,7 +636,7 @@ func (e *Engine) settle(n *treeNode, t *coreTransition) {
 		if !c.view.State.Terminal() {
 			ready = false
 		}
-		if c.view.State.Terminal() && n.view.Mode == ModeSequential && n.view.OnFail == OnFailStop && (c.view.State == StateFailed || c.view.State == StateTimedOut || c.view.State == StateInterrupted) {
+		if c.view.State.Terminal() && SequentialStopOnFail(n.view.Mode, n.view.OnFail, c.view.State) {
 			for _, successor := range n.children[i+1:] {
 				e.cancel(successor, CauseStopOnFail, false, t)
 				e.settle(successor, t)
@@ -646,17 +646,7 @@ func (e *Engine) settle(n *treeNode, t *coreTransition) {
 	if !ready {
 		return
 	}
-	state := StateCompleted
-	if n.view.Cause != CauseNone {
-		state = causeState(n.view.Cause)
-	} else {
-		counts := e.counts(n)
-		if counts.Failed+counts.TimedOut+counts.Interrupted > 0 {
-			state = StateFailed
-		} else if counts.Cancelled > 0 {
-			state = StateCancelled
-		}
-	}
+	state := AggregateState(n.view.Cause, e.counts(n))
 	e.terminal(n, state, t)
 	if n.parent == nil {
 		t.SettledRoots = append(t.SettledRoots, Summary{Root: n.view.ID, State: state, Counts: e.counts(n), Sequence: e.sequence})

@@ -125,6 +125,25 @@ const (
 	CauseStopOnFail  Cause = "stop_on_fail"
 )
 
+// SequentialStopOnFail reports whether a child outcome stops later sequential children.
+func SequentialStopOnFail(mode Mode, policy OnFail, state State) bool {
+	return mode == ModeSequential && policy == OnFailStop && (state == StateFailed || state == StateTimedOut || state == StateInterrupted)
+}
+
+// AggregateState is the state of a settled group: its cause decides, then its leaves.
+func AggregateState(cause Cause, counts Counts) State {
+	if cause != CauseNone {
+		return causeState(cause)
+	}
+	if counts.Failed+counts.TimedOut+counts.Interrupted > 0 {
+		return StateFailed
+	}
+	if counts.Cancelled > 0 {
+		return StateCancelled
+	}
+	return StateCompleted
+}
+
 // NodeKind classifies a node; a Notice may additionally name a root.
 type NodeKind string
 
