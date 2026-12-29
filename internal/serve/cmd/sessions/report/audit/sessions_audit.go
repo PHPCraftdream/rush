@@ -120,7 +120,8 @@ status') is ordinary work, counted as a repeated command instead.
 DB health is printed for every scanned database: size, page_size x
 page_count, freelist pages and the percentage of the file that is free
 space, plus the size of the -wal and -shm sidecars when the
-database is live in WAL mode.`,
+database is live in WAL mode, and the number and size of the databases of
+sessions that have their own ("trees").`,
 	Example: `
 # Audit every session's last 24 hours of activity
 rush sessions audit --all --since 24h

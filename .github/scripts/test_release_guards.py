@@ -33,15 +33,13 @@ class ReleaseCommitTests(unittest.TestCase):
         return guard.refusal(sha, "origin/main", ["o/a", "o/b"], fetch=lambda repo, _: runs.get(repo, []), cwd=self.repo)
 
     def test_commit_outside_main_is_refused(self):
-        green = {"o/a": [{"name": "ci-gate", "app": "github-actions", "conclusion": "success", "suite": 1},
-                          {"name": "checks", "app": "github-actions", "conclusion": "success", "suite": 1}]}
+        green = {"o/a": self.full(1)}
         self.assertIn("is not on origin/main", self.refusal(self.side, green))
 
     def test_green_gate_in_any_listed_repository_passes(self):
         runs = {
             "o/a": [{"name": "ci-gate", "app": "github-actions", "conclusion": "failure", "suite": 1}],
-            "o/b": [{"name": "ci-gate", "app": "github-actions", "conclusion": "success", "suite": 2},
-                     {"name": "checks", "app": "github-actions", "conclusion": "success", "suite": 2}],
+            "o/b": self.full(2),
         }
         self.assertIsNone(self.refusal(self.base, runs))
 
@@ -54,26 +52,47 @@ class ReleaseCommitTests(unittest.TestCase):
         ):
             with self.subTest(run=run):
                 runs = {"o/a": [run]} if run else {}
-                self.assertIn("no successful ci-gate", self.refusal(self.base, runs))
+                self.assertIn("no successful full CI run", self.refusal(self.base, runs))
 
     def gate(self, name, conclusion="success", suite=1, app="github-actions"):
         return {"name": name, "app": app, "conclusion": conclusion, "suite": suite}
 
+    def full(self, suite):
+        return [self.gate(name, suite=suite) for name in sorted(guard.REQUIRED)]
+
+    # Fails if REQUIRED drops the jobs only a full run has.
+    def test_quick_run_is_refused(self):
+        for name in ("web-e2e", "tests / windows-full-shards / shards-summary"):
+            for conclusion in ("skipped", None):
+                with self.subTest(name=name, conclusion=conclusion):
+                    runs = [r for r in self.full(1) if r["name"] != name]
+                    if conclusion:
+                        runs.append(self.gate(name, conclusion=conclusion))
+                    self.assertIn("no successful full CI run", self.refusal(self.base, {"o/a": runs}))
+
+    def test_required_jobs_exist_in_the_workflows(self):
+        root = pathlib.Path(__file__).parents[1] / "workflows"
+        ci = (root / "ci.yml").read_text(encoding="utf-8")
+        for job in ("checks", "ci-gate", "web-e2e", "tests"):
+            self.assertIn(f"\n  {job}:\n", ci)
+        self.assertIn("\n  windows-full-shards:\n", (root / "ci-tests.yml").read_text(encoding="utf-8"))
+        self.assertIn("\n  shards-summary:\n", (root / "ci-windows-shards.yml").read_text(encoding="utf-8"))
+
     def test_gate_alone_is_refused(self):
-        self.assertIn("no successful ci-gate",
+        self.assertIn("no successful full CI run",
                       self.refusal(self.base, {"o/a": [self.gate("ci-gate")]}))
 
     def test_gate_with_skipped_checks_is_refused(self):
         runs = {"o/a": [self.gate("ci-gate"), self.gate("checks", conclusion="skipped")]}
-        self.assertIn("no successful ci-gate", self.refusal(self.base, runs))
+        self.assertIn("no successful full CI run", self.refusal(self.base, runs))
 
     def test_foreign_app_is_refused(self):
         runs = {"o/a": [self.gate("ci-gate", app="other"), self.gate("checks")]}
-        self.assertIn("no successful ci-gate", self.refusal(self.base, runs))
+        self.assertIn("no successful full CI run", self.refusal(self.base, runs))
 
     def test_gate_and_checks_in_different_suites_are_refused(self):
         runs = {"o/a": [self.gate("ci-gate", suite=1), self.gate("checks", suite=2)]}
-        self.assertIn("no successful ci-gate", self.refusal(self.base, runs))
+        self.assertIn("no successful full CI run", self.refusal(self.base, runs))
 
     def test_unrelated_success_is_refused(self):
         for runs in (
@@ -81,7 +100,7 @@ class ReleaseCommitTests(unittest.TestCase):
             {"o/a": [self.gate("ci-gate"), self.gate("lint")]},
         ):
             with self.subTest(runs=runs):
-                self.assertIn("no successful ci-gate", self.refusal(self.base, runs))
+                self.assertIn("no successful full CI run", self.refusal(self.base, runs))
 
     def merge(self, change):
         """main = a --no-ff merge of a branch; `change` also edits main first."""
@@ -101,8 +120,7 @@ class ReleaseCommitTests(unittest.TestCase):
         return self.commit(name)
 
     def gate_on(self, green_sha, sha):
-        green = [{"name": "ci-gate", "app": "github-actions", "conclusion": "success", "suite": 1},
-                 {"name": "checks", "app": "github-actions", "conclusion": "success", "suite": 1}]
+        green = self.full(1)
         return guard.refusal(sha, "origin/main", ["o/a"], cwd=self.repo,
                              fetch=lambda _, commit: green if commit == green_sha else [])
 
@@ -112,7 +130,7 @@ class ReleaseCommitTests(unittest.TestCase):
 
     def test_green_head_does_not_cover_a_merge_with_other_content(self):
         head, merged = self.merge(change=True)
-        self.assertIn("no successful ci-gate", self.gate_on(head, merged))
+        self.assertIn("no successful full CI run", self.gate_on(head, merged))
 
     def test_lookup_error_is_refused(self):
         def fetch(repo, sha):

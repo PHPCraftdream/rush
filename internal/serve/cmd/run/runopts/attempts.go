@@ -51,7 +51,8 @@ type PassConfig struct {
 	// attempt's values (the caller clears it from the RunOverrides so the
 	// per-attempt calls do not run it).
 	Hook string
-	// StopCheck runs before every attempt (the machine stop gate).
+	// StopCheck runs before every attempt (the machine stop gate). It prints
+	// nothing: the loop reports a stop in its own envelope.
 	StopCheck func() error
 	// Run executes one attempt. mode is the mode the app must run in
 	// (RunModeJSON is mapped to RunModeTerse so the attempt prints no
@@ -87,6 +88,14 @@ func RunUntilPass(ctx context.Context, cfg PassConfig) (*app.RunResult, error) {
 
 	for n := 1; n <= cfg.MaxAttempts; n++ {
 		if err := checkBeforeAttempt(ctx, cfg, sessionID, n); err != nil {
+			var stop stopRefusal
+			if errors.As(err, &stop) {
+				if lastRes == nil {
+					lastRes = &app.RunResult{ToolCalls: []app.ToolCallStat{}}
+				}
+				lastRes.ExitReason, lastRes.Error, lastErr = stop.reason(), stop.Error(), stop.error
+				break
+			}
 			if n == 1 {
 				return nil, err
 			}
@@ -184,6 +193,18 @@ func TakeCancel(store cancelStore) func(ctx context.Context, sessionID string) b
 	}
 }
 
+// stopRefusal marks an error of StopCheck.
+type stopRefusal struct{ error }
+
+// reason is "error" when the stop marker could not be read.
+func (s stopRefusal) reason() string {
+	var coded interface{ ExitCode() int }
+	if errors.As(s.error, &coded) {
+		return "stopped"
+	}
+	return "error"
+}
+
 // checkBeforeAttempt refuses to start an attempt whose budget is already
 // gone: a dead context, the machine stop gate, or an exhausted
 // --max-cost.
@@ -199,7 +220,7 @@ func checkBeforeAttempt(ctx context.Context, cfg PassConfig, sessionID string, n
 	}
 	if cfg.StopCheck != nil {
 		if err := cfg.StopCheck(); err != nil {
-			return err
+			return stopRefusal{err}
 		}
 	}
 	if cfg.MaxCost > 0 && cfg.Spent != nil && sessionID != "" {

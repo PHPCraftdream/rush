@@ -107,8 +107,10 @@ func slotHolderCommand(sessionID, worktreeSlug string) string {
 // never blocked by it. sessionID/worktreeSlug come from the already-parsed
 // --session/--worktree flag values and are the ONLY run identity written
 // into holder records (privacy: never the prompt or any other argument).
+// beforeRefusal runs once a wait has failed, ahead of its envelope: it starts
+// the --out mirror, so the file does not keep an older result.
 func acquireRunSlot(ctx context.Context, cmd *cobra.Command, limit int, slotWait time.Duration, asJSON bool,
-	sessionID, worktreeSlug string,
+	sessionID, worktreeSlug string, beforeRefusal func() error,
 ) (release func(), slotWaitMs int64, err error) {
 	if limit <= 0 {
 		return nil, 0, nil
@@ -135,7 +137,12 @@ func acquireRunSlot(ctx context.Context, cmd *cobra.Command, limit int, slotWait
 	})
 	if err != nil {
 		var slotTimeout *machinelock.SlotTimeoutError
-		if errors.As(err, &slotTimeout) {
+		if errors.As(err, &slotTimeout) || ctx.Err() != nil {
+			if startErr := beforeRefusal(); startErr != nil {
+				return nil, 0, errors.Join(err, startErr)
+			}
+		}
+		if slotTimeout != nil {
 			msg := slotTimeout.Error()
 			// AcquireSlot returns waited=false on the timeout exit even though a
 			// real wait happened, so compute the elapsed wait directly.

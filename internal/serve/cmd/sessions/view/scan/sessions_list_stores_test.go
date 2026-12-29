@@ -185,6 +185,8 @@ func TestSessionsListAllStores_CrossStoreTable(t *testing.T) {
 	require.Contains(t, lines[0], "ELAPSED")
 	require.Contains(t, lines[0], "STORE")
 
+	// Breaks if --all-stores adds the all-projects-only PROJECT column.
+	require.NotContains(t, out, "PROJECT")
 	// Exactly the four seeded sessions, ordered by last activity
 	// descending; no absolute machine path anywhere in the output.
 	require.Len(t, lines, 5, "header + 4 session rows, got:\n%s", out)

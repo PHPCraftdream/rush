@@ -17,14 +17,14 @@ elif package == './internal/serve/server/hub':
         ('panic-missing', 'internal/serve/server/hub/panic_timeline_test.go', 'if !t.Failed() {', 'if true {', 'report lacks'),
         ('panic-no-state', 'internal/serve/server/hub/panic_timeline_test.go', 'state = snapshot()', 'state = ""', 'report lacks'),
     ]
-elif package == './internal/session':
+elif package == './internal/session/run/sessionrun':
     tests = '^Test(PumpReportOnlyOnFailure|PumpQueueReportRetainsReadErrors|PumpQueueSnapshotBeforeFirstLeaseAndOnReadError|PumpFailureReportCarriesTimelineAndPumpState)$'
     mutants = [
-        ('pump-unconditional', 'internal/session/pump_failure_report_test.go', 'if !t.Failed() {', 'if false {', 'successful test emitted or collected diagnostics'),
-        ('pump-missing', 'internal/session/pump_failure_report_test.go', 'if !t.Failed() {', 'if true {', 'failure report calls=0'),
-        ('pump-no-timeline', 'internal/session/pump_failure_report_test.go', 'strings.Join(tl.events, "\\n")', '""', 'report lacks'),
-        ('queue-no-state', 'internal/session/pump_queue_report_test.go', 'e.Status, e.Attempts, e.LeasedBy', '"", e.Attempts, e.LeasedBy', 'pending row missing'),
-        ('queue-no-read-error', 'internal/session/pump_queue_report_test.go', 'err, time.Since(began)', 'nil, time.Since(began)', 'read error missing'),
+        ('pump-unconditional', 'internal/session/run/sessionrun/pump_failure_report_test.go', 'if !t.Failed() {', 'if false {', 'successful test emitted or collected diagnostics'),
+        ('pump-missing', 'internal/session/run/sessionrun/pump_failure_report_test.go', 'if !t.Failed() {', 'if true {', 'failure report calls=0'),
+        ('pump-no-timeline', 'internal/session/run/sessionrun/pump_failure_report_test.go', 'strings.Join(tl.events, "\\n")', '""', 'report lacks'),
+        ('queue-no-state', 'internal/session/run/sessionrun/pump_queue_report_test.go', 'e.Status, e.Attempts, e.LeasedBy', '"", e.Attempts, e.LeasedBy', 'pending row missing'),
+        ('queue-no-read-error', 'internal/session/run/sessionrun/pump_queue_report_test.go', 'err, time.Since(began)', 'nil, time.Since(began)', 'read error missing'),
     ]
 else:
     raise SystemExit('unsupported package: ' + package)

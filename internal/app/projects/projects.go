@@ -194,6 +194,59 @@ func Register(workingDir, dataDir string) error {
 	return saveLocked(list)
 }
 
+// PruneMissing reloads under Register's lock and removes projects whose working and data paths are both confirmed missing.
+func PruneMissing() ([]Project, error) {
+	path := projectsFilePath()
+	ctx, cancel := context.WithTimeout(context.Background(), registerLockTimeout)
+	defer cancel()
+	lock, err := filelock.AcquireFileLockContext(ctx, path+".lock")
+	if err != nil {
+		return nil, fmt.Errorf("failed to lock projects file %q: %w", path, err)
+	}
+	defer lock.Release()
+	mu.Lock()
+	defer mu.Unlock()
+	list, err := loadLocked()
+	if err != nil {
+		return nil, err
+	}
+	kept := make([]Project, 0, len(list.Projects))
+	removed := make([]Project, 0)
+	for _, project := range list.Projects {
+		if ConfirmedMissing(project) {
+			removed = append(removed, project)
+		} else {
+			kept = append(kept, project)
+		}
+	}
+	if len(removed) == 0 {
+		return removed, nil
+	}
+	list.Projects = kept
+	return removed, saveLocked(list)
+}
+
+// ConfirmedMissing requires both paths absent while their volume roots are accessible.
+func ConfirmedMissing(project Project) bool {
+	return confirmedMissingPath(project.Path) && confirmedMissingPath(project.DataDir)
+}
+
+func confirmedMissingPath(path string) bool {
+	if path == "" {
+		return false
+	}
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		return false
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return false
+	}
+	root := filepath.VolumeName(abs) + string(os.PathSeparator)
+	info, err := os.Stat(root)
+	return err == nil && info.IsDir()
+}
+
 // List returns all tracked projects sorted by last accessed.
 func List() ([]Project, error) {
 	list, err := Load()

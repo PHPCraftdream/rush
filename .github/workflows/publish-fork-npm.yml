@@ -80,7 +80,7 @@ jobs:
           fetch-depth: 0 # origin/main for the guard below
 
       # A tag push publishes; CI runs live here or in the validation fork.
-      - name: Require a commit on main with a green ci-gate
+      - name: Require a commit on main with a green full CI run
         if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -132,7 +132,8 @@ jobs:
           # the dispatching branch commit rather than the requested release tag.
           BUILD_COMMIT="$(git rev-parse HEAD)"
           BUILD_COMMIT="${BUILD_COMMIT:0:8}"
-          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          # The commit's own time: a repeated build of the tag gives the same bytes.
+          BUILD_TIME="$(TZ=UTC git show -s --format=%cd --date=format-local:%Y-%m-%dT%H:%M:%SZ HEAD)"
           LDFLAGS="-s -w -X github.com/PHPCraftdream/rush/internal/kit/diag/version.Version=${GO_VERSION_STRING} -X github.com/PHPCraftdream/rush/internal/kit/diag/version.Commit=${BUILD_COMMIT} -X github.com/PHPCraftdream/rush/internal/kit/diag/version.BuildID=${BUILD_COMMIT} -X github.com/PHPCraftdream/rush/internal/kit/diag/version.BuildTime=${BUILD_TIME}"
           # target triples: <node_os> <node_arch> <GOOS> <GOARCH> <bin>
           TARGETS="
@@ -357,6 +358,24 @@ jobs:
             # checkmark here must mean the release actually went out.
             echo "::error::NPM_TOKEN is not set. This is a real tag push (${GITHUB_REF_NAME:-unknown}) — add the secret and re-run, or delete/re-push the tag once it is configured." >&2
             exit 1
+          fi
+          # One version is one build: a package published from other bytes stops the
+          # release before anything else goes out.
+          if [ "${DRY_RUN}" != "true" ]; then
+            for pkg in $PACKAGES; do
+              if ! published="$(npm view "$SCOPE/$pkg@${VERSION}" dist.integrity 2> "$RUNNER_TEMP/npm-view.err")"; then
+                # As below: only an explicit registry 404 means absent.
+                if grep -Eq 'E404|404 Not Found|is not in this registry' "$RUNNER_TEMP/npm-view.err"; then continue; fi
+                echo "::error::npm registry lookup failed for $SCOPE/$pkg@${VERSION}, not a not-found response" >&2
+                exit 1
+              fi
+              [ -n "$published" ] || continue
+              built="sha512-$(openssl dgst -sha512 -binary "dist/$pkg.tgz" | base64 -w0)"
+              if [ "$published" != "$built" ]; then
+                echo "::error::$SCOPE/$pkg@${VERSION} is already published from another build; re-run the failed job of that build, or release a new version" >&2
+                exit 1
+              fi
+            done
           fi
           # Platform packages first, meta package last (so optional deps exist).
           for pkg in $PACKAGES; do

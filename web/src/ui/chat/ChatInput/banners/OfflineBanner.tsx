@@ -3,14 +3,17 @@ import { WifiOff } from "lucide-react";
 
 /** Props of the offline banner. */
 interface IOfflineBannerProps {
+  /** Frames in the offline outbox. */
   outboxCount: number;
+  /** Server-queue ops waiting for a connection. */
+  parkedCount: number;
 }
 
 /** Notice that the socket is down and sent messages are held for delivery on reconnect. */
 export class OfflineBanner extends AntiHookComponent<IOfflineBannerProps> {
   /** Renders the notice with the parked-frame count. */
   public render() {
-    const { outboxCount } = this.props;
+    const queued = this.props.outboxCount + this.props.parkedCount;
     return (
       <div
         data-test-id="chat-input-offline-indicator"
@@ -23,7 +26,7 @@ export class OfflineBanner extends AntiHookComponent<IOfflineBannerProps> {
         <WifiOff size={13} className="shrink-0" />
         <span>
           Offline — messages you send are held locally
-          {outboxCount > 0 ? ` (${outboxCount} queued)` : ""} and go out when the connection returns.
+          {queued > 0 ? ` (${queued} queued)` : ""} and go out when the connection returns.
         </span>
       </div>
     );

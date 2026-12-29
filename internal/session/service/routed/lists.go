@@ -320,6 +320,29 @@ func ReadableSessions(ctx context.Context, sessions any, ids []string) ([]string
 	return readable, broken
 }
 
+// Separately is read(ids). If that fails it reads every id on its own and names
+// those that fail: one damaged tree must not spoil the answer for the others.
+func Separately[T any](ctx context.Context, ids []string, read func(context.Context, []string) (map[string]T, error)) (map[string]T, map[string]bool) {
+	all, err := read(ctx, ids)
+	if err == nil {
+		return all, nil
+	}
+	out, failed := map[string]T{}, map[string]bool{}
+	for _, id := range ids {
+		if len(ids) > 1 && ctx.Err() == nil {
+			one, oneErr := read(ctx, []string{id})
+			if oneErr == nil {
+				maps.Copy(out, one)
+				continue
+			}
+			err = oneErr
+		}
+		failed[id] = true
+	}
+	slog.Warn("Session facts cannot be read", "sessions", len(failed), "error", err)
+	return out, failed
+}
+
 // readSession queries the tree of a tree session: opening alone may read nothing.
 func readSession(ctx context.Context, tree *treestore.Store, id string) error {
 	// The zero shared handles come back for a shared session.

@@ -2,6 +2,8 @@ package treee2etest
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -128,4 +130,35 @@ func (f *fixture) requireNoSharedQueue(t *testing.T) {
 	require.Zero(t, count(`SELECT COUNT(*) FROM session_run_queue`))
 	require.Zero(t, count(`SELECT COUNT(*) FROM orphan_call_outbox`))
 	require.Zero(t, count(`SELECT COUNT(*) FROM pending_injects`))
+}
+
+// Stopping a session from another folder clears its own queue. Fails if ResolveCwd
+// leaves a relative --cwd in the flag: the nested copy is cleared instead.
+func TestStopWithRelativeCwdClearsItsOwnQueue(t *testing.T) {
+	const injects = `SELECT COUNT(*) FROM pending_injects`
+	for _, args := range [][]string{
+		{"sessions", "cancel", "moved"},
+		{"sessions", "reset", "moved", "--force"},
+	} {
+		t.Run(args[1], func(t *testing.T) {
+			f := newFixture(t)
+			nested := *f
+			nested.cwd = filepath.Join(f.cwd, filepath.Base(f.cwd))
+			nested.data = filepath.Join(nested.cwd, ".rush")
+			require.NoError(t, os.MkdirAll(nested.cwd, 0o700))
+			config, err := os.ReadFile(filepath.Join(f.cwd, "rush.json"))
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(filepath.Join(nested.cwd, "rush.json"), config, 0o600))
+			for _, one := range []*fixture{f, &nested} {
+				one.rush(t, "run", "--role", "smart", "--json", "--session", "moved", "--timeout", "45s", "--data-dir", one.data, "FIRST-TEXT")
+				one.rush(t, "sessions", "inject", "moved", "-m", "PENDING-TEXT", "--data-dir", one.data)
+			}
+			outside := *f
+			outside.cwd = filepath.Dir(f.cwd)
+			outside.rush(t, append(args, "--cwd", filepath.Base(f.cwd))...)
+
+			f.inTree(t, "moved", func(count func(string) int) { require.Zero(t, count(injects)) })
+			nested.inTree(t, "moved", func(count func(string) int) { require.Equal(t, 1, count(injects)) })
+		})
+	}
 }

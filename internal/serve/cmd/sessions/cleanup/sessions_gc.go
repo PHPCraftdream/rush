@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -52,7 +53,8 @@ Use --max-sessions to cap the number of SESSION deletions per run (does not
 bound --jobs-older-than's purge).
 Use --json to emit one JSON object per deleted (or would-be-deleted) session;
 with --jobs-older-than a first line {"kind":"batch_retention","dry_run":...,
-"batch_nodes":N} reports the purged (or would-be-purged) batch node count.`,
+"batch_nodes":N} reports how many finished batches were (or would be) purged,
+each with all its nodes.`,
 	Example: `
 # Dry run: show what would be collected
 rush sessions gc --dry-run
@@ -93,7 +95,8 @@ func NewSessionsGcCmd(setup func(*cobra.Command) (*app.App, error)) *cobra.Comma
 }
 
 // gcBatchRetentionSummary is the --json line for --jobs-older-than: how many
-// expired batch node rows were purged (or, with --dry-run, would be).
+// expired batches were purged (or, with --dry-run, would be). BatchNodes keeps
+// its old name but counts whole batches, not their nodes.
 type gcBatchRetentionSummary struct {
 	Kind       string `json:"kind"`
 	DryRun     bool   `json:"dry_run"`
@@ -221,7 +224,7 @@ func sessionsGcCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Comma
 			if !dryRun {
 				verb = "purged"
 			}
-			fmt.Fprintf(os.Stderr, "%s %d expired batch node row(s)\n", verb, batchAffected)
+			fmt.Fprintf(os.Stderr, "%s %d expired batch(es)\n", verb, batchAffected)
 		}
 	}
 
@@ -384,6 +387,9 @@ func parseDurationDays(s string) (time.Duration, error) {
 		d, err := strconv.Atoi(days)
 		if err != nil {
 			return 0, fmt.Errorf("invalid duration %q: %w", s, err)
+		}
+		if d > int(math.MaxInt64/(24*time.Hour)) {
+			return 0, fmt.Errorf("invalid duration %q: too long", s)
 		}
 		return time.Duration(d) * 24 * time.Hour, nil
 	}

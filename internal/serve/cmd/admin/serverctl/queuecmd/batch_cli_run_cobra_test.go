@@ -662,7 +662,7 @@ func TestBatchResumePausedOutputAndExit6(t *testing.T) {
 	cmd.SetErr(&out)
 	require.NoError(t, renderBatchResume(cmd, res))
 	require.Contains(t, out.String(), "batch r1 running")
-	require.Contains(t, out.String(), "node=r1.1 seq=1 token=5 status=actionable")
+	require.Contains(t, out.String(), "node=r1.1 seq=1 token=5 route_revision=7 status=actionable")
 	require.Contains(t, out.String(), "which port?")
 	require.Contains(t, out.String(), "answer with: rush batch answer r1 r1.1 --token 5 --sequence 1 --route-revision 7 --stdin")
 	err := batchResumeOutcomeError(res)

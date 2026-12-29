@@ -388,6 +388,33 @@ func TestRunSlotWaitTimeout(t *testing.T) {
 	}, 10*time.Second, 25*time.Millisecond, "released holder record must be removed")
 }
 
+// Fails if acquireRunSlot prints its envelope before the --out mirror starts: the
+// file then keeps the older result.
+func TestRunSlotWaitTimeoutReplacesTheOutFile(t *testing.T) {
+	fx := newSlotFixture(t, nil)
+	t.Setenv("RUSH_MAX_RUNS", "1")
+	held := holdSlot(t, fx, 1)
+	t.Cleanup(func() { _ = held.Release() })
+
+	out := filepath.Join(t.TempDir(), "result.json")
+	require.NoError(t, os.WriteFile(out, []byte(`{"exit_reason":"end_turn"}`), 0o600))
+	cmd := NewRunCmd()
+	cmd.Flags().String("cwd", fx.workspace, "")
+	cmd.Flags().String("data-dir", fx.dataDir, "")
+	setFlagsPairwise(t, cmd, []string{"--json", "true", "--role", "fast", "--session", "slot-out", "--slot-wait", "150ms", "--out", out})
+	cmd.SetErr(io.Discard)
+	cmd.SetContext(t.Context())
+	var runErr error
+	printed := captureProcessStdout(t, func() { runErr = cmd.RunE(cmd, []string{"never gets a slot"}) })
+
+	var timeoutErr SlotWaitTimeoutError
+	require.ErrorAs(t, runErr, &timeoutErr)
+	require.Contains(t, printed, "slot_wait_timeout")
+	saved, err := os.ReadFile(out)
+	require.NoError(t, err)
+	require.Equal(t, printed, string(saved))
+}
+
 // slotCountRecords counts non-temp files in dir (0 when it does not exist).
 func slotCountRecords(t *testing.T, dir string) int {
 	t.Helper()

@@ -8,6 +8,26 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- `rush sessions kill`, `cancel` and `reset --force` with a relative `--cwd` clear the queue of the session they stop, not that of a nested folder of the same name.
+
+- `rush run --json --until-review-pass` prints one JSON object when it is stopped between attempts, with `exit_reason: "stopped"`. A run that never gets a slot replaces the `--out` file instead of leaving an older result there.
+
+- With `RUSH_PROJECT_STORE=1`, a project nested in a repository keeps using the sessions it already has. Sessions it made in the user folder meanwhile stay there: pass that folder as `--data-dir` to see them.
+
+- `rush sessions gc` refuses an age that is too long to count instead of taking it for minutes. MCP tool schemas: a reference into a list keeps its type, and a schema over the expansion limit is the same every time.
+
+- Per-tree store: one damaged session database no longer makes the activity of every other session unknown; a sub-agent session created while its parent is deleted is kept; a cost that leaves out sub-agents says so; `rush sessions audit` also shows the number and size of the per-session databases.
+
+- All projects in one place: `rush projects du` shows how much disk the data of every registered project takes, `rush projects prune` drops registrations whose folders are gone (`--yes`; nothing is deleted from disk), `rush projects purge <age>` counts the old sessions of all projects and deletes them with `--yes`, and `rush sessions list --all-projects` lists the sessions of all of them, read-only. `rush projects` prints to stdout instead of stderr and hides projects whose data directory is missing (`--all` shows them; `--json` always has every one, with `exists`).
+
+- Web queue: a message sent without a connection is delivered after the reconnect even if another session was opened meanwhile; before, it stayed in the tab until its session was selected again. A failed queue check of a session is retried by itself, a server that no longer supports the queue leaves the text in the composer, and the offline notice counts these messages.
+
+- Web UI: a tab opens only the session it asked for; before, a session with the same title created at the same moment elsewhere could take its place.
+
+- `rush batch stop <node-id>` on a paused durable batch ends the batch when it stops the last waiting node; before, the batch could be neither resumed nor finished. If only tasks that have not started would remain, the stop is refused and says what to do. The output names the stopped node and says whether the batch has ended (`root_ended` in `--json`).
+
+- `rush batch show` prints the `route_revision` that `rush batch answer` requires, and an unreadable database is reported as `unavailable` (exit code 8), not as an unknown question.
+
 - A wake timer that is a day overdue in a checkout that no longer exists is cancelled: nothing could fire it any more, but it kept its dead session listed as running and out of `rush sessions purge`. `rush sessions compact` no longer refuses because of undelivered notices of finished work.
 
 - Per-tree store: a session whose `rush run` was killed can be removed by `rush sessions purge` and `rush sessions gc` again; the marker of the dead process counted as unfinished work forever.

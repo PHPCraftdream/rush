@@ -162,6 +162,10 @@ type auditOutput []struct {
 		Scanned int `json:"scanned"`
 	} `json:"summary"`
 	Incomplete string `json:"incomplete"`
+	Health     struct {
+		Trees     int   `json:"trees"`
+		TreeBytes int64 `json:"tree_bytes"`
+	} `json:"health"`
 }
 
 func (a auditOutput) ids() (ids []string) {
@@ -226,6 +230,9 @@ func TestReportsAddSharedAndTreeSessions(t *testing.T) {
 	require.Contains(t, audit.ids(), "shared-s")
 	require.Contains(t, audit.ids(), "tree-s")
 	require.Equal(t, len(audit[0].Sessions), audit[0].Summary.Scanned)
+	// Fails if auditCollectHealth measures the shared database only.
+	require.Equal(t, len(f.treeDatabases(t)), audit[0].Health.Trees)
+	require.Positive(t, audit[0].Health.TreeBytes)
 	one := decode[auditOutput](t, f.rush(t, "sessions", "audit", "tree-s", "--json"))
 	require.Equal(t, []string{"tree-s"}, one.ids())
 	require.Equal(t, 2, one[0].Sessions[0].Messages)

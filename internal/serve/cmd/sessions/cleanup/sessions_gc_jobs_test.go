@@ -273,3 +273,13 @@ var (
 	_ = sql.ErrNoRows
 	_ sync.Once
 )
+
+// Fails if parseDurationDays multiplies without a bound: 213504d wrapped to 25
+// minutes and purged fresh work.
+func TestParseDurationDaysRefusesAnOverflow(t *testing.T) {
+	_, err := parseDurationDays("213504d")
+	require.ErrorContains(t, err, "too long")
+	age, err := parseDurationDays("36500d")
+	require.NoError(t, err)
+	require.Equal(t, 36500*24*time.Hour, age)
+}

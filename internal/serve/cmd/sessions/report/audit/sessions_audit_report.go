@@ -158,6 +158,9 @@ func auditPrintHealth(w io.Writer, health auditDBHealth) {
 	if health.SHMBytes > 0 {
 		fmt.Fprintf(tw, "  shm\t%s\n", auditFormatBytes(health.SHMBytes))
 	}
+	if health.Trees > 0 {
+		fmt.Fprintf(tw, "  trees\t%d, %s\n", health.Trees, auditFormatBytes(health.TreeBytes))
+	}
 	// A tabwriter cannot fail on a bytes.Buffer or a terminal, and the
 	// health block has nothing left to report afterwards, so a flush error
 	// here has no actionable meaning.

@@ -446,7 +446,8 @@ func (s *Store) idleTrees(before time.Time) []string {
 	return ids
 }
 
-// Release returns one Open lease. After the store has closed it does nothing.
+// Release returns one Open lease. After a forced close the last one ends the
+// writer; after an ordinary close it does nothing.
 func (s *Store) Release(treeID string) error { return s.release(treeID, true) }
 
 // release is Release; a walk or an observer passes used=false, so that a tree
@@ -455,7 +456,13 @@ func (s *Store) release(treeID string, used bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return nil
+		if s.owed == 0 {
+			return nil
+		}
+		if s.owed--; s.owed > 0 {
+			return nil
+		}
+		return s.releaseWriterLocked()
 	}
 	e := s.entries[treeID]
 	if e == nil || e.refs == 0 {
@@ -555,7 +562,8 @@ func (s *Store) Close() error {
 }
 
 // forceClose closes despite leases: the data directory is being released. A
-// leased tree keeps its mark.
+// leased tree keeps its mark, and this writer counts as live until its leases are
+// returned: a transaction begun before the close can still commit.
 func (s *Store) forceClose() error {
 	if s.isClosed() {
 		return nil
@@ -576,6 +584,7 @@ func (s *Store) closeLocked() error {
 		if e.closing || e.opening != nil {
 			continue // its evict or open closes it
 		}
+		s.owed += e.refs
 		if err := e.conns.close(); err != nil {
 			errs = append(errs, err)
 		}
@@ -584,7 +593,9 @@ func (s *Store) closeLocked() error {
 	if s.registry != nil {
 		errs = append(errs, s.registry.Close())
 	}
-	errs = append(errs, s.releaseWriterLocked()) // after the registry: see holdWriterLocked
+	if s.owed == 0 {
+		errs = append(errs, s.releaseWriterLocked()) // after the registry: see holdWriterLocked
+	}
 	s.wakeLocked()
 	return errors.Join(errs...)
 }

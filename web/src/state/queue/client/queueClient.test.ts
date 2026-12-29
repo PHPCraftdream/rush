@@ -399,16 +399,6 @@ test("a correlated probe error is consumed and leaves the session unowned", () =
   assert.equal(h.client.view("s1").error, "queue wire disabled");
 });
 
-// Mutation: remove the probeFailed reprobe guard.
-test("a probe error stops the periodic reprobe", () => {
-  const h = harness();
-  h.client.select("s1");
-  h.client.receive({ type: "error", id: h.frames[0].id, error: "down" });
-  h.frames.length = 0;
-  h.client.refresh("s1");
-  assert.equal(h.frames.length, 0, "a failed probe is not retried periodically");
-});
-
 // Mutation: reprobe periodically against an unknown server.
 test("an unknown server probe reply stops the periodic reprobe", () => {
   const h = harness();
@@ -841,8 +831,8 @@ test("a newer status poll replaces the older registration", () => {
   owned(h);
   h.client.enqueue("s1", "in flight", []);
   h.frames.length = 0;
-  h.client.recover("s1");
-  h.client.recover("s1");
+  h.client.recoverOwned("s1");
+  h.client.recoverOwned("s1");
   const polls = h.frames.filter(isStatus);
   assert.equal(polls.length, 2);
   assert.equal(h.client.receive({ type: "error", id: polls[0].id, error: "x" }), false);

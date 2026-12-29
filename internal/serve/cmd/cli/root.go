@@ -22,6 +22,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/admin/install/targets"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/admin/login"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/admin/migrate"
+	projectctl "github.com/PHPCraftdream/rush/internal/serve/cmd/admin/projectctl"
 	reports "github.com/PHPCraftdream/rush/internal/serve/cmd/admin/reports"
 	apictl "github.com/PHPCraftdream/rush/internal/serve/cmd/admin/serverctl/api"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/admin/serverctl/queuecmd"
@@ -280,7 +281,7 @@ authenticate — it is never transmitted as part of the URL.
 		run.NewRunCmd(),
 		settingsctl.NewDirsCmd(),
 		settingsctl.NewTrustCmd(),
-		reports.NewProjectsCmd(),
+		projectctl.NewProjectsCmd(),
 		settingsctl.NewUpdateProvidersCmd(),
 		diag.NewLogsCmd(),
 		settingsctl.NewSchemaCmd(),

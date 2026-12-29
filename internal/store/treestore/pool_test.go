@@ -199,3 +199,27 @@ func TestDatabaseReleaseClosesTreeHandles(t *testing.T) {
 	require.NoError(t, s.Close())
 	require.NoError(t, os.RemoveAll(filepath.Join(dataDir, "trees")))
 }
+
+// Fails if a forced close releases the writer lock while a lease is out: the tree
+// is then summarized before the transaction commits, and the summary is believed.
+func TestForcedCloseKeepsTheWriterUntilItsLeaseEnds(t *testing.T) {
+	ctx := context.Background()
+	dataDir := newSummarized(t)
+	writer := summaryStore(t, dataDir, titles)
+	conns, err := writer.Open(ctx, "root")
+	require.NoError(t, err)
+	tx, err := conns.Write.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	require.NoError(t, writer.forceClose())
+
+	other := summaryStore(t, dataDir, titles)
+	require.NoError(t, other.RepairSummaries(ctx, 0))
+	requireUntrusted(t, other)
+
+	_, err = tx.ExecContext(ctx, `UPDATE sessions SET title = 'late'`)
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit())
+	require.NoError(t, writer.Release("root"))
+	require.NoError(t, other.RepairSummaries(ctx, 0))
+	requireTrusted(t, other, "late")
+}

@@ -749,8 +749,9 @@ type refInliner struct {
 // named walks a map whose keys are names, not schema keywords.
 func (in *refInliner) named(schemas map[string]any) map[string]any {
 	out := make(map[string]any, len(schemas))
-	for name, schema := range schemas {
-		out[name] = in.schema(schema)
+	// Sorted: the budget must run out at the same place every time.
+	for _, name := range slices.Sorted(maps.Keys(schemas)) {
+		out[name] = in.schema(schemas[name])
 	}
 	return out
 }
@@ -770,7 +771,8 @@ func (in *refInliner) schema(value any) any {
 		if isRef {
 			maps.Copy(out, in.target(ref))
 		}
-		for key, item := range v {
+		for _, key := range slices.Sorted(maps.Keys(v)) {
+			item := v[key]
 			switch key {
 			case "$ref":
 				if !isRef {
@@ -804,8 +806,18 @@ func (in *refInliner) target(ref string) map[string]any {
 	}
 	var node any = in.root
 	for _, part := range strings.Split(ref[len("#/"):], "/") {
-		parent, _ := node.(map[string]any)
-		node = parent[strings.NewReplacer("~1", "/", "~0", "~").Replace(part)]
+		switch parent := node.(type) {
+		case map[string]any:
+			node = parent[strings.NewReplacer("~1", "/", "~0", "~").Replace(part)]
+		case []any:
+			i, err := strconv.Atoi(part)
+			if err != nil || i < 0 || i >= len(parent) {
+				return plain
+			}
+			node = parent[i]
+		default:
+			return plain
+		}
 	}
 	if _, ok := node.(map[string]any); !ok {
 		return plain

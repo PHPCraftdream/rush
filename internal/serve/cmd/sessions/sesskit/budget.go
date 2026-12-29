@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"sort"
 
 	session "github.com/PHPCraftdream/rush/internal/session/service"
@@ -16,10 +17,11 @@ import (
 
 // SessionBudget returns the session's subtree budget (own + delegation
 // children since the last reset); a failed tree read degrades to the own
-// ledger rather than showing a wrong-looking zero.
+// ledger with a warning.
 func SessionBudget(ctx context.Context, svc session.Service, s session.Session) float64 {
 	budget, err := svc.SubtreeBudget(ctx, s.ID)
 	if err != nil {
+		fmt.Fprintf(os.Stderr, "warning: the cost of session %s leaves out its sub-agents: %v\n", s.ID, err)
 		return s.OwnCost
 	}
 	return budget

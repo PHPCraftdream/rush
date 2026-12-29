@@ -2,6 +2,7 @@ package sessscan
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,11 +10,13 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/app"
+	"github.com/PHPCraftdream/rush/internal/app/projects"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
 	sessionfacts "github.com/PHPCraftdream/rush/internal/session/state/sessionfacts"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 )
 
@@ -87,6 +90,107 @@ func isolatedListEnvWithConfiguredDataDir(t *testing.T) (a *app.App, workDir, da
 	})
 
 	return built, workDir, dataDir
+}
+
+// TestSessionsListAllProjects_ReadOnlyRegisteredStores proves registered data dirs are deduplicated and read-only.
+func TestSessionsListAllProjects_ReadOnlyRegisteredStores(t *testing.T) {
+	// Breaks if duplicate dirs, newest-project selection, or filters change.
+	global := cmdtest.IsolateConfigEnvForTests(t)
+	t.Setenv("RUSH_GLOBAL_DIR", "")
+	t.Setenv("RUSH_GLOBAL_DATA", filepath.Join(global, "data"))
+	t.Setenv("RUSH_GLOBAL_CONFIG", filepath.Join(global, "config"))
+	root := filepath.Join(global, "projects")
+	first, second := filepath.Join(root, "first"), filepath.Join(root, "second")
+	for _, dir := range []string{first, second} {
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+	}
+	now := time.Now().Unix()
+	seedStoreSession(t, first, "project-first", "first", now-3600, "")
+	seedStoreSession(t, second, "project-second", "second", now-120, "")
+	list, err := projects.Load()
+	require.NoError(t, err)
+	list.Projects = append(list.Projects, projects.Project{Path: filepath.Join(root, "older"), DataDir: first, LastAccessed: time.Unix(1, 0)}, projects.Project{Path: filepath.Join(root, "newer"), DataDir: first, LastAccessed: time.Unix(2, 0)}, projects.Project{Path: filepath.Join(root, "second"), DataDir: second, LastAccessed: time.Unix(3, 0)})
+	require.NoError(t, projects.Save(list))
+	before1, before2 := storeFingerprint(t, first), storeFingerprint(t, second)
+	out := runListCapture(t, root, func(cmd *cobra.Command) { require.NoError(t, cmd.Flags().Set("all-projects", "true")) })
+	require.Equal(t, 3, len(strings.Split(strings.TrimSpace(out), "\n")))
+	require.Contains(t, tableRowFor(out, "project-first"), filepath.Join(root, "newer"))
+	require.Equal(t, before1, storeFingerprint(t, first))
+	require.Equal(t, before2, storeFingerprint(t, second))
+	jsonOut := runListCapture(t, root, func(cmd *cobra.Command) {
+		require.NoError(t, cmd.Flags().Set("all-projects", "true"))
+		require.NoError(t, cmd.Flags().Set("json", "true"))
+		require.NoError(t, cmd.Flags().Set("since", "15m"))
+		require.NoError(t, cmd.Flags().Set("state", "finished"))
+	})
+	lines := strings.Split(strings.TrimSpace(jsonOut), "\n")
+	require.Len(t, lines, 1, "both since and state must exclude rows")
+	var row struct {
+		Project string `json:"project"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(lines[0]), &row))
+	require.Equal(t, filepath.Join(root, "second"), row.Project)
+	filtered := runListCapture(t, root, func(cmd *cobra.Command) {
+		require.NoError(t, cmd.Flags().Set("all-projects", "true"))
+		require.NoError(t, cmd.Flags().Set("json", "true"))
+		require.NoError(t, cmd.Flags().Set("state", "running"))
+	})
+	require.Empty(t, filtered, "--state running must exclude both finished projects")
+}
+
+// TestSessionsListAllProjectsRejectsAllStores guards against combining enumeration modes.
+func TestSessionsListAllProjectsRejectsAllStores(t *testing.T) {
+	// Breaks if --all-projects permits --all-stores.
+	global := cmdtest.IsolateConfigEnvForTests(t)
+	t.Setenv("RUSH_GLOBAL_DIR", "")
+	t.Setenv("RUSH_GLOBAL_DATA", filepath.Join(global, "data"))
+	t.Setenv("RUSH_GLOBAL_CONFIG", filepath.Join(global, "config"))
+	list := NewSessionsListCmd()
+	require.NoError(t, list.Flags().Set("all-projects", "true"))
+	require.NoError(t, list.Flags().Set("all-stores", "true"))
+	require.ErrorContains(t, list.RunE(list, nil), "cannot be combined")
+}
+
+// TestSessionsListAllProjectsUnreadable ensures one corrupt store contributes one row.
+func TestSessionsListAllProjectsUnreadable(t *testing.T) {
+	// Breaks if unreadable stores abort or produce more than one error row.
+	global := cmdtest.IsolateConfigEnvForTests(t)
+	t.Setenv("RUSH_GLOBAL_DIR", "")
+	t.Setenv("RUSH_GLOBAL_DATA", filepath.Join(global, "data"))
+	t.Setenv("RUSH_GLOBAL_CONFIG", filepath.Join(global, "config"))
+	bad, root := filepath.Join(global, "bad"), filepath.Join(global, "project")
+	require.NoError(t, os.MkdirAll(bad, 0o755))
+	require.NoError(t, os.MkdirAll(root, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(bad, "rush_store_v1.db"), []byte("broken"), 0o644))
+	require.NoError(t, projects.Register(root, bad))
+	out := runListCapture(t, global, func(cmd *cobra.Command) { require.NoError(t, cmd.Flags().Set("all-projects", "true")) })
+	require.Equal(t, 1, strings.Count(out, "unreadable:"))
+}
+
+// TestSessionsListAllProjectsSkipsMissingAndNonDirectoriesAndOmitsProjectJSON ensures absent registered stores never yield rows.
+func TestSessionsListAllProjectsSkipsMissingAndNonDirectoriesAndOmitsProjectJSON(t *testing.T) {
+	// Breaks if missing or non-directory stores appear in table or JSON output.
+	global := cmdtest.IsolateConfigEnvForTests(t)
+	t.Setenv("RUSH_GLOBAL_DIR", "")
+	t.Setenv("RUSH_GLOBAL_DATA", filepath.Join(global, "data"))
+	t.Setenv("RUSH_GLOBAL_CONFIG", filepath.Join(global, "config"))
+	root := filepath.Join(global, "projects")
+	require.NoError(t, os.MkdirAll(root, 0o755))
+	missing := filepath.Join(global, "missing-data")
+	file := filepath.Join(global, "not-a-directory")
+	require.NoError(t, os.WriteFile(file, []byte("x"), 0o600))
+	list, err := projects.Load()
+	require.NoError(t, err)
+	list.Projects = append(list.Projects, projects.Project{Path: filepath.Join(root, "missing"), DataDir: missing}, projects.Project{Path: filepath.Join(root, "file"), DataDir: file})
+	require.NoError(t, projects.Save(list))
+
+	table := runListCapture(t, root, func(cmd *cobra.Command) { require.NoError(t, cmd.Flags().Set("all-projects", "true")) })
+	require.Equal(t, 1, len(strings.Split(strings.TrimSpace(table), "\n")))
+	jsonOut := runListCapture(t, root, func(cmd *cobra.Command) {
+		require.NoError(t, cmd.Flags().Set("all-projects", "true"))
+		require.NoError(t, cmd.Flags().Set("json", "true"))
+	})
+	require.Empty(t, jsonOut)
 }
 
 // TestSessionsListCmdRun_StatusHonorsConfiguredDataDir is the regression test

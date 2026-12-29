@@ -40,4 +40,10 @@ func TestResolveCwd_RelativeFlagReturnsAbsolute(t *testing.T) {
 	nowInfo, err := os.Stat(now)
 	require.NoError(t, err)
 	require.True(t, os.SameFile(wantInfo, nowInfo))
+
+	// Fails if ResolveCwd leaves the flag relative: sessions kill, cancel and
+	// reset resolve it twice, and the second time it named sub/proj/sub/proj.
+	again, err := ResolveCwd(cmd)
+	require.NoError(t, err)
+	require.Equal(t, got, again)
 }

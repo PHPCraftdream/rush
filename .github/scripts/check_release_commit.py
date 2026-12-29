@@ -1,4 +1,4 @@
-"""Refuse to publish a commit that is not on main or has no green ci-gate.
+"""Refuse to publish a commit that is not on main or has no green full CI run.
 
 A guard against mistakes, not against someone who can push tags: the workflow
 and this script come from the tagged commit.
@@ -10,6 +10,8 @@ import subprocess
 import sys
 
 GATE = "ci-gate"
+# The last two run only in a full CI run; a skipped job does not count.
+REQUIRED = frozenset({GATE, "checks", "web-e2e", "tests / windows-full-shards / shards-summary"})
 
 
 def on_main(sha, main_ref, cwd=None):
@@ -44,15 +46,15 @@ def gate_runs(repo, sha):
 
 def is_green(run):
     return (
-        run.get("name") in (GATE, "checks")
+        run.get("name") in REQUIRED
         and run.get("app") == "github-actions"
         and run.get("conclusion") == "success"
     )
 
 
 def green_suite(runs):
-    """The one check_suite (non-null id) with both successful github-actions
-    checks and ci-gate, or None: runs from different suites do not combine."""
+    """The one check_suite (non-null id) with every REQUIRED github-actions check
+    successful, or None: runs from different suites do not combine."""
     by_suite = {}
     for run in runs:
         suite = run.get("suite")
@@ -60,7 +62,7 @@ def green_suite(runs):
             continue
         by_suite.setdefault(suite, set()).add(run["name"])
     for suite, names in by_suite.items():
-        if GATE in names and "checks" in names:
+        if names == REQUIRED:
             return suite
     return None
 
@@ -78,12 +80,12 @@ def refusal(sha, main_ref, repos, fetch=gate_runs, cwd=None):
             except (OSError, subprocess.CalledProcessError, ValueError) as exc:
                 errors.append(f"{repo}: {getattr(exc, 'stderr', None) or exc}")
                 continue
-            # Any single suite with github-actions success + ci-gate counts:
+            # Any single suite with every required check counts:
             # cancelled runs of the same commit also end in ci-gate.
             if green_suite(runs) is not None:
                 return None
     detail = f" (lookup errors: {'; '.join(errors)})" if errors else ""
-    return f"commit {sha} has no successful {GATE} in {', '.join(repos)}{detail}"
+    return f"commit {sha} has no successful full CI run ({GATE}) in {', '.join(repos)}{detail}"
 
 
 def main(argv=None):

@@ -199,16 +199,19 @@ const sendReconnectHousekeeping = (type: string, payload?: unknown): void => {
   }
 };
 
+/** Shows a session and loads its messages. */
+const openSession = (id: string): void => {
+  setActiveSession(id);
+  sendLoadMessages(id);
+};
+
 /** Routes a hash change to the matching session, when it exists. */
 const onHashChange = (): void => {
   const id = getIDFromHash();
   const currentActive = sessionsCarburetor.getData().activeSessionID;
   if (id && id !== currentActive) {
     const sessionExists = sessionsCarburetor.findSession(id) !== undefined;
-    if (sessionExists) {
-      setActiveSession(id);
-      sendLoadMessages(id);
-    }
+    if (sessionExists) openSession(id);
   } else if (!id && currentActive) {
     setActiveSession(null);
   }
@@ -232,13 +235,10 @@ const reconcileBusyAgainstQueue = (): void => {
 /** Reconnect: reconcile busy state, refresh everything the offline gap may have missed. */
 const onConnected = (): void => {
   connectionCarburetor.setConnected(true);
-  // Server-owned queue (plan §5.4): status+snapshot settlement; no-op off-negotiation.
+  // Server queue settles status and snapshot on reconnect.
   serverQueue.connect();
   reconcileBusyAgainstQueue();
-  // list_sessions deliberately stays a plain send: parking a poll frame in the
-  // outbox would only deliver a stale-watermark request. Its result is checked
-  // (task #727): a silent drop would leave the sidebar stale until the next 5s
-  // poll or reconnect.
+  // list_sessions is plain: a stale poll is not useful in the outbox.
   if (!sendListSessions()) {
     console.warn("[useWS] reconnect list_sessions refresh was not sent");
   }
@@ -246,9 +246,7 @@ const onConnected = (): void => {
   sendReconnectHousekeeping("get_skills");
   const activeID = sessionsCarburetor.getData().activeSessionID;
   reloadReconnectTranscript(activeID, sendLoadMessages, messagesCarburetor.getData().subAgentSessions);
-  // Live-work snapshot (task #1059): a reconnect can have missed pushes for
-  // whatever session is active, so re-request it fresh, mirroring the
-  // OwnedExternal messages_list refresh.
+  // Refresh live-work state missed during the offline gap.
   if (activeID) {
     sendGetSessionLiveWork(activeID);
     sendGetSessionWakeSchedules(activeID);
@@ -271,6 +269,13 @@ const onDisconnected = (): void => {
   if (keepAliveRuntime.isRunning()) keepAliveRuntime.stop();
 };
 
+/** The answer to this tab's create/fork request names its session. */
+const onSessionRequestResponse = (msg: WSMessage): void => {
+  const payload = msg.payload as { sessionID?: string; correlationSupported?: boolean } | undefined;
+  const session = ownSessions.created(msg.id, payload?.sessionID, payload?.correlationSupported === true);
+  if (session) openSession(session.ID);
+};
+
 /**
  * A session was created: add it; activate it only if this tab asked for it.
  *
@@ -287,9 +292,8 @@ const onSessionCreated = (msg: WSMessage): void => {
     return;
   }
   // Switching on a foreign or replayed one would move the unsent draft there.
-  if (!ownSessions.claim(s)) return;
-  setActiveSession(s.ID);
-  sendLoadMessages(s.ID);
+  const session = ownSessions.observe(s, msg.sessionRequestCorrelation === true);
+  if (session) openSession(session.ID);
 };
 
 /**
@@ -354,8 +358,7 @@ const routeAfterSessionsList = (sessions: readonly Session[]): void => {
     const session = sessions.find((s) => s.ID === hashID);
     if (session) {
       if (activeID !== hashID) {
-        setActiveSession(hashID);
-        sendLoadMessages(hashID);
+        openSession(hashID);
       }
       return;
     }
@@ -364,8 +367,7 @@ const routeAfterSessionsList = (sessions: readonly Session[]): void => {
   // If no valid hash or session not found, pick the most recent non-sub-agent session
   const latest = sessions.find(isTopLevel);
   if (latest && activeID !== latest.ID) {
-    setActiveSession(latest.ID);
-    sendLoadMessages(latest.ID);
+    openSession(latest.ID);
   }
 };
 
@@ -744,6 +746,7 @@ const FRAME_HANDLERS: ReadonlyArray<readonly [string, (msg: WSMessage) => void]>
   ["_connected", onConnected],
   ["_disconnected", onDisconnected],
   ["session_created", onSessionCreated],
+  ["response", onSessionRequestResponse],
   ["session_updated", onSessionUpdated],
   ["session_deleted", onSessionDeleted],
   ["sessions_list", onSessionsList],
@@ -809,8 +812,7 @@ class VisibilityPoller {
     this.messagesInterval = window.setInterval(() => this.pollMessagesIfFollowed(), FOLLOW_MESSAGES_POLL_MS);
     // Periodic recovery refresh: re-settle the active session's view (§3.1).
     this.queueInterval = window.setInterval(() => {
-      const id = sessionsCarburetor.getData().activeSessionID;
-      if (id) serverQueue.recover(id);
+      serverQueue.recoverOwned(sessionsCarburetor.getData().activeSessionID);
     }, SESSIONS_POLL_MS);
   }
 
@@ -872,7 +874,6 @@ export function connectWS(): () => void {
     poller.detach();
     cleanupKeepAliveAutoResume();
     offs.forEach(callOff);
-    // Unmount clears the warning even if the stores still hold work.
     window.removeEventListener("beforeunload", onBeforeUnloadWarn);
     serverQueue.disconnect();
     ws.disconnect();

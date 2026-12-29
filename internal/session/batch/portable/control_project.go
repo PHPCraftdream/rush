@@ -13,22 +13,6 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/db"
 )
 
-// settled states, mirroring the engine's causeState (jobbatch/engine.go);
-// D1's stop intent latches 'stop' unless a cause was already recorded.
-func causeTerminalState(cause string) string {
-	switch jobbatch.Cause(cause) {
-	case jobbatch.CauseStop:
-		return string(jobbatch.StateCancelled)
-	case jobbatch.CauseTimeout:
-		return string(jobbatch.StateTimedOut)
-	case jobbatch.CauseHostClosing:
-		return string(jobbatch.StateInterrupted)
-	case jobbatch.CauseStopOnFail:
-		return string(jobbatch.StateSkipped)
-	}
-	return string(jobbatch.StateFailed)
-}
-
 // StopAndProjectParkedRoot atomically records and settles a confirmed parked stop.
 func StopAndProjectParkedRoot(ctx context.Context, conn *sql.DB, request StopRequest) (StopReceipt, error) {
 	return inStopTx(ctx, conn, request, func(ctx context.Context, q *db.Queries, request StopRequest) (StopReceipt, error) {
@@ -37,6 +21,111 @@ func StopAndProjectParkedRoot(ctx context.Context, conn *sql.DB, request StopReq
 		}
 		return projectStoppedRootTx(ctx, q, request, false)
 	})
+}
+
+// projectionPlan is the outcome of a stop over the whole root before any
+// write: final states and causes, and the nodes this stop settles.
+type projectionPlan struct {
+	nodes        []subtreeEntry
+	byID         map[string]subtreeEntry
+	state, cause map[string]string
+	changed      map[string]bool
+}
+
+// stopProjectionPlan runs the engine's cancel and settle (jobbatch/engine.go)
+// over the stored nodes: the target's subtree is cancelled, then every group
+// without live children settles, up to the root.
+func stopProjectionPlan(ctx context.Context, q *db.Queries, request StopRequest) (projectionPlan, error) {
+	allReq := request
+	allReq.NodeID = request.RootID
+	nodes, err := loadSubtree(ctx, q, allReq)
+	if err != nil {
+		return projectionPlan{}, err
+	}
+	byID := make(map[string]subtreeEntry, len(nodes))
+	children := make(map[string][]string, len(nodes))
+	finalState, finalCause := make(map[string]string, len(nodes)), make(map[string]string, len(nodes))
+	changed := make(map[string]bool)
+	for _, n := range nodes {
+		byID[n.NodeID] = n
+		if n.ParentID.Valid {
+			children[n.ParentID.String] = append(children[n.ParentID.String], n.NodeID)
+		}
+		finalState[n.NodeID], finalCause[n.NodeID] = n.State, n.Cause
+	}
+	for p := range children {
+		sort.Slice(children[p], func(i, j int) bool { return byID[children[p][i]].Ordinal < byID[children[p][j]].Ordinal })
+	}
+	if _, ok := byID[request.NodeID]; !ok {
+		return projectionPlan{}, fmt.Errorf("portable stop: target %s not in root %s: %w", request.NodeID, request.RootID, ErrStopUnknown)
+	}
+	leaf := func(id string) bool {
+		return len(children[id]) == 0 && byID[id].Kind == string(jobbatch.KindTask)
+	}
+	var cancel func(string, jobbatch.Cause)
+	cancel = func(id string, cause jobbatch.Cause) {
+		n := byID[id]
+		if !liveState(n.State) {
+			return
+		}
+		if finalCause[id] == "" {
+			finalCause[id] = string(cause)
+		}
+		if leaf(id) {
+			finalState[id] = string(jobbatch.AggregateState(jobbatch.Cause(finalCause[id]), jobbatch.Counts{}))
+			changed[id] = true
+			return
+		}
+		for _, c := range children[id] {
+			cancel(c, cause)
+		}
+	}
+	cancel(request.NodeID, jobbatch.CauseStop)
+	var settle func(string)
+	settle = func(id string) {
+		n := byID[id]
+		if leaf(id) || !liveState(n.State) {
+			return
+		}
+		cs := children[id]
+		for i, c := range cs {
+			settle(c)
+			mode := jobbatch.Mode(n.Mode.String)
+			policy := jobbatch.OnFail(n.OnFail.String)
+			if jobbatch.SequentialStopOnFail(mode, policy, jobbatch.State(finalState[c])) {
+				for _, s := range cs[i+1:] {
+					cancel(s, jobbatch.CauseStopOnFail)
+				}
+			}
+		}
+		for _, c := range cs {
+			if !jobbatch.State(finalState[c]).Terminal() {
+				return
+			}
+		}
+		var p noticePlan
+		p.counts(id, children, finalState)
+		counts := jobbatch.Counts{
+			Failed: int(p.failed), TimedOut: int(p.timedOut),
+			Interrupted: int(p.interrupted), Cancelled: int(p.cancelled),
+		}
+		finalState[id] = string(jobbatch.AggregateState(jobbatch.Cause(finalCause[id]), counts))
+		changed[id] = true
+	}
+	settle(request.RootID)
+	live, startedLive := 0, 0
+	for id, n := range byID {
+		if liveState(n.State) && !changed[id] && leaf(id) {
+			live++
+			if resume.ClassifyLeaf(n.State, int64(n.Attempts), n.Token, n.ChildSessionID.String, db.BatchParkImageState{}, 0) != resume.LeafNeverStarted {
+				startedLive++
+			}
+		}
+	}
+	if live > 0 && startedLive == 0 {
+		return projectionPlan{}, ErrStopUnstarted
+	}
+	return projectionPlan{nodes: nodes, byID: byID, state: finalState, cause: finalCause, changed: changed}, nil
 }
 
 // ProjectStoppedRoot settles a stop recorded by StopParkedRoot for the same
@@ -55,9 +144,10 @@ func StopAndProjectParkedRoot(ctx context.Context, conn *sql.DB, request StopReq
 // by one for EVERY settled transition (root and subtree targets alike) and
 // the settled node and park rows are stamped at the fresh sequence; every
 // node of the target's subtree settles (leaves first, ancestors bottom-up,
-// root last); each live leaf gains ONE 'cancel' park image (charged=0,
+// root last), and so does every ancestor left without live children, up to
+// the root; each live leaf gains ONE 'cancel' park image (charged=0,
 // quiesced=1, fresh projection sequence). Notices mirror engine.go
-// selectNotices: the root notice for a root target always; a settled node
+// selectNotices: the root notice whenever the root settles; a settled node
 // under a notify='each' parent with no notify='all' ancestor and not the
 // sole child of an also-settled parent — ordinals are the notice slice
 // positions in the engine's postorder, counters are the engine's counts()
@@ -65,9 +155,10 @@ func StopAndProjectParkedRoot(ctx context.Context, conn *sql.DB, request StopReq
 // terminal leaves included). A pending owner_stop:* control request on the
 // root forces wake=0 (batch_store.go:470-475) and a void-delivered root
 // keeps delivery void (the live path skips the notice update). The handoff
-// adoption is released ONLY by a stop of the whole root; a subtree
-// settlement leaves it claimed so the rest of the root stays parked,
-// handed off, claimable and stoppable. ONE transaction on the caller's
+// adoption is released ONLY when the root settles; otherwise it stays claimed
+// so the rest of the root stays parked, handed off, claimable and stoppable.
+// A stop that would leave only never-started leaves is ErrStopUnstarted: a
+// resume needs a parked leaf. ONE transaction on the caller's
 // *sql.DB, same pattern as StopParkedRoot. Its one production path is the
 // handoff expiry (expire.go); no command, no flag.
 func ProjectStoppedRoot(ctx context.Context, conn *sql.DB, request StopRequest) (StopReceipt, error) {
@@ -150,7 +241,12 @@ func projectStoppedRootTx(ctx context.Context, q *db.Queries, request StopReques
 		AnswerCode: row.AnswerCode, AnswerSequence: row.AnswerSequence.Int64,
 		AnsweredAt: row.AnsweredAt.Int64,
 	}
-	done, err := projectStoppedSubtree(ctx, q, request, root, expired)
+	plan, err := stopProjectionPlan(ctx, q, request)
+	if err != nil {
+		return StopReceipt{}, err
+	}
+	receipt.RootEnded = !liveState(plan.state[request.RootID])
+	done, err := projectStoppedNodes(ctx, q, request, root, expired, plan)
 	if err != nil {
 		return StopReceipt{}, err
 	}
@@ -158,10 +254,10 @@ func projectStoppedRootTx(ctx context.Context, q *db.Queries, request StopReques
 		receipt.Replayed = true
 		return receipt, nil
 	}
-	// Only a stop of the WHOLE root releases the handoff; a subtree
-	// settlement keeps the row claimed so the rest of the root stays
-	// parked, handed off, claimable and stoppable.
-	if request.NodeID == request.RootID {
+	// Only a settled root releases the handoff; otherwise the row stays
+	// claimed so the rest of the root stays parked, handed off, claimable
+	// and stoppable.
+	if receipt.RootEnded {
 		released, err := q.BatchRecoveryReleaseAdoption(ctx, db.BatchRecoveryReleaseAdoptionParams{
 			RootID: request.RootID, ClaimHost: HandoffClaimHost, UpdatedAt: request.Now,
 		})
@@ -241,19 +337,16 @@ func loadSubtree(ctx context.Context, q *db.Queries, request StopRequest) ([]sub
 	return append(head, tail...), nil
 }
 
-// projectStoppedSubtree writes the engine's durable stop projection inside
-// the caller's transaction: the root sequence advance (EVERY settled
-// transition, root and subtree targets alike), the node projections, the
-// selected notices, then the park deltas. It reports whether the target's
-// subtree was ALREADY fully settled (a replay: the caller writes nothing).
-func projectStoppedSubtree(ctx context.Context, q *db.Queries, request StopRequest, root db.GetBatchStopRootRow, expired bool) (bool, error) {
-	nodes, err := loadSubtree(ctx, q, request)
-	if err != nil {
-		return false, err
-	}
+// projectStoppedNodes writes the plan inside the caller's transaction: the
+// root sequence advance (EVERY settled transition), the node projections, the
+// selected notices, then the park deltas. It reports whether nothing was left
+// to settle (a replay: the caller writes nothing). An already terminal node
+// keeps every byte.
+func projectStoppedNodes(ctx context.Context, q *db.Queries, request StopRequest, root db.GetBatchStopRootRow, expired bool, plan projectionPlan) (bool, error) {
+	nodes := plan.nodes
 	live := 0
 	for _, e := range nodes {
-		if liveState(e.State) {
+		if plan.changed[e.NodeID] {
 			live++
 		}
 	}
@@ -276,26 +369,13 @@ func projectStoppedSubtree(ctx context.Context, q *db.Queries, request StopReque
 		return false, fmt.Errorf("portable stop: root %s sequence %d not advanced: %w",
 			request.RootID, sequence, resume.ErrValidation)
 	}
-	// Final states of the whole subtree: the engine's causeState over the
-	// latched cause for nodes settled by THIS call; already-terminal nodes
-	// keep their stored state (engine counts() includes them). The engine
-	// cancel no-ops on a terminal node: every byte is kept.
-	finalState := make(map[string]string, len(nodes))
-	finalCause := make(map[string]string, len(nodes))
-	byID := make(map[string]subtreeEntry, len(nodes))
+	finalState, finalCause, changed := plan.state, plan.cause, plan.changed
 	var parkRows []db.BatchParkImageRow
 	for _, e := range nodes {
-		byID[e.NodeID] = e
-		if !liveState(e.State) {
-			finalState[e.NodeID], finalCause[e.NodeID] = e.State, e.Cause
+		if !changed[e.NodeID] {
 			continue
 		}
-		cause := e.Cause
-		if cause == "" {
-			cause = string(jobbatch.CauseStop)
-		}
-		finalState[e.NodeID] = causeTerminalState(cause)
-		finalCause[e.NodeID] = cause
+		cause := finalCause[e.NodeID]
 		if e.children == 0 && e.Kind == string(jobbatch.KindTask) {
 			image, err := leafCancelImage(ctx, q, request, e.BatchNode, sequence)
 			if err != nil {
@@ -337,7 +417,7 @@ func projectStoppedSubtree(ctx context.Context, q *db.Queries, request StopReque
 				e.NodeID, sequence, resume.ErrValidation)
 		}
 	}
-	if err := selectProjectNotices(ctx, q, request, root, byID, finalState, finalCause, sequence, expired); err != nil {
+	if err := selectProjectNotices(ctx, q, request, root, plan, sequence, expired); err != nil {
 		return false, err
 	}
 	if len(parkRows) > 0 {
@@ -356,8 +436,8 @@ type noticePlan struct {
 }
 
 // selectProjectNotices mirrors engine.go selectNotices for the settled
-// transition, in the engine's postorder walk over the target's subtree:
-// the root notice for a root target always; a settled node otherwise only
+// transition, in the engine's postorder walk over the whole root:
+// the root notice whenever the root settles; a settled node otherwise only
 // when its parent is notify='each', no ancestor is notify='all', and it is
 // not the sole child of an also-settled parent (engine.go:784-794).
 // Ordinals are the notice slice positions; counters are counts() over the
@@ -369,9 +449,9 @@ type noticePlan struct {
 // delivery void — the live path skips the notice update entirely
 // (batch_store.go:461-468).
 func selectProjectNotices(ctx context.Context, q *db.Queries, request StopRequest,
-	root db.GetBatchStopRootRow, byID map[string]subtreeEntry,
-	finalState, finalCause map[string]string, sequence int64, expired bool,
+	root db.GetBatchStopRootRow, plan projectionPlan, sequence int64, expired bool,
 ) error {
+	byID, finalState, finalCause, changed := plan.byID, plan.state, plan.cause, plan.changed
 	byParent := make(map[string][]string, len(byID))
 	for _, e := range byID {
 		if e.ParentID.Valid && e.ParentID.String != "" {
@@ -401,8 +481,8 @@ func selectProjectNotices(ctx context.Context, q *db.Queries, request StopReques
 		}
 		return engineNotify(row.Notify), nil
 	}
-	atRoot := request.NodeID == request.RootID
-	settled := func(id string) bool { return liveState(byID[id].State) }
+	atRoot := changed[request.RootID]
+	settled := func(id string) bool { return changed[id] }
 	childOrdinals := func(ids []string) []string {
 		out := append([]string(nil), ids...)
 		sort.Slice(out, func(i, j int) bool { return byID[out[i]].Ordinal < byID[out[j]].Ordinal })
@@ -491,7 +571,7 @@ func selectProjectNotices(ctx context.Context, q *db.Queries, request StopReques
 		plans = append(plans, plan)
 		return nil
 	}
-	if err := walk(request.NodeID); err != nil {
+	if err := walk(request.RootID); err != nil {
 		return err
 	}
 	if len(plans) == 0 {
