@@ -43,7 +43,7 @@ jobs:
             race: '-race'
             mutants: false
           - os: windows-latest
-            package: ./internal/session
+            package: ./internal/session/run/sessionrun
             tests: '^TestReleaseGate_P350_QueuedNotExecuted'
             race: ''
             mutants: true

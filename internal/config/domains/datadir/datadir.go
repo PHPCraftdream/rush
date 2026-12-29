@@ -202,6 +202,11 @@ func defaultDataDirForWorkspace(workingDir string) (string, DataDirSource) {
 		return fallback, DataDirSourceDefault
 	}
 
+	// A nested project keeps the sessions it has, whatever the root says.
+	if hasLocalRushDB && !sameDir(localDir, filepath.Join(wtRoot, cfgmodel.DefaultDataDirectory)) {
+		return localDir, DataDirSourceLegacyLocal
+	}
+
 	// User-folder storage is an explicit opt-in. Pointers from relink are
 	// honored regardless of the current opt-in setting.
 	if dir, ok := userStore(workingDir); ok {

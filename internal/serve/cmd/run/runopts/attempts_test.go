@@ -409,6 +409,12 @@ func TestRunUntilPassCostBudgetBeforeFirstAttempt(t *testing.T) {
 	require.Contains(t, err.Error(), "attempt 1")
 }
 
+// stopError has the shape of run.StopError.
+type stopError struct{}
+
+func (stopError) Error() string { return "stop requested" }
+func (stopError) ExitCode() int { return 75 }
+
 func TestRunUntilPassStopCheckBeforeEveryAttempt(t *testing.T) {
 	t.Parallel()
 
@@ -425,7 +431,7 @@ func TestRunUntilPassStopCheckBeforeEveryAttempt(t *testing.T) {
 			if stopCalls == 1 {
 				return nil
 			}
-			return errors.New("stop requested")
+			return stopError{}
 		},
 		Run: func(_ context.Context, _ io.Writer, _, _ string, _ bool, _ app.RunMode) (*app.RunResult, error) {
 			runCalls++
@@ -438,6 +444,30 @@ func TestRunUntilPassStopCheckBeforeEveryAttempt(t *testing.T) {
 	require.NotNil(t, res)
 	require.Len(t, res.Attempts, 1)
 	require.Equal(t, 2, stopCalls)
+	// Fails if the loop keeps the first attempt's exit reason.
+	require.Equal(t, "stopped", res.ExitReason)
+	require.Equal(t, "stop requested", res.Error)
+}
+
+// Fails if a stop before the first attempt leaves stdout empty.
+func TestRunUntilPassStoppedBeforeTheFirstAttemptPrintsOneEnvelope(t *testing.T) {
+	t.Parallel()
+
+	var out bytes.Buffer
+	_, err := RunUntilPass(context.Background(), PassConfig{
+		Output: &out, Mode: app.RunModeJSON, Prompt: "p", MaxAttempts: 2,
+		StopCheck: func() error { return stopError{} },
+		Run: func(context.Context, io.Writer, string, string, bool, app.RunMode) (*app.RunResult, error) {
+			t.Fatal("Run must not be called")
+			return nil, nil
+		},
+	})
+	require.EqualError(t, err, "stop requested")
+	dec := json.NewDecoder(&out)
+	var env app.RunResult
+	require.NoError(t, dec.Decode(&env))
+	require.Equal(t, "stopped", env.ExitReason)
+	require.ErrorIs(t, dec.Decode(&env), io.EOF)
 }
 
 func TestRunUntilPassTerseOutputLastAttemptOnly(t *testing.T) {

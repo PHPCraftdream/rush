@@ -8,6 +8,14 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- `rush sessions kill`, `cancel` and `reset --force` with a relative `--cwd` clear the queue of the session they stop, not that of a nested folder of the same name.
+
+- `rush run --json --until-review-pass` prints one JSON object when it is stopped between attempts, with `exit_reason: "stopped"`. A run that never gets a slot replaces the `--out` file instead of leaving an older result there.
+
+- With `RUSH_PROJECT_STORE=1`, a project nested in a repository keeps using the sessions it already has. Sessions it made in the user folder meanwhile stay there: pass that folder as `--data-dir` to see them.
+
+- `rush sessions gc` refuses an age that is too long to count instead of taking it for minutes. MCP tool schemas: a reference into a list keeps its type, and a schema over the expansion limit is the same every time.
+
 - Per-tree store: one damaged session database no longer makes the activity of every other session unknown; a sub-agent session created while its parent is deleted is kept; a cost that leaves out sub-agents says so; `rush sessions audit` also shows the number and size of the per-session databases.
 
 - A wake timer that is a day overdue in a checkout that no longer exists is cancelled: nothing could fire it any more, but it kept its dead session listed as running and out of `rush sessions purge`. `rush sessions compact` no longer refuses because of undelivered notices of finished work.

@@ -298,8 +298,8 @@ func checkBackupOnlySlot(legacyJSON string) error {
 	if !ktavEntryExists(backup) {
 		return nil
 	}
-	return fmt.Errorf("%w: %s exists without %s or %s",
-		errKtavBackupOnly, backup, filepath.Base(legacyJSON), filepath.Base(ktavSiblingOf(legacyJSON)))
+	return fmt.Errorf("%w: %s exists without %s or %s; to use these settings rename it to %s, to leave them out give the copy another name",
+		errKtavBackupOnly, backup, filepath.Base(legacyJSON), filepath.Base(ktavSiblingOf(legacyJSON)), filepath.Base(legacyJSON))
 }
 
 // checkAuthoritativeBackupOnly applies checkBackupOnlySlot to every

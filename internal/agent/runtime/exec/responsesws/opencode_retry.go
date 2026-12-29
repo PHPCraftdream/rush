@@ -3,9 +3,11 @@ package responsesws
 // OpenCode gateways reject every tool result on their chat-completions API
 // with a narrow HTTP 400 (`validation_error`, `input/N/output`) while the
 // Responses API accepts the same exchange. A model that reaches that error is
-// retried ONCE on Responses; only a successful retry is learned into the
-// stage-A apimode store, so the next build routes straight to Responses. A
-// failed retry returns the original error and learns nothing.
+// retried ONCE on Responses; only an accepted retry is learned into the stage-A
+// apimode store, so the next build routes straight to Responses. A stream is
+// accepted once its first part is not an error: the gateway took the tool result,
+// whatever ends the stream later. A refused retry returns the original error and
+// learns nothing.
 
 import (
 	"bytes"

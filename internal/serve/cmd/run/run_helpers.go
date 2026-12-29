@@ -85,6 +85,18 @@ func CheckWorktreeStop(cmd *cobra.Command, cwd, dataDirFlag string) error {
 // CheckStopAtDataDir is the final admission gate for an already-resolved
 // data directory (including worktree isolated stores).
 func CheckStopAtDataDir(cmd *cobra.Command, dataDir string) error {
+	return checkStop(dataDir, func(stopped stopctl.Stop) error { return refuseNewWork(cmd, stopped) })
+}
+
+// checkQuietStop is CheckStopAtDataDir for a caller that prints the envelope.
+func checkQuietStop(cmd *cobra.Command, dataDir string) error {
+	jsonMode, _ := cmd.Flags().GetBool("json")
+	return checkStop(dataDir, func(stopped stopctl.Stop) error {
+		return StopError{Message: stopctl.Format(stopped), JSON: jsonMode}
+	})
+}
+
+func checkStop(dataDir string, refuse func(stopctl.Stop) error) error {
 	stopped, ok, err := stopctl.Check(dataDir)
 	if err != nil {
 		return err
@@ -92,7 +104,7 @@ func CheckStopAtDataDir(cmd *cobra.Command, dataDir string) error {
 	if !ok {
 		return nil
 	}
-	return refuseNewWork(cmd, stopped)
+	return refuse(stopped)
 }
 
 // lateStopSeam runs between the early admission check and the final one in

@@ -161,6 +161,57 @@ func TestProjectStoreOptInKeepsExistingSessions(t *testing.T) {
 	require.Empty(t, entries)
 }
 
+// Fails if defaultDataDirForWorkspace asks for the user-folder store before it
+// looks at a store between the current folder and the repository root.
+func TestProjectStoreOptInKeepsNestedProjectSessions(t *testing.T) {
+	base := t.TempDir()
+	repo, root := filepath.Join(base, "repo"), filepath.Join(base, "project-data")
+	module := filepath.Join(repo, "module")
+	src := filepath.Join(module, "src")
+	for _, dir := range []string{src, root} {
+		require.NoError(t, os.MkdirAll(dir, 0o700))
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	git := platform.Command(ctx, "git", "init", repo)
+	out, err := git.CombinedOutput()
+	require.NoError(t, err, string(out))
+	env := map[string]string{
+		"RUSH_GLOBAL_DATA":      filepath.Join(base, "global-data"),
+		"RUSH_GLOBAL_CONFIG":    filepath.Join(base, "global-config"),
+		"RUSH_PROJECT_DATA_DIR": root,
+	}
+	locks := func(dir string) {
+		t.Helper()
+		_, stderr, err := runCLIProcess(t, dir, cliE2EDispatch, []string{"sessions", "locks"}, env)
+		require.NoError(t, err, stderr)
+	}
+	pointer := filepath.Join(repo, ".rush", "project-store.json")
+	locks(module)
+	require.FileExists(t, filepath.Join(module, ".rush", "rush_store_v1.db"))
+
+	env["RUSH_PROJECT_STORE"] = "1"
+	locks(src)
+	require.NoFileExists(t, pointer)
+	require.NoDirExists(t, filepath.Join(src, ".rush"))
+
+	// The root's own user-folder store does not take the module over either.
+	locks(repo)
+	store, ok := readPointer(pointer)
+	require.True(t, ok)
+	for _, side := range []string{"", "-wal", "-shm"} {
+		if err := os.Remove(filepath.Join(store, "rush_store_v1.db") + side); !os.IsNotExist(err) {
+			require.NoError(t, err)
+		}
+	}
+	for _, optIn := range []string{"1", ""} {
+		env["RUSH_PROJECT_STORE"] = optIn
+		locks(module)
+		locks(src)
+	}
+	require.NoFileExists(t, filepath.Join(store, "rush_store_v1.db"))
+}
+
 func readPointer(path string) (string, bool) {
 	data, err := os.ReadFile(path)
 	return strings.TrimSpace(string(data)), err == nil

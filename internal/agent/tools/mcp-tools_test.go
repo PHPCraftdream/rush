@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -115,6 +116,33 @@ func TestMCPToolInfoInlinesSchemaRefs(t *testing.T) {
 	original, err := json.Marshal(schema["properties"])
 	require.NoError(t, err)
 	require.Contains(t, string(original), "#/$defs/User", "the server schema must not be changed")
+}
+
+// Fails if refInliner.target walks objects only: "copy" is then an object.
+func TestMCPToolInfoFollowsARefIntoAList(t *testing.T) {
+	schema := map[string]any{"properties": map[string]any{
+		"source": map[string]any{"anyOf": []any{map[string]any{"type": "string"}, map[string]any{"type": "integer"}}},
+		"copy":   map[string]any{"$ref": "#/properties/source/anyOf/0"},
+		"beyond": map[string]any{"$ref": "#/properties/source/anyOf/2"},
+	}}
+	info := (&Tool{mcpName: "refs", tool: &mcp.Tool{Name: "call", InputSchema: schema}}).Info()
+	require.Equal(t, map[string]any{"type": "string"}, info.Parameters["copy"])
+	require.Equal(t, map[string]any{"type": "object"}, info.Parameters["beyond"])
+}
+
+// Fails if refInliner.named ranges over the map: another property then runs out of
+// the budget each time, and the provider's prompt cache is lost.
+func TestMCPToolInfoIsStableOverTheRefBudget(t *testing.T) {
+	props := map[string]any{"base": map[string]any{"type": "string"}}
+	for i := range maxInlinedRefs + 20 {
+		props[fmt.Sprintf("p%04d", i)] = map[string]any{"$ref": "#/properties/base"}
+	}
+	tool := &Tool{mcpName: "refs", tool: &mcp.Tool{Name: "call", InputSchema: map[string]any{"properties": props}}}
+	first := tool.Info().Parameters
+	require.Equal(t, map[string]any{"type": "object"}, first[fmt.Sprintf("p%04d", maxInlinedRefs+19)])
+	for range 5 {
+		require.Equal(t, first, tool.Info().Parameters)
+	}
 }
 
 // Only the built-in gateway command earns the exemption, whatever the server

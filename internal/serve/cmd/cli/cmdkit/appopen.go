@@ -321,6 +321,10 @@ func ResolveCwd(cmd *cobra.Command) (string, error) {
 		if err := os.Chdir(abs); err != nil {
 			return "", fmt.Errorf("failed to change directory: %v", err)
 		}
+		// A command may resolve its flags again, and is in the new cwd then.
+		if err := cmd.Flags().Set("cwd", abs); err != nil {
+			return "", fmt.Errorf("failed to record directory: %v", err)
+		}
 		return abs, nil
 	}
 	cwd, err := os.Getwd()
