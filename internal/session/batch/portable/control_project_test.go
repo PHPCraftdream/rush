@@ -164,6 +164,7 @@ func TestProjectStoppedRootSettlesRoot(t *testing.T) {
 	receipt, err := ProjectStoppedRoot(ctx, conn, stopReq("root1", "p1"))
 	require.NoError(t, err)
 	require.False(t, receipt.Replayed)
+	stored.RootEnded = true
 	require.Equal(t, stored, receipt) // Same request id, answer code, sequence, answered-at.
 	require.Equal(t, "accepted", receipt.AnswerCode)
 	require.Equal(t, int64(7), receipt.AnswerSequence)
@@ -563,6 +564,7 @@ func TestProjectStoppedRootRealProcess(t *testing.T) {
 	receipt, err := ProjectStoppedRoot(ctx, conn, stopReq("root1", "p9"))
 	require.NoError(t, err)
 	require.False(t, receipt.Replayed)
+	stored.RootEnded = true
 	require.Equal(t, stored, receipt)
 	require.Equal(t, "accepted", receipt.AnswerCode)
 	require.Equal(t, int64(7), receipt.AnswerSequence)
