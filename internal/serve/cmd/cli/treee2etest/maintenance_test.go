@@ -458,3 +458,39 @@ func (f *fixture) indexedTree(t *testing.T, root string) string {
 	require.NoError(t, err)
 	return treeID
 }
+
+// Purging all projects counts first, then deletes in each what "sessions purge"
+// would. Fails if storesWithOldSessions reads one store only, purgeRun deletes
+// without --yes, or purgeOne leaves out the project's own --cwd or --data-dir.
+func TestProjectsPurgeCleansEveryProject(t *testing.T) {
+	first := newFixture(t)
+	second := *first
+	second.cwd = filepath.Join(filepath.Dir(first.cwd), "second")
+	second.data = filepath.Join(second.cwd, ".rush")
+	require.NoError(t, os.MkdirAll(second.cwd, 0o700))
+	config, err := os.ReadFile(filepath.Join(first.cwd, "rush.json"))
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(second.cwd, "rush.json"), config, 0o600))
+	for _, f := range []*fixture{first, &second} {
+		for _, id := range []string{"old", "busy", "fresh"} {
+			f.run(t, id, "SOME-TEXT")
+		}
+		f.rush(t, "sessions", "inject", "busy", "-m", "PENDING-TEXT")
+		for _, id := range []string{"old", "busy"} {
+			f.ageTree(t, id, `UPDATE sessions SET created_at = created_at - 7200`)
+		}
+	}
+	outside := *first
+	outside.cwd = t.TempDir()
+
+	preview := outside.rush(t, "projects", "purge", "1h")
+	require.Contains(t, preview, "4 session(s) older than 1h in 2 project(s)")
+	require.Len(t, first.treeDatabases(t), 3)
+	require.Len(t, second.treeDatabases(t), 3)
+
+	outside.rush(t, "projects", "purge", "1h", "--yes")
+	for _, f := range []*fixture{first, &second} {
+		f.requireUnregistered(t, "old")
+		require.Len(t, f.treeDatabases(t), 2)
+	}
+}

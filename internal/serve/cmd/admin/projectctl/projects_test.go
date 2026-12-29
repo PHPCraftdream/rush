@@ -1,0 +1,285 @@
+package projectctl
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/PHPCraftdream/rush/internal/app/projects"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sesskit"
+	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/stretchr/testify/require"
+)
+
+func projectEnv(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("RUSH_GLOBAL_DIR", "")
+	t.Setenv("RUSH_GLOBAL_DATA", dir)
+	t.Setenv("RUSH_GLOBAL_CONFIG", dir)
+}
+
+func captureCommand(t *testing.T, args ...string) string {
+	t.Helper()
+	read, write, err := os.Pipe()
+	require.NoError(t, err)
+	old := os.Stdout
+	os.Stdout = write
+	cmd := NewProjectsCmd()
+	cmd.SetArgs(append([]string{}, args...))
+	runErr := cmd.Execute()
+	os.Stdout = old
+	require.NoError(t, write.Close())
+	out, readErr := io.ReadAll(read)
+	require.NoError(t, readErr)
+	require.NoError(t, read.Close())
+	require.NoError(t, runErr)
+	return string(out)
+}
+
+// TestProjectsEmpty breaks if the footer appears with nothing hidden.
+func TestProjectsEmpty(t *testing.T) {
+	projectEnv(t)
+	out := captureCommand(t)
+	require.Equal(t, "No projects tracked yet.\n", out)
+}
+
+// TestProjectsJSON breaks if JSON drops missing projects or their exists flags.
+func TestProjectsJSON(t *testing.T) {
+	projectEnv(t)
+	root := t.TempDir()
+	live := filepath.Join(root, "live")
+	require.NoError(t, os.Mkdir(live, 0o700))
+	require.NoError(t, projects.Register(filepath.Join(root, "one"), live))
+	require.NoError(t, projects.Register(filepath.Join(root, "two"), filepath.Join(root, "gone")))
+	for _, args := range [][]string{{"ls", "--json"}, {"--json"}} {
+		var got struct {
+			Projects []struct {
+				Path   string `json:"path"`
+				Exists bool   `json:"exists"`
+			} `json:"projects"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(captureCommand(t, args...)), &got))
+		require.Len(t, got.Projects, 2)
+		seen := map[string]bool{}
+		for _, row := range got.Projects {
+			seen[row.Path] = row.Exists
+		}
+		require.True(t, seen[filepath.Join(root, "one")])
+		require.False(t, seen[filepath.Join(root, "two")])
+	}
+}
+
+// TestProjectsListDefaultAndHiddenAllJSON breaks if default/all listing or JSON visibility changes.
+func TestProjectsListDefaultAndHiddenAllJSON(t *testing.T) {
+	projectEnv(t)
+	root := t.TempDir()
+	live, missing := filepath.Join(root, "store"), filepath.Join(root, "missing")
+	require.NoError(t, os.Mkdir(live, 0o700))
+	require.NoError(t, projects.Register(filepath.Join(root, "live"), live))
+	require.NoError(t, projects.Register(filepath.Join(root, "gone"), missing))
+	out := captureCommand(t, "ls")
+	require.Contains(t, out, filepath.Join(root, "live"))
+	require.NotContains(t, out, filepath.Join(root, "gone"))
+	require.Contains(t, out, "1 project(s) hidden")
+	all := captureCommand(t, "ls", "--all")
+	require.Contains(t, all, filepath.Join(root, "gone"))
+	require.NotContains(t, all, "project(s) hidden")
+	for _, args := range [][]string{{"ls", "--all", "--json"}, {"--json"}} {
+		var got struct {
+			Projects []struct {
+				Path   string `json:"path"`
+				Exists bool   `json:"exists"`
+			} `json:"projects"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(captureCommand(t, args...)), &got))
+		require.Len(t, got.Projects, 2)
+		found := false
+		for _, row := range got.Projects {
+			if row.Path == filepath.Join(root, "gone") && !row.Exists {
+				found = true
+			}
+		}
+		require.True(t, found)
+	}
+}
+
+// TestProjectsDURealTreeStores breaks if store files, sidecars, nested roots, limits, or shared totals are miscounted.
+func TestProjectsDURealTreeStores(t *testing.T) {
+	projectEnv(t)
+	data := filepath.Join(t.TempDir(), "shared")
+	require.NoError(t, os.MkdirAll(data, 0o700))
+	conn, err := db.Connect(context.Background(), data)
+	require.NoError(t, err)
+	require.NoError(t, db.ReleaseConn(conn))
+	_ = db.Release(data)
+	baseline := int64(0)
+	for _, name := range []string{"rush_store_v1.db", "rush_store_v1.db-wal", "rush_store_v1.db-shm"} {
+		info, statErr := os.Stat(filepath.Join(data, name))
+		if statErr == nil {
+			baseline += info.Size()
+		} else if !os.IsNotExist(statErr) {
+			require.NoError(t, statErr)
+		}
+	}
+	for _, name := range []string{"tree.db", "tree.db-wal", "tree.db-shm", "tree_registry.db", "tree_registry.db-wal", "tree_registry.db-shm"} {
+		path := filepath.Join(data, "trees", "TreeA", name)
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+		require.NoError(t, os.WriteFile(path, []byte("12345"), 0o600))
+	}
+	root := t.TempDir()
+	require.NoError(t, projects.Register(filepath.Join(root, "one"), data))
+	require.NoError(t, projects.Register(filepath.Join(root, "two"), data))
+	nested := filepath.Join(data, "nested-project")
+	require.NoError(t, os.MkdirAll(nested, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(nested, "nested.bin"), []byte("nested"), 0o600))
+	require.NoError(t, projects.Register(filepath.Join(root, "nested"), nested))
+	logs := filepath.Join(data, "logs", "nested", "entry.log")
+	require.NoError(t, os.MkdirAll(filepath.Dir(logs), 0o700))
+	require.NoError(t, os.WriteFile(logs, []byte("1234567"), 0o600))
+	if runtime.GOOS != "windows" {
+		outside := filepath.Join(t.TempDir(), "outside")
+		require.NoError(t, os.Mkdir(outside, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(outside, "ignored"), []byte("x"), 0o600))
+		require.NoError(t, os.Symlink(outside, filepath.Join(data, "linked")))
+	}
+	var limited duReport
+	require.NoError(t, json.Unmarshal([]byte(captureCommand(t, "du", "--json", "--limit", "1")), &limited))
+	require.Len(t, limited.Rows, 1)
+	require.Equal(t, baseline+43, limited.Total)
+	require.Equal(t, baseline+30, limited.Rows[0].Sessions)
+	require.Equal(t, int64(7), limited.Rows[0].Logs)
+	require.Equal(t, 1, limited.Rows[0].Trees)
+	require.Equal(t, 2, limited.Rows[0].Shared)
+	var unlimited duReport
+	require.NoError(t, json.Unmarshal([]byte(captureCommand(t, "du", "--json")), &unlimited))
+	require.Len(t, unlimited.Rows, 2)
+	require.Equal(t, int64(6), unlimited.Rows[1].Rest)
+	require.Equal(t, baseline+43, unlimited.Total)
+	text := captureCommand(t, "du")
+	lines := strings.Split(strings.TrimSpace(text), "\n")
+	require.Len(t, lines, 4, text)
+	require.Equal(t, []string{"SIZE", "SESSIONS", "LOGS", "OTHER", "TREES", "LAST", "USED", "PROJECT"}, strings.Fields(lines[0]))
+	require.Contains(t, lines[1], sesskit.HumanBytes(baseline+37))
+	require.Contains(t, lines[1], "(+1 sharing the directory)")
+	require.Contains(t, lines[3], "total of 2 data directories")
+}
+
+// Breaks if measure walks the registered directory itself: a link or junction is
+// not entered, and the whole store counts as empty.
+func TestProjectsDUFollowsALinkedDataDirectory(t *testing.T) {
+	projectEnv(t)
+	root := t.TempDir()
+	target, link := filepath.Join(root, "target"), filepath.Join(root, "link")
+	require.NoError(t, os.MkdirAll(filepath.Join(target, "logs"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(target, "logs", "rush.log"), []byte("1234567"), 0o600))
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("no symbolic links here: %v", err)
+	}
+	require.NoError(t, projects.Register(filepath.Join(root, "project"), link))
+	var got duReport
+	require.NoError(t, json.Unmarshal([]byte(captureCommand(t, "du", "--json")), &got))
+	require.Len(t, got.Rows, 1)
+	require.Equal(t, int64(7), got.Total)
+}
+
+// TestProjectsTreeIDsCaseSensitive breaks if command output merges distinct POSIX tree IDs.
+func TestProjectsTreeIDsCaseSensitive(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("case-insensitive filesystem")
+	}
+	projectEnv(t)
+	root, data := t.TempDir(), t.TempDir()
+	for _, id := range []string{"Tree", "tree"} {
+		path := filepath.Join(data, "trees", id, "tree.db")
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+		require.NoError(t, os.WriteFile(path, []byte("x"), 0o600))
+	}
+	require.NoError(t, projects.Register(filepath.Join(root, "project"), data))
+	var got duReport
+	require.NoError(t, json.Unmarshal([]byte(captureCommand(t, "du", "--json")), &got))
+	require.Len(t, got.Rows, 1)
+	require.Equal(t, 2, got.Rows[0].Trees)
+}
+
+// TestProjectsDUUnreadable breaks if unreadable roots omit their permission note.
+func TestProjectsDUUnreadable(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("permission behavior differs on Windows")
+	}
+	projectEnv(t)
+	root := t.TempDir()
+	data := filepath.Join(root, "locked")
+	require.NoError(t, os.Mkdir(data, 0o700))
+	require.NoError(t, os.Chmod(data, 0))
+	if _, err := os.ReadDir(data); err == nil {
+		_ = os.Chmod(data, 0o700)
+		t.Skip("filesystem permits reading chmod-000 directory")
+	}
+	t.Cleanup(func() { _ = os.Chmod(data, 0o700) })
+	require.NoError(t, projects.Register(filepath.Join(root, "project"), data))
+	var got duReport
+	require.NoError(t, json.Unmarshal([]byte(captureCommand(t, "du", "--json")), &got))
+	require.Len(t, got.Rows, 1)
+	require.NotEmpty(t, got.Rows[0].Note)
+}
+
+// TestProjectsPrunePreviewAndYes breaks if preview mutates registrations or prune removes a newly registered live project.
+func TestProjectsPrunePreviewAndYes(t *testing.T) {
+	projectEnv(t)
+	root := t.TempDir()
+	gone := filepath.Join(root, "gone")
+	require.NoError(t, projects.Register(gone, filepath.Join(root, "absent")))
+	out := captureCommand(t, "prune")
+	require.Contains(t, out, "would remove\t"+gone)
+	require.Contains(t, out, "would remove 1 of 1 registrations")
+	rows, err := projects.List()
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	kept, data := filepath.Join(root, "new-live"), filepath.Join(root, "new-data")
+	require.NoError(t, os.Mkdir(data, 0o700))
+	require.NoError(t, projects.Register(kept, data))
+	keptMissingData := filepath.Join(root, "new-missing-data")
+	require.NoError(t, os.Mkdir(keptMissingData, 0o700))
+	require.NoError(t, projects.Register(keptMissingData, filepath.Join(root, "missing-data")))
+	captureCommand(t, "prune", "--yes")
+	rows, err = projects.List()
+	require.NoError(t, err)
+	var keptPaths []string
+	for _, row := range rows {
+		keptPaths = append(keptPaths, row.Path)
+	}
+	require.ElementsMatch(t, []string{kept, keptMissingData}, keptPaths)
+}
+
+// TestProjectsPruneUnreachableVolumeKeepsRegistration breaks if pruning drops registrations on unavailable Windows drives.
+func TestProjectsPruneUnreachableVolumeKeepsRegistration(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows volume semantics")
+	}
+	projectEnv(t)
+	var path string
+	for letter := 'Z'; letter >= 'D'; letter-- {
+		candidate := fmt.Sprintf("%c:\\", letter)
+		if _, err := os.Stat(candidate); os.IsNotExist(err) {
+			path = filepath.Join(candidate, "not-present")
+			break
+		}
+	}
+	if path == "" {
+		t.Skip("no unused drive letter")
+	}
+	project := filepath.Join(t.TempDir(), "project")
+	require.NoError(t, projects.Register(project, path))
+	captureCommand(t, "prune", "--yes")
+	rows, err := projects.List()
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.True(t, strings.Contains(rows[0].DataDir, path))
+}
