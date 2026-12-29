@@ -27,6 +27,7 @@ All of these run in pre-push (fast and full) and in the `checks` job; the layer 
 - `check_file_size.sh`: no hand-written file over 1000 lines; ratchet mirrored with `.golangci.yml`.
 - `check_file_size_900.sh`: blocking ratchet freezing the 901-1000 band — files over 900 lines must be in `.githooks/file_size_900_allowlist.txt` and may only shrink.
 - `check_pkg_names.sh`: unique package names across the repository; ratchet allowlist.
+- `check_private_paths.sh`: no home folder of a real person and no development folder in a drive root; names used in examples are listed in the script.
 - `check_layers.sh`: import direction kit < store < session < config < agent < app < serve via `go list`; production exceptions in `.githooks/layer_exceptions.txt`, per-test-file ratchet in `.githooks/layer_test_exceptions.txt`; internal/app/itest and paths outside internal/ exempt; a stale exception fails the guard.
 
 ## Windows shard coverage

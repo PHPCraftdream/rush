@@ -193,6 +193,12 @@ jobs:
       - name: self-test package-name guard
         if: runner.os == 'Linux'
         run: bash .githooks/check_pkg_names_selftest.sh
+      - name: no folders of a real machine in tracked files
+        if: runner.os == 'Linux'
+        run: bash .githooks/check_private_paths.sh
+      - name: self-test private-paths guard
+        if: runner.os == 'Linux'
+        run: bash .githooks/check_private_paths_selftest.sh
       - name: no code directory over 21 files including tests (ratchet allowlist)
         if: runner.os == 'Linux'
         run: bash .githooks/check_dir_files.sh
@@ -273,7 +279,7 @@ jobs:
       # driver branch is compiled on no runner otherwise.
       - name: setup Node for shortcode check
         if: runner.os == 'Linux' && needs.plan.outputs.heavy_allowed == 'true'
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
       - name: Check model shortcode drift (advisory)
@@ -387,7 +393,7 @@ jobs:
         with: {persist-credentials: false}
       - name: Enable pnpm via corepack
         run: corepack enable
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
       - name: Install dependencies
@@ -417,7 +423,7 @@ jobs:
         with: {persist-credentials: false}
       - name: Enable pnpm via corepack
         run: corepack enable
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
       - name: Install dependencies

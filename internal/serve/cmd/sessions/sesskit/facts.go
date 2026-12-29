@@ -331,8 +331,10 @@ func SessionTrees(a *app.App) *treestore.Store {
 	return nil
 }
 
-// ReclaimBatchLiveSessions is the shared store-wide reclaim gate. Any held,
-// unknown, or delivery-debt-bearing batch state fails closed.
+// ReclaimBatchLiveSessions is the shared store-wide reclaim gate. Held or unknown
+// batch state fails closed. Delivery debt does not count: a reclaim deletes no
+// rows, and a process that could deliver it holds a host lock, which the callers
+// check on their own.
 func ReclaimBatchLiveSessions(ctx context.Context, a *app.App, dataDir string) ([]string, error) {
 	if a == nil || a.Sessions == nil {
 		return nil, fmt.Errorf("batch gate: session store unavailable")
@@ -345,12 +347,12 @@ func ReclaimBatchLiveSessions(ctx context.Context, a *app.App, dataDir string) (
 	for _, s := range sessions {
 		ids = append(ids, s.ID)
 	}
-	// Reclaim deletes data: every tree is read.
+	// Calm summaries are not enough here: every tree is read.
 	facts := batchRuntimeFacts(ctx, a, dataDir, ids, false)
 	var offenders []string
 	for _, s := range sessions {
 		f := facts[s.ID]
-		if f.Live || f.Unknown || f.GuardDebt {
+		if f.Live || f.Unknown {
 			offenders = append(offenders, s.ID)
 		}
 	}

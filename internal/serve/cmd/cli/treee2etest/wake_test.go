@@ -151,3 +151,57 @@ func TestSupervisionCheckInReachesTreeSession(t *testing.T) {
 	})
 	f.requireNothingShared(t)
 }
+
+// Fails without HasDriver in purgeRetention: the killed run's driver marker stays
+// and counts as unfinished work.
+func TestPurgeDeletesASessionOfAKilledRun(t *testing.T) {
+	f := newFixture(t)
+	f.killWithWake(t, 3600)
+	f.ageTree(t, "moved", `DELETE FROM wake_schedules`)
+	f.ageTree(t, "moved", `UPDATE sessions SET created_at = created_at - 172800`)
+	f.inTree(t, "moved", func(count func(string) int) {
+		require.Equal(t, 1, count(`SELECT COUNT(*) FROM session_drivers`))
+	})
+
+	f.rush(t, "sessions", "purge", "1h", "--yes")
+
+	f.requireUnregistered(t, "moved")
+}
+
+// strandWake leaves session "moved" with a wake two days overdue, and without a
+// checkout.
+func (f *fixture) strandWake(t *testing.T) {
+	t.Helper()
+	f.killWithWake(t, 3600)
+	f.ageTree(t, "moved", `UPDATE wake_schedules SET next_run_at = next_run_at - 172800`)
+	f.ageTree(t, "moved", `UPDATE sessions SET created_at = created_at - 172800, workspace_root = workspace_root || '-removed'`)
+}
+
+// The startup maintenance of purge itself retires the wake, so a preview lists the
+// session too. Fails without retireStrandedWakes in BatchMaintenancePass.
+func TestPurgeDeletesASessionWithAStrandedWake(t *testing.T) {
+	f := newFixture(t)
+	f.strandWake(t)
+	_, preview := f.output(t, "sessions", "purge", "1h", "--dry-run")
+	require.Contains(t, preview, "would delete 1 session(s)")
+	f.inTree(t, "moved", func(count func(string) int) {
+		require.Equal(t, 1, count(`SELECT COUNT(*) FROM sessions`), "a dry run deletes nothing")
+	})
+
+	f.rush(t, "sessions", "purge", "1h", "--yes")
+
+	f.requireUnregistered(t, "moved")
+}
+
+// Fails without retireStrandedWakes in BatchMaintenancePass.
+func TestMaintenanceRetiresAStrandedWake(t *testing.T) {
+	f := newFixture(t)
+	f.strandWake(t)
+
+	f.run(t, "other", "OTHER-TEXT")
+
+	f.inTree(t, "moved", func(count func(string) int) {
+		require.Zero(t, count(activeWakes))
+	})
+	require.Empty(t, f.wakePointers(t))
+}
