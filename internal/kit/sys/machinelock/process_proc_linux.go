@@ -3,12 +3,10 @@
 package machinelock
 
 import (
-	"context"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
-
-	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 )
 
 // procRoot is the procfs mount point; tests inject a fixture root here.
@@ -16,6 +14,7 @@ var procRoot = "/proc"
 
 // procStat holds utime+stime ticks from /proc/<pid>/stat.
 type procStat struct {
+	ppid  int
 	utime uint64
 	stime uint64
 }
@@ -53,6 +52,10 @@ func parseProcStat(s string) (procStat, error) {
 	if len(fields) < 13 {
 		return procStat{}, strconv.ErrSyntax
 	}
+	ppid, err := strconv.Atoi(fields[1])
+	if err != nil {
+		return procStat{}, err
+	}
 	utime, err := strconv.ParseUint(fields[11], 10, 64)
 	if err != nil {
 		return procStat{}, err
@@ -61,7 +64,7 @@ func parseProcStat(s string) (procStat, error) {
 	if err != nil {
 		return procStat{}, err
 	}
-	return procStat{utime: utime, stime: stime}, nil
+	return procStat{ppid: ppid, utime: utime, stime: stime}, nil
 }
 
 // readProcIO parses read_bytes and write_bytes from /proc/<pid>/io. Some
@@ -116,44 +119,87 @@ func procTreeCounter(root string, pids []int) uint64 {
 }
 
 // processProgressSample is the production lock-progress sampler on Linux:
-// descendant discovery from a live ps "pid=,ppid=" listing plus split
-// procfs counters for the selected pids.
+// descendant discovery and split counters both come directly from procfs.
 func processProgressSample(pid int) (progressSample, bool) {
 	if !processAlive(pid) {
 		return progressSample{}, false
 	}
-	out, err := platform.Command(context.Background(), "ps", "-eo", "pid=,ppid=").Output()
-	if err != nil {
-		return progressSample{}, false
-	}
-	return treeProgressSampleFrom(procRoot, pid, out)
+	return procTreeProgressSample(procRoot, pid)
 }
 
-// treeCounter is the Linux lock-progress counter: CPU ticks plus procfs
-// read_bytes+write_bytes. Those io values are block-device bytes only
-// (socket traffic is not seen) and the combined total may decrease when a
-// process exits; the idle tracker only counts classified progress (io and
-// user CPU), never kernel-only CPU growth.
+func procTreeStats(root string, pid int) (map[int]procStat, bool) {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil, false
+	}
+	stats := make(map[int]procStat, len(entries))
+	for _, entry := range entries {
+		processID, err := strconv.Atoi(entry.Name())
+		if err != nil || !entry.IsDir() {
+			continue
+		}
+		st, err := readProcStat(root, processID)
+		if err == nil {
+			stats[processID] = st
+		}
+	}
+	if _, ok := stats[pid]; !ok {
+		return nil, false
+	}
+	return stats, true
+}
+
+func procTreePIDs(pid int, stats map[int]procStat) []int {
+	selected := map[int]bool{pid: true}
+	for changed := true; changed; {
+		changed = false
+		for processID, st := range stats {
+			if selected[st.ppid] && !selected[processID] {
+				selected[processID] = true
+				changed = true
+			}
+		}
+	}
+	pids := make([]int, 0, len(selected))
+	for processID := range selected {
+		if _, ok := stats[processID]; ok {
+			pids = append(pids, processID)
+		}
+	}
+	sort.Ints(pids)
+	return pids
+}
+
+func procTreeProgressSample(root string, pid int) (progressSample, bool) {
+	stats, ok := procTreeStats(root, pid)
+	if !ok {
+		return progressSample{}, false
+	}
+	pids := procTreePIDs(pid, stats)
+	var sample progressSample
+	for _, processID := range pids {
+		st := stats[processID]
+		sample.userCPU += st.utime
+		sample.kernelCPU += st.stime
+		if io, err := readProcIO(root, processID); err == nil {
+			sample.io += io.readBytes + io.writeBytes
+		}
+	}
+	sample.childKey = treeChildKey(pids)
+	sample.childPIDs = pids
+	return sample, true
+}
+
 func treeCounter(pid int) uint64 { value, _, _ := treeCounterSample(pid); return value }
 
-// treeCounterSample is the production lock-progress entry: descendant
-// discovery from a live ps "pid=,ppid=" listing plus procfs counter
-// summation for the selected pids.
 func treeCounterSample(pid int) (uint64, []int, bool) {
 	if !processAlive(pid) {
 		return 0, nil, false
 	}
-	out, err := platform.Command(context.Background(), "ps", "-eo", "pid=,ppid=").Output()
-	if err != nil {
-		return 0, nil, false
-	}
-	return treeCounterSampleFrom(procRoot, pid, out)
+	sample, ok := procTreeProgressSample(procRoot, pid)
+	return sample.userCPU + sample.kernelCPU + sample.io, sample.childPIDs, ok
 }
 
-// treeCounterSampleFrom is the production lock-progress variant over an
-// injectable proc root: descendant selection from the ps "pid ppid" bytes
-// followed by proc counter summation for the selected pids. Tests exercise
-// this exact function, not the live I/O wrapper.
 func treeCounterSampleFrom(root string, pid int, psOutput []byte) (uint64, []int, bool) {
 	sample, ok := treeProgressSampleFrom(root, pid, psOutput)
 	return sample.userCPU + sample.kernelCPU + sample.io, sample.childPIDs, ok
