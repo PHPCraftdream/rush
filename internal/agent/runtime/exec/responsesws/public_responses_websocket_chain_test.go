@@ -100,6 +100,21 @@ func publicChainFrame(t *testing.T, ctx context.Context, frames <-chan []byte) m
 }
 
 func TestPublicResponsesBridgeRejectedChainIsRecoveredOnceAndOnlyBeforeOutput(t *testing.T) {
+	// Breaking edit: drop !PolicyRefusalEvent from the chain recovery.
+	t.Run("a policy refusal is not repeated", func(t *testing.T) {
+		client, ctx, frames, httpFallbacks := publicChainBridge(t, func(n int) []string {
+			if n == 2 {
+				return []string{`{"type":"error","error":{"code":"previous_response_not_found","message":"Request blocked."}}`}
+			}
+			return []string{publicChainDone}
+		})
+		require.NoError(t, publicChainExchange(t, ctx, client, publicChainFirst))
+		require.ErrorContains(t, publicChainExchange(t, ctx, client, publicChainSecond), "Request blocked.")
+		publicChainFrame(t, ctx, frames)
+		publicChainFrame(t, ctx, frames)
+		require.Empty(t, frames, "the refused request was sent again")
+		require.Zero(t, httpFallbacks.Load())
+	})
 	t.Run("recovered before output", func(t *testing.T) {
 		client, ctx, frames, httpFallbacks := publicChainBridge(t, func(n int) []string {
 			if n == 2 {

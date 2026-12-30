@@ -218,6 +218,31 @@ func TestResponsesWSFailedWriteIsAmbiguousAndNeverReplayable(t *testing.T) {
 	require.True(t, wire.closed)
 }
 
+// Breaking edit: remove the reasonless transport hint from ResponsesWSError.Error.
+func TestResponsesWSBrokenSocketErrorPointsToRushLog(t *testing.T) {
+	server := responsesWSTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		conn := responsesWSUpgrade(t, w, r)
+		if conn == nil {
+			return
+		}
+		defer conn.Close()
+		if _, _, err := conn.ReadMessage(); err != nil {
+			return
+		}
+		_ = conn.UnderlyingConn().Close()
+	})
+	conn, err := DialResponsesWebSocket(context.Background(), responsesWSTestOptions(server.URL))
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, conn.BeginExchange())
+	require.NoError(t, conn.SendRaw(context.Background(), []byte("request")))
+	_, err = conn.ReceiveRaw(context.Background())
+	var receiveErr *ResponsesWSError
+	require.ErrorAs(t, err, &receiveErr)
+	require.Contains(t, err.Error(), "responses websocket: receive failed (possibly_sent)")
+	require.Contains(t, err.Error(), "; see Rush log for details")
+}
+
 func TestResponsesWSMidstreamDisconnectIsNoReplay(t *testing.T) {
 	ready := make(chan struct{})
 	server := responsesWSTestServer(t, func(w http.ResponseWriter, r *http.Request) {

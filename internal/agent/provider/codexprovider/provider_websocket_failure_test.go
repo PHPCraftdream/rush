@@ -2,6 +2,7 @@ package codexprovider
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -238,6 +239,82 @@ func TestCodexWebSocketPreOutputProviderFailureIsVisibleButNotReplayable(t *test
 			require.Zero(t, peer.httpRequests.Load())
 		})
 	}
+}
+
+// Breaking edit: drop the policyRefusal branch of codexStreamFailure.
+func TestCodexWebSocketPolicyRefusalIsNeverRepeated(t *testing.T) {
+	for _, tc := range []struct{ name, prefix, failure, want string }{
+		{"blocked before output", "", `{"code":"invalid_request_error","message":"Request blocked."}`, "invalid_request_error: Request blocked."},
+		{"blocked with a retryable code", "", `{"code":"server_error","message":"Request blocked."}`, "server_error: Request blocked."},
+		{"cyber policy after reasoning", `{"type":"response.reasoning_summary_text.delta","delta":"reason"}`, `{"code":"cyber_policy","message":"not allowed"}`, "cyber_policy: not allowed"},
+		{"cyber policy after text", `{"type":"response.output_text.delta","delta":"partial"}`, `{"type":"cyber_policy","message":"not allowed"}`, "cyber_policy: not allowed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events := []string{`{"type":"response.failed","response":{"error":` + tc.failure + `}}`}
+			if tc.prefix != "" {
+				events = append([]string{tc.prefix}, events...)
+			}
+			server, peer := newWSFailurePeer(t, func(int) []string { return events })
+			err := wsFailureRetry(wsFailureContext(t), websocketCodexModel(t, server, newTestSource()), wsFailureCall())
+			requireNoReplayWithoutMarker(t, err)
+			var providerErr *fantasy.ProviderError
+			require.ErrorAs(t, err, &providerErr)
+			require.Equal(t, policyRefusalTitle, providerErr.Title)
+			require.Contains(t, providerErr.Message, tc.want)
+			require.Contains(t, providerErr.Message, "unchanged is your decision")
+			require.False(t, providerErr.IsRetryable())
+			require.EqualValues(t, 1, peer.requests.Load())
+			require.Zero(t, peer.httpRequests.Load())
+		})
+	}
+}
+
+// Breaking edit: return codexFailureMessage from streamMessage without RedactText.
+func TestCodexStreamFailureMessageIsOneBoundedLineWithoutCredentials(t *testing.T) {
+	for _, tc := range []struct{ message, want string }{
+		{"bad", "invalid_prompt: bad"},
+		{"key sk-abcdef123 is\nwrong", "invalid_prompt: key [REDACTED] is wrong"},
+		{"sent Bearer abc.def to us", "invalid_prompt: sent Bearer [REDACTED] to us"},
+	} {
+		raw, err := json.Marshal(map[string]any{"type": "error", "error": map[string]string{"code": "invalid_prompt", "message": tc.message}})
+		require.NoError(t, err)
+		var providerErr *fantasy.ProviderError
+		require.ErrorAs(t, codexStreamFailure(raw), &providerErr)
+		require.Equal(t, tc.want, providerErr.Message)
+		require.JSONEq(t, string(raw), string(providerErr.ResponseBody), "limits are classified from the raw event")
+	}
+	raw := []byte(`{"type":"error","error":{"code":"server_error","message":"` + strings.Repeat("x", 4*maxStreamFailureRunes) + `"}}`)
+	var providerErr *fantasy.ProviderError
+	require.ErrorAs(t, codexStreamFailure(raw), &providerErr)
+	require.Len(t, providerErr.Message, maxStreamFailureRunes)
+}
+
+// Breaking edit: require !acceptedOutput again before the provider error is shown.
+func TestCodexWebSocketFailureAfterReasoningNamesTheReason(t *testing.T) {
+	const reasoning = `{"type":"response.reasoning_summary_text.delta","delta":"reasoning"}`
+	for _, tc := range []struct{ name, failure, want string }{
+		{"response.failed", `{"type":"response.failed","response":{"error":{"code":"server_error","message":"internal failure"}}}`, "server_error: internal failure"},
+		{"error", `{"type":"error","error":{"code":"server_is_overloaded","message":"busy"}}`, "server_is_overloaded: busy"},
+		{"context", `{"type":"error","error":{"code":"context_length_exceeded","message":"too long"}}`, "context_length_exceeded: too long"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, peer := newWSFailurePeer(t, func(int) []string { return []string{reasoning, tc.failure} })
+			err := wsFailureRetry(wsFailureContext(t), websocketCodexModel(t, server, newTestSource()), wsFailureCall())
+			requireNoReplayWithoutMarker(t, err)
+			require.Contains(t, err.Error(), tc.want)
+			var providerErr *fantasy.ProviderError
+			require.ErrorAs(t, err, &providerErr)
+			require.False(t, providerErr.IsRetryable())
+			require.False(t, providerErr.IsContextTooLarge(), "accepted output must not be generated again")
+			require.EqualValues(t, 1, peer.requests.Load())
+			require.Zero(t, peer.httpRequests.Load())
+		})
+	}
+	t.Run("no reason", func(t *testing.T) {
+		server, _ := newWSFailurePeer(t, func(int) []string { return []string{reasoning, `{"type":"response.failed","response":{}}`} })
+		err := wsFailureRetry(wsFailureContext(t), websocketCodexModel(t, server, newTestSource()), wsFailureCall())
+		require.ErrorContains(t, err, "responses websocket: protocol failed (streaming); see Rush log for details")
+	})
 }
 
 // Revert-check: provider_failure.go webSocketStreamFailure: drop the refusal
