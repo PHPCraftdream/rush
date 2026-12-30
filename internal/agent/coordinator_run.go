@@ -628,9 +628,8 @@ func (c *coordinator) runInternal(ctx context.Context, sessionID string, prompt 
 				break
 			}
 			// A retry WILL happen: discard the incomplete attempt's streamed
-			// text/reasoning (keeping tool calls) so the blind resend cannot
-			// duplicate the partial work. Non-incomplete rows are untouched.
-			retrycls.DiscardIncompleteAttempt(ctx, c.messages, sessionID, attemptAssistantMsgID)
+			// text/reasoning only after the backoff completes and cancellation
+			// has been ruled out; a canceled retry preserves the partial row.
 			backoff := modelkit.StreamStallRetryBaseBackoff
 			for i := 1; i < attempt; i++ {
 				backoff = time.Duration(float64(backoff) * retrycls.StreamStallRetryBackoffMultiplier)
@@ -643,11 +642,19 @@ func (c *coordinator) runInternal(ctx context.Context, sessionID string, prompt 
 				"backoff", backoff.String(),
 				"continuation", isContinuation,
 			)
+			after := c.retryBackoffTimer
+			if after == nil {
+				after = time.After
+			}
 			select {
 			case <-ctx.Done():
 				return result, ctx.Err()
-			case <-time.After(backoff):
+			case <-after(backoff):
 			}
+			if err := ctx.Err(); err != nil {
+				return result, err
+			}
+			retrycls.DiscardIncompleteAttempt(ctx, c.messages, sessionID, attemptAssistantMsgID)
 			attempt++
 		}
 		// Fresh capture target for the next attempt (R3-1); sealed by resolve().

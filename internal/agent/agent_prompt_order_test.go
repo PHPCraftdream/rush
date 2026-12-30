@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/base64"
 	"strings"
 	"sync"
 	"testing"
@@ -17,6 +18,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/session"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
@@ -104,6 +106,141 @@ func TestPreparePrompt_UnansweredToolRoundIsLeftAlone(t *testing.T) {
 		fantasy.MessageRoleTool, // synthetic
 		fantasy.MessageRoleUser,
 	}, orderRoles(history))
+}
+
+// Add len(need) != 0 to the skip guard to break this test.
+func TestPreparePrompt_ReopenedPartialRoundKeepsRealResultsBeforeUsers(t *testing.T) {
+	env := testEnv(t)
+	model := &todoSnapshotModel{}
+	ctx := context.Background()
+	sess, err := env.sessions.Create(ctx, "partial tool round")
+	require.NoError(t, err)
+	require.NoError(t, env.sessions.Rename(ctx, sess.ID, "already titled"))
+
+	create := func(role message.MessageRole, parts ...message.ContentPart) {
+		t.Helper()
+		_, createErr := env.messages.Create(ctx, sess.ID, message.CreateMessageParams{Role: role, Parts: parts})
+		require.NoError(t, createErr)
+	}
+	// Breaking edit: scope call/result IDs to each adjacent assistant round.
+	create(message.Assistant,
+		message.TextContent{Text: "partial tools"},
+		orderToolCall("call_a"), orderToolCall("call_b"), orderToolCall("call_c"))
+	create(message.Tool,
+		message.ToolResult{ToolCallID: "call_a", Name: "bash", Data: base64.StdEncoding.EncodeToString([]byte("partial image")), MIMEType: "image/png"},
+		orderToolResult("call_h1")) // called only in a later round
+	create(message.User, message.TextContent{Text: "injected one"})
+	create(message.Tool, orderToolResult("call_b"))
+	create(message.User, message.TextContent{Text: "injected two"})
+	create(message.Assistant, message.TextContent{Text: "next assistant"},
+		orderToolCall("call_e"), orderToolCall("call_d"))
+	create(message.User, message.TextContent{Text: "injected three"})
+	create(message.Tool, orderToolResult("call_d"))
+	create(message.Assistant, message.TextContent{Text: "reused id"}, orderToolCall("call_c"))
+	create(message.Tool, orderToolResult("call_c"))
+	create(message.Assistant, message.TextContent{Text: "healthy parallel"}, orderToolCall("call_h1"), orderToolCall("call_h2"))
+	create(message.Tool,
+		message.ToolResult{ToolCallID: "call_h1", Name: "bash", Data: base64.StdEncoding.EncodeToString([]byte("parallel image")), MIMEType: "image/png"})
+	create(message.Tool, orderToolResult("call_h2"))
+
+	// Reload persisted history through a fresh connection before the provider call.
+	require.NoError(t, db.Release(env.dbDir))
+	conn, err := db.Connect(ctx, env.dbDir)
+	require.NoError(t, err)
+	q := db.New(conn)
+	env.conn = conn
+	env.sessions = coresession.NewService(q, conn)
+	env.messages = message.NewService(q)
+	stored, err := env.messages.List(ctx, sess.ID)
+	require.NoError(t, err)
+	require.Len(t, stored, 13, "the reopened store must retain the partial-round transcript")
+
+	sa := testSessionAgent(env, model, model, "prompt-order").(*sessionAgent)
+	sa.isSubAgent = true
+	smart := sa.smartModel.Get()
+	smart.ModelCfg.Provider = "openai"
+	smart.CatwalkCfg.SupportsImages = true
+	sa.smartModel.Set(smart)
+	_, err = sa.Run(ctx, SessionAgentCall{SessionID: sess.ID, Prompt: "resume", MaxOutputTokens: 100})
+	require.NoError(t, err)
+
+	prompts := model.prompts()
+	require.Len(t, prompts, 1, "the real provider request must be captured")
+	prompt := prompts[0]
+	var resultIDs []string
+	var resultTexts []string
+	resultPositions := make(map[string]int)
+	userPositions := make(map[string]int)
+	assistantPositions := make(map[string]int)
+	mediaPositions := make(map[string]int)
+	for i, msg := range prompt {
+		for _, part := range msg.Content {
+			if result, ok := fantasy.AsMessagePart[fantasy.ToolResultPart](part); ok {
+				resultIDs = append(resultIDs, result.ToolCallID)
+				resultPositions[result.ToolCallID] = i
+				if text, ok := fantasy.AsToolResultOutputType[fantasy.ToolResultOutputContentText](result.Output); ok {
+					resultTexts = append(resultTexts, text.Text)
+					continue
+				}
+				if failure, ok := fantasy.AsToolResultOutputType[fantasy.ToolResultOutputContentError](result.Output); ok {
+					resultTexts = append(resultTexts, failure.Error.Error())
+				}
+			}
+		}
+		for _, part := range msg.Content {
+			if file, ok := fantasy.AsMessagePart[fantasy.FilePart](part); ok {
+				mediaPositions[file.Filename] = i
+			}
+		}
+		if msg.Role == fantasy.MessageRoleUser {
+			for _, part := range msg.Content {
+				if text, ok := fantasy.AsMessagePart[fantasy.TextPart](part); ok {
+					userPositions[text.Text] = i
+				}
+			}
+		}
+		if msg.Role == fantasy.MessageRoleAssistant {
+			for _, part := range msg.Content {
+				if text, ok := fantasy.AsMessagePart[fantasy.TextPart](part); ok {
+					assistantPositions[text.Text] = i
+				}
+			}
+		}
+	}
+	// Breaking edit: keep later reused IDs from counting as earlier call results.
+	require.Equal(t, []string{"call_c", "call_a", "call_b", "call_e", "call_d", "call_c", "call_h1", "call_h2"}, resultIDs,
+		"reused IDs must synthesize their earlier result, and results without a call in that round must be dropped")
+	require.Equal(t, []string{
+		"tool call was interrupted and did not produce a result, you may retry this call if the result is still needed",
+		"[Image/media content loaded - see attached file]",
+		"ok",
+		"tool call was interrupted and did not produce a result, you may retry this call if the result is still needed",
+		"ok",
+		"ok",
+		"[Image/media content loaded - see attached file]",
+		"ok",
+	}, resultTexts, "interrupted and real result payloads must retain their provenance")
+	require.Contains(t, resultPositions, "call_a")
+	require.Contains(t, resultPositions, "call_b")
+	require.Contains(t, resultPositions, "call_c")
+	require.Contains(t, resultPositions, "call_e")
+	require.Contains(t, resultPositions, "call_d")
+	// Breaking edit: flushMediaUsers() immediately after queueing would split the tool block.
+	// Breaking edit: remove the contiguous-role condition from the result lookahead.
+	require.Len(t, mediaPositions, 2, "partial and healthy parallel images must reach the provider as media")
+	require.Contains(t, userPositions, "injected one")
+	require.Contains(t, userPositions, "injected two")
+	require.Contains(t, userPositions, "injected three")
+	require.Contains(t, assistantPositions, "next assistant")
+	require.Less(t, resultPositions["call_a"], userPositions["injected one"])
+	require.Less(t, resultPositions["call_b"], userPositions["injected one"])
+	require.Less(t, resultPositions["call_b"], userPositions["injected two"])
+	require.Less(t, mediaPositions["tool-result-call_a"], userPositions["injected one"], "partial-round media stays before deferred users")
+	require.Greater(t, mediaPositions["tool-result-call_a"], resultPositions["call_b"], "partial-round media follows all results")
+	require.Greater(t, mediaPositions["tool-result-call_h1"], resultPositions["call_h2"], "healthy parallel media follows all results, including at EOF")
+	require.Less(t, userPositions["injected two"], assistantPositions["next assistant"],
+		"deferred users must not cross the next assistant")
+	require.Less(t, resultPositions["call_d"], userPositions["injected three"])
 }
 
 // todoSnapshotModel is a fake provider that captures every non-title Prompt
