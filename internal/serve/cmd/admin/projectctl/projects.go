@@ -42,8 +42,9 @@ func NewProjectsCmd() *cobra.Command {
 	du.Flags().Bool("json", false, "Output as JSON")
 	du.Flags().Int("limit", 0, "Maximum displayed rows (0 means all)")
 	cmd.AddCommand(du)
-	prune := &cobra.Command{Use: "prune", Short: "Remove confirmed missing project registrations", Long: "Preview candidates; --yes removes only registrations whose project and data paths are confirmed missing on accessible volumes.", Args: cobra.NoArgs, RunE: pruneRun}
+	prune := &cobra.Command{Use: "prune", Short: "Remove registrations and data of projects that are gone", Long: "Lists registrations whose project and data are both gone, and data in the common user folder whose project folder is gone. --yes removes the registrations only; --yes --data also deletes that data. Data that is in use, shared or relinked is kept. If you moved a project, run `rush projects relink <old> <new>` first: its history would be listed here as well.", Args: cobra.NoArgs, RunE: pruneRun}
 	prune.Flags().Bool("yes", false, "Remove confirmed missing registrations")
+	prune.Flags().Bool("data", false, "Include central stores; deletion requires --yes")
 	cmd.AddCommand(prune, newPurgeCmd(), newStoreCmd())
 	return cmd
 }
@@ -311,37 +312,4 @@ func isStoreFile(name string) bool {
 
 func isPrimaryStore(name string) bool {
 	return strings.EqualFold(name, storepath.ActiveFilename) || strings.EqualFold(name, storepath.LegacyFilename) || strings.EqualFold(name, "tree.db") || strings.EqualFold(name, "tree_registry.db")
-}
-
-func pruneRun(cmd *cobra.Command, _ []string) error {
-	items, err := projects.List()
-	if err != nil {
-		return err
-	}
-	yes, _ := cmd.Flags().GetBool("yes")
-	gone, verb := []projects.Project{}, "would remove"
-	if yes {
-		verb = "removed"
-		if gone, err = projects.PruneMissing(); err != nil {
-			return err
-		}
-	} else {
-		for _, p := range items {
-			if projects.ConfirmedMissing(p) {
-				gone = append(gone, p)
-			}
-		}
-	}
-	w := cmd.OutOrStdout()
-	for _, p := range gone {
-		if _, err = fmt.Fprintf(w, "%s\t%s\n", verb, p.Path); err != nil {
-			return err
-		}
-	}
-	hint := ""
-	if !yes && len(gone) > 0 {
-		hint = "; run with --yes to remove them"
-	}
-	_, err = fmt.Fprintf(w, "%s %d of %d registrations%s\n", verb, len(gone), len(items), hint)
-	return err
 }

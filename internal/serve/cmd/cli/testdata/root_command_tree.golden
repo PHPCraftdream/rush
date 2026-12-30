@@ -271,6 +271,7 @@ projects du|du
 projects ls|--all||bool|false
 projects ls|--json||bool|false
 projects ls|ls
+projects prune|--data||bool|false
 projects prune|--yes||bool|false
 projects prune|prune
 projects purge|--yes||bool|false
