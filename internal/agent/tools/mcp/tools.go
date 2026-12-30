@@ -92,7 +92,7 @@ func RunTool(ctx context.Context, cfg *config.ConfigStore, name, toolName string
 }
 
 func runTool(ctx context.Context, o *Owner, cfg *config.ConfigStore, name, toolName, input string) (ToolResult, error) {
-	var args map[string]any
+	var args map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(input), &args); err != nil {
 		return ToolResult{}, fmt.Errorf("error parsing parameters: %s", err)
 	}
