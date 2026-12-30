@@ -337,6 +337,14 @@ func AcquireSlot(ctx context.Context, opts SlotOptions) (*SlotHandle, bool, erro
 		statusC = ticker.C
 	}
 
+	timedOut := func() error {
+		st, err := slotSnapshot(opts, now, wpath)
+		if err != nil {
+			return err
+		}
+		return &SlotTimeoutError{Wait: opts.Wait, Status: st}
+	}
+
 	first := true
 	reportPending := opts.OnWait != nil
 	for {
@@ -358,6 +366,11 @@ func AcquireSlot(ctx context.Context, opts SlotOptions) (*SlotHandle, bool, erro
 				}
 				var h *SlotHandle
 				for i := 0; i < opts.Limit; i++ {
+					select {
+					case <-timerC: // expired meanwhile, for example in OnWait
+						return nil, false, timedOut()
+					default:
+					}
 					h, err = claimSlotNumber(holdersDir, i, opts, now, startKey)
 					if err == nil {
 						break
@@ -387,11 +400,7 @@ func AcquireSlot(ctx context.Context, opts SlotOptions) (*SlotHandle, bool, erro
 		case <-ctx.Done():
 			return nil, false, ctx.Err()
 		case <-timerC:
-			st, serr := slotSnapshot(opts, now, wpath)
-			if serr != nil {
-				return nil, false, serr
-			}
-			return nil, false, &SlotTimeoutError{Wait: opts.Wait, Status: st}
+			return nil, false, timedOut()
 		case <-statusC:
 			// A tick that lands after cancellation must not report.
 			if err := ctx.Err(); err != nil {

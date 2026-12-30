@@ -438,6 +438,48 @@ func TestSlotDeadWaiterTakeover(t *testing.T) {
 	}
 }
 
+// Breaking edit: drop the timerC check before claimSlotNumber.
+func TestSlotWaitTimeoutWhileFirstOnWaitIsBlocked(t *testing.T) {
+	gate := t.TempDir()
+	held, _, err := AcquireSlot(context.Background(), SlotOptions{GateDir: gate, Limit: 1})
+	if err != nil {
+		t.Fatalf("acquire holder: %v", err)
+	}
+	waitC := make(chan time.Time, 1)
+	waiting := make(chan struct{})
+	resume := make(chan struct{})
+	done := make(chan slotOutcome, 1)
+	go func() {
+		h, waited, acquireErr := AcquireSlot(context.Background(), SlotOptions{
+			GateDir: gate, Limit: 1, Command: "expired", waitC: waitC,
+			OnWait: func(SlotStatus) {
+				close(waiting)
+				<-resume
+			},
+		})
+		done <- slotOutcome{h: h, waited: waited, err: acquireErr}
+	}()
+	<-waiting
+	waitC <- time.Now()
+	if err := held.Release(); err != nil {
+		t.Fatalf("release holder: %v", err)
+	}
+	close(resume)
+	result := <-done
+	if !errors.Is(result.err, ErrSlotWaitTimeout) {
+		t.Fatalf("acquire err = %v, want ErrSlotWaitTimeout", result.err)
+	}
+	if result.h != nil {
+		t.Fatal("expired waiter received a slot")
+	}
+	if n := slotCountRecords(t, filepath.Join(gate, "holders")); n != 0 {
+		t.Fatalf("holder records = %d, want 0", n)
+	}
+	if n := slotCountRecords(t, filepath.Join(gate, "waiters")); n != 0 {
+		t.Fatalf("waiter records = %d, want 0", n)
+	}
+}
+
 func TestSlotWaitTimeout(t *testing.T) {
 	gate := t.TempDir()
 	h, _, err := AcquireSlot(context.Background(), SlotOptions{GateDir: gate, Limit: 1})

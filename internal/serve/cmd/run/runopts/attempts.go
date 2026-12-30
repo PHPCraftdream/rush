@@ -99,10 +99,13 @@ func RunUntilPass(ctx context.Context, cfg PassConfig) (*app.RunResult, error) {
 			if n == 1 {
 				return nil, err
 			}
-			lastErr = err
-			if lastRes != nil && lastRes.Error == "" {
-				lastRes.Error = err.Error()
+			if lastRes != nil {
+				lastRes.ExitReason = preAttemptExitReason(err)
+				if lastRes.Error == "" {
+					lastRes.Error = err.Error()
+				}
 			}
+			lastErr = err
 			break
 		}
 		start := time.Now()
@@ -196,6 +199,8 @@ func TakeCancel(store cancelStore) func(ctx context.Context, sessionID string) b
 // stopRefusal marks an error of StopCheck.
 type stopRefusal struct{ error }
 
+type costRefusal struct{ error }
+
 // reason is "error" when the stop marker could not be read.
 func (s stopRefusal) reason() string {
 	var coded interface{ ExitCode() int }
@@ -203,6 +208,24 @@ func (s stopRefusal) reason() string {
 		return "stopped"
 	}
 	return "error"
+}
+
+func preAttemptExitReason(err error) string {
+	var timeout *app.RunTimeoutError
+	var incomplete *app.RunIncompleteError
+	var cost costRefusal
+	switch {
+	case errors.As(err, &timeout), errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.As(err, &incomplete) && incomplete.Reason != "":
+		return incomplete.Reason
+	case errors.As(err, &cost):
+		return "max_cost"
+	default:
+		return "error"
+	}
 }
 
 // checkBeforeAttempt refuses to start an attempt whose budget is already
@@ -226,7 +249,7 @@ func checkBeforeAttempt(ctx context.Context, cfg PassConfig, sessionID string, n
 	if cfg.MaxCost > 0 && cfg.Spent != nil && sessionID != "" {
 		spent, known := cfg.Spent(ctx, sessionID)
 		if known && spent >= cfg.MaxCost {
-			return fmt.Errorf("--until-review-pass: cost budget exhausted before attempt %d: session %q spent $%.4f against --max-cost $%.4f", n, sessionID, spent, cfg.MaxCost)
+			return costRefusal{fmt.Errorf("--until-review-pass: cost budget exhausted before attempt %d: session %q spent $%.4f against --max-cost $%.4f", n, sessionID, spent, cfg.MaxCost)}
 		}
 	}
 	return nil
