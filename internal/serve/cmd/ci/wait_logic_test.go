@@ -10,9 +10,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func ptrInt64(v int64) *int64    { return &v }
-func ptrString(v string) *string { return &v }
-
 func TestParseGhInclude(t *testing.T) {
 	t.Parallel()
 	resp, err := parseGhInclude("HTTP/2.0 200 OK\r\nEtag: W/\"abc\"\r\nContent-Type: application/json\r\n\r\n{\"a\":1}")
@@ -38,28 +35,24 @@ func TestParseGhInclude(t *testing.T) {
 	require.Error(t, err)
 }
 
+// Revert-check: return true for a cancelled job without annotations.
 func TestIsNotAcquired(t *testing.T) {
 	t.Parallel()
-	queued := ghJob{RunnerID: nil, RunnerName: nil, Steps: []ghJobStep{{Status: "queued"}}}
-	require.True(t, isNotAcquired("cancelled", &queued, nil))
+	const text = "The job was not acquired by Runner of type hosted even after multiple attempts"
+	require.True(t, isNotAcquired("cancelled", []ghAnnotation{{Message: text}}))
+	require.True(t, isNotAcquired("cancelled", []ghAnnotation{{Message: "The job was not acquired by Runner of type hosted\n even after multiple attempts."}}))
+	require.False(t, isNotAcquired("cancelled", nil))
+	require.False(t, isNotAcquired("cancelled", []ghAnnotation{{Message: "The run was canceled by @somebody."}}))
+	require.False(t, isNotAcquired("cancelled", []ghAnnotation{{Message: "A test says: " + text}}))
+	require.False(t, isNotAcquired("failure", []ghAnnotation{{Message: text}}))
+}
 
-	unrun := ghJob{RunnerID: ptrInt64(0), RunnerName: ptrString("")}
-	require.True(t, isNotAcquired("cancelled", &unrun, nil))
-
-	withRunner := ghJob{RunnerID: ptrInt64(123), RunnerName: ptrString("runner-1")}
-	require.False(t, isNotAcquired("cancelled", &withRunner, nil))
-
-	inProg := ghJob{RunnerID: nil, RunnerName: nil, Steps: []ghJobStep{{Status: "in_progress"}}}
-	require.False(t, isNotAcquired("cancelled", &inProg, nil))
-
-	started := ghJob{RunnerID: nil, RunnerName: nil, Steps: []ghJobStep{{StartedAt: ptrString("2026-01-01T00:00:00Z")}}}
-	require.False(t, isNotAcquired("cancelled", &started, nil))
-
-	ann := []ghAnnotation{{Message: "The job was not acquired by Runner of type hosted even after multiple attempts"}}
-	require.True(t, isNotAcquired("cancelled", nil, ann))
-	require.False(t, isNotAcquired("cancelled", nil, nil))
-	require.False(t, isNotAcquired("failure", &unrun, nil))
-	require.False(t, isNotAcquired("success", nil, ann))
+func TestActionsRunID(t *testing.T) {
+	t.Parallel()
+	require.EqualValues(t, 77, actionsRunID("https://github.com/o/r/actions/runs/77/job/5"))
+	require.EqualValues(t, 77, actionsRunID("https://github.com/o/r/actions/runs/77?pr=1"))
+	require.Zero(t, actionsRunID("https://github.com/o/r/runs/77"))
+	require.Zero(t, actionsRunID(""))
 }
 
 func TestParseTargetAndValidateOptions(t *testing.T) {
