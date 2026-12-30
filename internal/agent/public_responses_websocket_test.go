@@ -237,7 +237,8 @@ func TestAgentPersistsReasoningThenPublicResponsesFailureWithoutReplay(t *testin
 				}
 			}
 			require.NotEmpty(t, assistant.ID, "the real store must contain the assistant attempt")
-			require.Equal(t, "visible stored reasoning", assistant.FullReasoningText())
+			// fantasy opens every reasoning summary part with a newline.
+			require.Equal(t, "\nvisible stored reasoning", assistant.FullReasoningText())
 			finish := assistant.FinishPart()
 			require.NotNil(t, finish)
 			require.Equal(t, message.FinishReasonError, finish.Reason)
