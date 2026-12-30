@@ -162,6 +162,30 @@ func (q *Queries) DeleteMessage(ctx context.Context, id string) error {
 	return err
 }
 
+const deleteMessageForCompaction = `-- name: DeleteMessageForCompaction :execrows
+DELETE FROM messages
+WHERE id = ?
+  AND session_id = ?
+  AND pinned = 0
+  AND (role != 'assistant' OR finished_at IS NOT NULL OR is_summary_message = 1)
+`
+
+type DeleteMessageForCompactionParams struct {
+	ID        string `json:"id"`
+	SessionID string `json:"session_id"`
+}
+
+// Compaction candidates may have been pinned after the caller selected them.
+// Keep both the pin check and the existing terminal-write guard inside this
+// DELETE so a late pin cannot be lost between a read and deletion.
+func (q *Queries) DeleteMessageForCompaction(ctx context.Context, arg DeleteMessageForCompactionParams) (int64, error) {
+	result, err := q.exec(ctx, q.deleteMessageForCompactionStmt, deleteMessageForCompaction, arg.ID, arg.SessionID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const deleteMessageIfTerminal = `-- name: DeleteMessageIfTerminal :execrows
 DELETE FROM messages
 WHERE id = ?

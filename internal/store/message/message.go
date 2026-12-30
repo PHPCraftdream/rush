@@ -98,14 +98,15 @@ type Service interface {
 	List(ctx context.Context, sessionID string) ([]Message, error)
 	// ListWithWatermark is List plus the session's delete-generation
 	// watermark as of the same read (task #737): a per-session counter
-	// bumped once on every Delete/ForceDelete call, read here BEFORE the
-	// List query runs (0 for a session with no deletes yet). Callers that
+	// bumped once on every successful Delete/ForceDelete, and on successful
+	// DeleteForCompaction, read here BEFORE the List query runs
+	// (0 for a session with no deletes yet). Callers that
 	// forward this watermark to a client (the messages_list WS reply) let
 	// that client detect a snapshot whose read is PROVABLY older than a
 	// delete it has already applied -- see Message.DeleteGeneration's doc
 	// comment for the full mechanism. Returned messages do NOT carry their
 	// own DeleteGeneration (this is the session-level watermark, not a
-	// per-message one); only Delete/ForceDelete populate that.
+	// per-message one); only successful deletes populate that.
 	ListWithWatermark(ctx context.Context, sessionID string) ([]Message, int64, error)
 	// ListPaginated returns at most limit messages for a session, newest first
 	// (DESC by created_at), skipping the first offset rows. It is the paginated
@@ -167,6 +168,12 @@ type Service interface {
 	// (messages.sql) for the full rationale.
 	StampInterruptedAssistantIfStillLast(ctx context.Context, sessionID string, msg Message) (applied bool, err error)
 	Delete(ctx context.Context, sessionID, id string) error
+	// DeleteForCompaction removes one compaction candidate only if it is
+	// terminal and unpinned at the atomic DELETE. A message pinned after the
+	// compaction candidate snapshot is retained without publishing a deletion.
+	// An unpinned, still-streaming assistant message returns
+	// ErrMessageStillStreaming, like Delete.
+	DeleteForCompaction(ctx context.Context, sessionID, id string) error
 	// ForceDelete unconditionally deletes a message, bypassing the
 	// DeleteMessageIfTerminal streaming guard. This is ONLY for callers that
 	// have verified no live agent turn owns the row (session cancelled + idle,
@@ -220,7 +227,8 @@ type service struct {
 
 	// deleteGen is the task #737 per-session delete-generation counter:
 	// keyed by sessionID, incremented once on every Delete/ForceDelete
-	// call for that session. Replaces task #731's MAX(rowid)-based
+	// call for that session, and on DeleteForCompaction only when a row is
+	// actually removed. Replaces task #731's MAX(rowid)-based
 	// watermark, which did not move for a delete of a non-tail message
 	// (see Message.DeleteGeneration's doc comment).
 	//

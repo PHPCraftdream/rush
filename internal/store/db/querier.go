@@ -355,6 +355,10 @@ type Querier interface {
 	DeleteExpiredStagedWebQueueBlobs(ctx context.Context, arg DeleteExpiredStagedWebQueueBlobsParams) (int64, error)
 	DeleteFile(ctx context.Context, id string) error
 	DeleteMessage(ctx context.Context, id string) error
+	// Compaction candidates may have been pinned after the caller selected them.
+	// Keep both the pin check and the existing terminal-write guard inside this
+	// DELETE so a late pin cannot be lost between a read and deletion.
+	DeleteMessageForCompaction(ctx context.Context, arg DeleteMessageForCompactionParams) (int64, error)
 	// task #595 (P1-1 of the 2026-08-19 static follow-up review): plain
 	// DeleteMessage above deletes an assistant message unconditionally, even
 	// while an agent turn still owns it (no terminal Finish yet, or only a
