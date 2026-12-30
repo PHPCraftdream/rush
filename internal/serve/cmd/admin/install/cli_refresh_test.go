@@ -3,7 +3,9 @@ package install
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/admin/install/targets"
 
@@ -245,6 +247,141 @@ func TestCLIRefresh_DryRunMakesNoChanges(t *testing.T) {
 	assert.True(t, os.IsNotExist(err))
 	_, err = os.Stat(filepath.Join(dir, ".qwen"))
 	assert.True(t, os.IsNotExist(err))
+}
+
+// Breaking edit: remove a name from claudeCommandFiles, or plan a write for identical bytes.
+func TestCLIRefreshClaudeMatchesCleanInstallInAllScopes(t *testing.T) {
+	commandNames := []string{"rush-fallback.md", "wrush.md", "wcrush.md", "rush.md"}
+	cleanDir := t.TempDir()
+	runClaudeInitInDir(t, cleanDir)
+	clean := make(map[string][]byte, len(commandNames))
+	for _, name := range commandNames {
+		data, err := os.ReadFile(filepath.Join(cleanDir, ".claude", "commands", name))
+		require.NoError(t, err)
+		clean[name] = data
+	}
+
+	for _, scope := range []string{"local", "global", "recursive"} {
+		for _, state := range []string{"missing", "stale"} {
+			t.Run(scope+"/"+state, func(t *testing.T) {
+				root := t.TempDir()
+				commands := filepath.Join(root, ".claude", "commands")
+				if scope == "recursive" || state == "stale" {
+					require.NoError(t, os.MkdirAll(commands, 0o755))
+				}
+				if state == "stale" {
+					for _, name := range commandNames {
+						require.NoError(t, os.WriteFile(filepath.Join(commands, name), []byte(targets.ClaudeSlashCommandSentinel+"\nold content\n"), 0o644))
+					}
+				}
+				args := []string{"--cwd", root}
+				switch scope {
+				case "global":
+					t.Setenv("HOME", root)
+					t.Setenv("USERPROFILE", root)
+					args = []string{"--global"}
+				case "recursive":
+					args = []string{"--recursive", root}
+				}
+				require.NoError(t, runCLIRefreshCmd(t, args...))
+				for pass := 0; pass < 2; pass++ {
+					for _, name := range commandNames {
+						data, err := os.ReadFile(filepath.Join(commands, name))
+						require.NoError(t, err)
+						require.Equal(t, clean[name], data, "%s differs on pass %d", name, pass+1)
+					}
+					if pass == 0 {
+						oldTime := time.Unix(946684800, 0)
+						before := make(map[string]time.Time, len(commandNames))
+						for _, name := range commandNames {
+							path := filepath.Join(commands, name)
+							require.NoError(t, os.Chtimes(path, oldTime, oldTime))
+							info, err := os.Stat(path)
+							require.NoError(t, err)
+							before[name] = info.ModTime()
+						}
+						require.NoError(t, runCLIRefreshCmd(t, args...))
+						for _, name := range commandNames {
+							info, err := os.Stat(filepath.Join(commands, name))
+							require.NoError(t, err)
+							require.Equal(t, before[name], info.ModTime(), "%s was rewritten on the second refresh", name)
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+// Breaking edit: drop the preflight errors in installClaudeCommands, or return on the first error in refresh.
+func TestCLIRefreshClaudeObstructionPreservesAndRetries(t *testing.T) {
+	root := t.TempDir()
+	commands := filepath.Join(root, ".claude", "commands")
+	require.NoError(t, os.MkdirAll(commands, 0o755))
+	oldRush := []byte(targets.ClaudeSlashCommandSentinel + "\nprevious rush bytes\n")
+	require.NoError(t, os.WriteFile(filepath.Join(commands, "rush.md"), oldRush, 0o600))
+	obstruction := filepath.Join(commands, "rush-fallback.md")
+	require.NoError(t, os.Mkdir(obstruction, 0o755))
+	legacy := filepath.Join(commands, "crush.md")
+	require.NoError(t, os.WriteFile(legacy, []byte(legacyClaudeSlashCommandSentinel+"\nold legacy\n"), 0o644))
+
+	err := runCLIRefreshCmd(t, "--cwd", root)
+	require.Error(t, err)
+	require.Contains(t, strings.Join(strings.Fields(err.Error()), " "), obstruction)
+	got, err := os.ReadFile(filepath.Join(commands, "rush.md"))
+	require.NoError(t, err)
+	require.Equal(t, oldRush, got)
+	if _, err := os.Stat(legacy); err != nil {
+		t.Fatalf("legacy file removed after failed init: %v", err)
+	}
+	for _, path := range []string{
+		filepath.Join(root, ".agents", "skills", "rush", "SKILL.md"),
+		filepath.Join(root, ".gemini", "commands", "rush.toml"),
+		filepath.Join(root, ".grok", "skills", "rush", "SKILL.md"),
+		filepath.Join(root, ".qwen", "commands", "rush.md"),
+	} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("other integration did not continue at %s: %v", path, err)
+		}
+	}
+
+	require.NoError(t, os.Remove(obstruction))
+	require.NoError(t, runCLIRefreshCmd(t, "--cwd", root))
+	if _, err := os.Stat(legacy); !os.IsNotExist(err) {
+		t.Fatalf("legacy file remains after retry: %v", err)
+	}
+	first, err := os.ReadFile(filepath.Join(commands, "rush.md"))
+	require.NoError(t, err)
+	require.NoError(t, runCLIRefreshCmd(t, "--cwd", root))
+	second, err := os.ReadFile(filepath.Join(commands, "rush.md"))
+	require.NoError(t, err)
+	require.Equal(t, first, second)
+}
+
+// Breaking edit: replace IsOwned with strings.Contains in claude_init.go or claude_del.go.
+func TestClaudeMarkerTextInProseAndFencesStaysForeign(t *testing.T) {
+	commandNames := []string{"rush-fallback.md", "wrush.md", "wcrush.md", "rush.md"}
+	root := t.TempDir()
+	commands := filepath.Join(root, ".claude", "commands")
+	require.NoError(t, os.MkdirAll(commands, 0o755))
+	quoted := []byte(`description: "<!-- rush-slash-command:v1 -->"
+prose <!-- crush-slash-command:v1 --> remains foreign
+~~~
+<!-- rush-slash-command:v1 -->
+<!-- crush-slash-command:v1 -->
+~~~
+`)
+	for _, name := range commandNames {
+		require.NoError(t, os.WriteFile(filepath.Join(commands, name), quoted, 0o600))
+	}
+	runClaudeInitInDir(t, root)
+	require.NoError(t, runCLIRefreshCmd(t, "--cwd", root))
+	runClaudeDelInDir(t, root)
+	for _, name := range commandNames {
+		data, err := os.ReadFile(filepath.Join(commands, name))
+		require.NoError(t, err)
+		require.Equal(t, quoted, data)
+	}
 }
 
 func TestCLIRefresh_DryRunRecursiveMakesNoChanges(t *testing.T) {

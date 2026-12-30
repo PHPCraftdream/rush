@@ -15,7 +15,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
@@ -213,32 +212,24 @@ func runQwenDel(cwd string) error {
 	return RemoveQwenCommands(commandsDir)
 }
 
-const (
-	legacyQwenSlashCommandSentinel = "<!-- crush-slash-command:v1 -->"
-)
-
-// containsAnyQwenSentinel returns true if the data contains either the new
-// rush-slash-command sentinel or the legacy crush-slash-command sentinel.
-func containsAnyQwenSentinel(data string) bool {
-	return strings.Contains(data, ClaudeSlashCommandSentinel) ||
-		strings.Contains(data, legacyQwenSlashCommandSentinel)
+// RemoveQwenCommands removes the Rush commands and legacy crush commands.
+func RemoveQwenCommands(commandsDir string) error {
+	for _, name := range []string{"rush.md", "rush-fallback.md"} {
+		if err := removeSentinelledFile(filepath.Join(commandsDir, name), ClaudeSlashCommandSentinel); err != nil {
+			return err
+		}
+	}
+	return RemoveLegacyQwenCommands(commandsDir)
 }
 
-// RemoveQwenCommands removes both the rush/rush-fallback commands and the legacy
-// crush/crush-fallback commands from commandsDir.
-func RemoveQwenCommands(commandsDir string) error {
-	// Remove new rush-named commands
-	if err := removeSentinelledFile(filepath.Join(commandsDir, "rush.md"), ClaudeSlashCommandSentinel); err != nil {
-		return err
+// RemoveLegacyQwenCommands removes only pre-rename crush commands.
+func RemoveLegacyQwenCommands(commandsDir string) error {
+	for _, name := range []string{"crush.md", "crush-fallback.md"} {
+		if err := removeQwenFileWithEitherSentinel(commandsDir, name); err != nil {
+			return err
+		}
 	}
-	if err := removeSentinelledFile(filepath.Join(commandsDir, "rush-fallback.md"), ClaudeSlashCommandSentinel); err != nil {
-		return err
-	}
-	// Remove legacy crush-named commands (accept either sentinel)
-	if err := removeQwenFileWithEitherSentinel(commandsDir, "crush.md"); err != nil {
-		return err
-	}
-	return removeQwenFileWithEitherSentinel(commandsDir, "crush-fallback.md")
+	return nil
 }
 
 // removeQwenFileWithEitherSentinel removes filepath.Join(commandsDir, name) if it
@@ -253,7 +244,7 @@ func removeQwenFileWithEitherSentinel(commandsDir, name string) error {
 		}
 		return fmt.Errorf("read %s: %w", path, err)
 	}
-	if !containsAnyQwenSentinel(string(data)) {
+	if !IsOwned(string(data), ClaudeSlashCommandSentinel) {
 		fmt.Fprintf(os.Stderr, "refusing to delete %s — does not look like ours (missing sentinel)\n", path)
 		return nil
 	}

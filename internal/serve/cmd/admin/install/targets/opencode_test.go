@@ -124,7 +124,7 @@ func TestOpenCodeInitRefreshAndForeignPreservation(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "rush.md")
 	require.NoError(t, os.MkdirAll(dir, 0o755))
-	require.NoError(t, os.WriteFile(path, []byte(ClaudeSlashCommandSentinel+" old"), 0o644))
+	require.NoError(t, os.WriteFile(path, []byte(ClaudeSlashCommandSentinel+"\nold"), 0o644))
 	require.NoError(t, writeNativeMarkdownCommand(dir, "rush.md", "new", "body $ARGUMENTS"))
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)

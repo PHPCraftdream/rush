@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
@@ -220,32 +219,24 @@ func runGeminiDel(cwd string) error {
 	return RemoveGeminiCommands(commandsDir)
 }
 
-const (
-	legacyGeminiSlashCommandSentinel = "crush-slash-command:v1"
-)
-
-// containsAnyGeminiSentinel returns true if the data contains either the new
-// rush-slash-command sentinel or the legacy crush-slash-command sentinel.
-func containsAnyGeminiSentinel(data string) bool {
-	return strings.Contains(data, geminiSlashCommandSentinel) ||
-		strings.Contains(data, legacyGeminiSlashCommandSentinel)
+// RemoveGeminiCommands removes the Rush commands and legacy crush commands.
+func RemoveGeminiCommands(commandsDir string) error {
+	for _, name := range []string{"rush.toml", "rush-fallback.toml"} {
+		if err := removeSentinelledFile(filepath.Join(commandsDir, name), geminiSlashCommandSentinel); err != nil {
+			return err
+		}
+	}
+	return RemoveLegacyGeminiCommands(commandsDir)
 }
 
-// RemoveGeminiCommands removes both the rush/rush-fallback commands and the legacy
-// crush/crush-fallback commands from commandsDir.
-func RemoveGeminiCommands(commandsDir string) error {
-	// Remove new rush-named commands
-	if err := removeSentinelledFile(filepath.Join(commandsDir, "rush.toml"), geminiSlashCommandSentinel); err != nil {
-		return err
+// RemoveLegacyGeminiCommands removes only pre-rename crush commands.
+func RemoveLegacyGeminiCommands(commandsDir string) error {
+	for _, name := range []string{"crush.toml", "crush-fallback.toml"} {
+		if err := removeGeminiFileWithEitherSentinel(commandsDir, name); err != nil {
+			return err
+		}
 	}
-	if err := removeSentinelledFile(filepath.Join(commandsDir, "rush-fallback.toml"), geminiSlashCommandSentinel); err != nil {
-		return err
-	}
-	// Remove legacy crush-named commands (accept either sentinel)
-	if err := removeGeminiFileWithEitherSentinel(commandsDir, "crush.toml"); err != nil {
-		return err
-	}
-	return removeGeminiFileWithEitherSentinel(commandsDir, "crush-fallback.toml")
+	return nil
 }
 
 // removeGeminiFileWithEitherSentinel removes filepath.Join(commandsDir, name) if it
@@ -260,7 +251,7 @@ func removeGeminiFileWithEitherSentinel(commandsDir, name string) error {
 		}
 		return fmt.Errorf("read %s: %w", path, err)
 	}
-	if !containsAnyGeminiSentinel(string(data)) {
+	if !IsOwned(string(data), geminiSlashCommandSentinel) {
 		fmt.Fprintf(os.Stderr, "refusing to delete %s — does not look like ours (missing sentinel)\n", path)
 		return nil
 	}
