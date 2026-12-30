@@ -543,9 +543,11 @@ func TestRunWithoutPromptSaysWhatIsMissing(t *testing.T) {
 	} {
 		code, stdout, stderr := f.exit(t, "", append([]string{"run", "--role", "fast"}, tc.args...)...)
 		require.NotZero(t, code)
-		compact := strings.Join(strings.Fields(stdout+" "+stderr), " ")
-		require.Contains(t, compact, "No prompt provided: ") // the CLI capitalizes an error
-		require.Contains(t, compact, tc.want)
-		require.Contains(t, compact, "To continue: rush run --role fast --session <session id>, or --worktree <slug>")
+		// The CLI capitalizes an error and wraps it, also at a hyphen.
+		bare := func(s string) string { return strings.Join(strings.Fields(s), "") }
+		got := bare(stdout + stderr)
+		require.Contains(t, got, bare("No prompt provided: "))
+		require.Contains(t, got, bare(tc.want))
+		require.Contains(t, got, bare("To continue: rush run --role fast --session <session id>, or --worktree <slug>"))
 	}
 }
