@@ -21,8 +21,10 @@ import (
 )
 
 type listedProject struct {
-	projects.Project
-	Exists bool `json:"exists"`
+	Path         string    `json:"path"`
+	DataDir      string    `json:"data_dir"`
+	LastAccessed time.Time `json:"last_accessed"`
+	Exists       bool      `json:"exists"`
 }
 
 // NewProjectsCmd builds project inventory and maintenance commands.
@@ -72,7 +74,7 @@ func list(cmd *cobra.Command) error {
 			hidden++
 		}
 		if exists || all || jsonOut {
-			rows = append(rows, listedProject{Project: p, Exists: exists})
+			rows = append(rows, listedProject{Path: p.Path, DataDir: p.DataDir, LastAccessed: p.LastAccessed, Exists: exists})
 		}
 	}
 	if jsonOut {
