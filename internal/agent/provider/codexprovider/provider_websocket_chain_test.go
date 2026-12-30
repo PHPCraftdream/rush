@@ -84,6 +84,23 @@ func TestCodexWebSocketChainRejectionIsNotRecoveredAfterOutputOrOnFullFrames(t *
 		requireNoReplayWithoutMarker(t, err)
 		require.EqualValues(t, 1, peer.requests.Load())
 	})
+	// Breaking edit: drop !PolicyRefusalEvent from the chain recovery.
+	t.Run("a policy refusal is not repeated", func(t *testing.T) {
+		server, peer := newWSFailurePeer(t, func(n int) []string {
+			if n == 2 {
+				return []string{`{"type":"error","error":{"code":"previous_response_not_found","message":"Request blocked."}}`}
+			}
+			return []string{wsFailureCompleted}
+		})
+		model := websocketCodexModel(t, server, newTestSource())
+		ctx := wsFailureContext(t)
+		_, err := model.Generate(ctx, wsFailureCall())
+		require.NoError(t, err)
+		err = wsFailureRetry(ctx, model, wsFailureCall("next"))
+		requireNoReplayWithoutMarker(t, err)
+		require.ErrorContains(t, err, "Request blocked.")
+		require.EqualValues(t, 2, peer.requests.Load())
+	})
 	t.Run("recovery is attempted once", func(t *testing.T) {
 		server, peer := newWSFailurePeer(t, func(n int) []string {
 			if n == 1 {

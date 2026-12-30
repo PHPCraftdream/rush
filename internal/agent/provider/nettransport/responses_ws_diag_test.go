@@ -178,7 +178,7 @@ func TestResponsesWSFailureLogsHiddenCauseAtWarn(t *testing.T) {
 	require.NoError(t, conn.BeginExchange())
 	require.NoError(t, conn.SendRaw(context.Background(), []byte(`{}`)))
 	_, err := conn.ReceiveRaw(context.Background())
-	require.EqualError(t, err, "responses websocket: receive failed (possibly_sent)", "the returned error keeps hiding the cause")
+	require.EqualError(t, err, "responses websocket: receive failed (possibly_sent); see Rush log for details", "the returned error keeps hiding the cause")
 	var entry map[string]any
 	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
 		var decoded map[string]any

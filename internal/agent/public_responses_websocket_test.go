@@ -162,6 +162,93 @@ func TestPublicResponsesWebSocketAmbiguousSendBlocksFantasyAndCoordinatorRetries
 	}
 }
 
+// Breaking edit: replace the post-output PublicResponsesFailure call with the terminal-only return.
+func TestAgentPersistsReasoningThenPublicResponsesFailureWithoutReplay(t *testing.T) {
+	const reasoningItem = `{"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"reasoning-after-send","summary":[]}}`
+	const reasoningPart = `{"type":"response.reasoning_summary_part.added","item_id":"reasoning-after-send","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":""}}`
+	const reasoningDelta = `{"type":"response.reasoning_summary_text.delta","item_id":"reasoning-after-send","output_index":0,"summary_index":0,"delta":"visible stored reasoning"}`
+	for _, failure := range []struct {
+		name    string
+		event   string
+		message string
+		policy  bool
+	}{
+		{"response.failed", `{"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"reasoning exchange failed"}}}`, "reasoning exchange failed", false},
+		{"error", `{"type":"error","status":500,"error":{"code":"server_error","message":"reasoning exchange failed"}}`, "reasoning exchange failed", false},
+		{"invalid_request_error Request blocked", `{"type":"response.failed","response":{"status":"failed","error":{"code":"invalid_request_error","message":"Request blocked."}}}`, "invalid_request_error", true},
+	} {
+		t.Run(failure.name, func(t *testing.T) {
+			var requests, httpRequests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !websocket.IsWebSocketUpgrade(r) {
+					httpRequests.Add(1)
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer conn.Close()
+				if _, _, err = conn.ReadMessage(); err != nil {
+					return
+				}
+				requests.Add(1)
+				for _, event := range []string{
+					`{"type":"response.created","response":{"id":"resp-reasoning-failure","status":"in_progress"}}`,
+					reasoningItem, reasoningPart, reasoningDelta, failure.event,
+				} {
+					if err = conn.WriteMessage(websocket.TextMessage, []byte(event)); err != nil {
+						return
+					}
+				}
+			}))
+			t.Cleanup(server.Close)
+			model := publicResponsesTestModel(t, server, func(context.Context) (publicResponsesPolicy, error) {
+				return publicResponsesPolicy{APIKey: "public-test-key", Client: publicResponsesLocalClient(server)}, nil
+			})
+			env := testEnv(t)
+			sa := testSessionAgent(env, model, model, "test system prompt").(*sessionAgent)
+			sess, err := env.sessions.Create(t.Context(), "reasoning failure")
+			require.NoError(t, err)
+			// Earlier history keeps title generation from calling the server.
+			_, err = env.messages.Create(t.Context(), sess.ID, message.CreateMessageParams{Role: message.User, Parts: []message.ContentPart{message.TextContent{Text: "earlier"}}})
+			require.NoError(t, err)
+			ctx, cancel := context.WithTimeout(publicResponsesTestContext(t), 5*time.Second)
+			defer cancel()
+
+			_, runErr := sa.Run(ctx, SessionAgentCall{SessionID: sess.ID, Prompt: "Explain the answer"})
+
+			require.Error(t, runErr)
+			require.Contains(t, runErr.Error(), failure.message)
+			if failure.policy {
+				require.Contains(t, runErr.Error(), "unchanged is your decision")
+			}
+			require.True(t, modelkit.ResponsesWSReplayForbidden(runErr), "the provider failure must retain no-replay classification through the agent")
+			require.EqualValues(t, 1, requests.Load(), "the sent request must not replay after reasoning output")
+			require.Zero(t, httpRequests.Load(), "a post-send provider failure must not fall back to HTTP")
+			persisted, err := env.messages.List(ctx, sess.ID)
+			require.NoError(t, err)
+			var assistant message.Message
+			for _, msg := range persisted {
+				if msg.Role == message.Assistant {
+					assistant = msg
+				}
+			}
+			require.NotEmpty(t, assistant.ID, "the real store must contain the assistant attempt")
+			require.Equal(t, "visible stored reasoning", assistant.FullReasoningText())
+			finish := assistant.FinishPart()
+			require.NotNil(t, finish)
+			require.Equal(t, message.FinishReasonError, finish.Reason)
+			require.Contains(t, finish.Message+" "+finish.Details, failure.message, "the failure must remain visible in the persisted finish")
+			if failure.policy {
+				require.Contains(t, finish.Message+" "+finish.Details, "unchanged is your decision")
+			}
+		})
+	}
+}
+
 type responsesWSCancelAgent struct {
 	*mockSessionAgent
 	cancel context.CancelFunc

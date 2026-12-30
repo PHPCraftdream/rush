@@ -703,7 +703,11 @@ func RedactError(err error) string {
 	if err == nil {
 		return ""
 	}
-	s := err.Error()
+	return RedactText(err.Error(), 200)
+}
+
+// RedactText removes credential shapes and bounds s to limit runes.
+func RedactText(s string, limit int) string {
 	s = bearerRE.ReplaceAllString(s, "Bearer [REDACTED]")
 	s = basicRE.ReplaceAllString(s, "Basic [REDACTED]")
 	s = keyRE.ReplaceAllString(s, "$1[REDACTED]")
@@ -720,7 +724,7 @@ func RedactError(err error) string {
 	})
 	// Generic scheme userinfo; runs after https stripping so queries go too.
 	s = userinfoRE.ReplaceAllString(s, "[REDACTED]@")
-	return boundedRunes(s, 200)
+	return boundedRunes(s, limit)
 }
 
 // SetRateLimitedUntilFor stamps a session's row with the pending

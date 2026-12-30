@@ -523,7 +523,7 @@ func (c *publicResponsesClient) Do(original *http.Request) (*http.Response, erro
 			}
 			return nil, err
 		}
-		if nettransport.ResponsesWSChainRejected(first) {
+		if nettransport.ResponsesWSChainRejected(first) && !codexprovider.PolicyRefusalEvent(first) {
 			slog.Debug("responses websocket chain rejected before output, retrying with a full frame", "provider", "openai", "session_hash", session.HashID(conversation))
 			_ = conn.Close()
 			lease.Release()
