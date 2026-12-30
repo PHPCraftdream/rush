@@ -8,6 +8,12 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- `rush lock run`: a busy command is no longer stopped as stuck where its progress cannot be measured (for example a small Linux container without `ps`); after a cancel the next waiter starts only when the whole command has stopped; on Windows `--on-stuck=release` really leaves the command running after rush exits.
+
+- REST API: `rush api permissions list` works again and filters by session and run; paused runs no longer fill the run registry until new runs are refused; the OpenAPI document describes the model and permission lists as arrays and names the 503 answers.
+
+- SDK: clients in one process no longer change each other: each keeps its own activity snapshots and `permissions.run.lock_wrap` patterns, and a client without a working folder writes no snapshot.
+
 - Web queue: a message lost with the connection is delivered once even if another session was opened meanwhile, messages keep the order they were sent in, and slow answers of the server no longer stop the recovery.
 
 - A session that was interrupted while several tools ran, with a user message sent meanwhile, can be continued; before, strict providers refused its history on every turn. Images returned by parallel tool calls no longer split the results. Text received before a cancelled retry is kept.
