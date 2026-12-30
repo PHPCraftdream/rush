@@ -347,7 +347,7 @@ func (s *RunLoop) finish(runErr error) (*review.RunResult, error) {
 			time.Since(s.runStart),
 			s.finalErrTitle, s.finalErrDetails,
 			strippedBytes, stripErr, stripErrReason,
-			subOutputs, reductionWarning, resumeRole,
+			subOutputs, reductionWarning, resumeRole, s.overrides.ResumePlace,
 		)
 		if s.reconciliationDiagnostic != "" {
 			summary.Warnings = append(summary.Warnings, s.reconciliationDiagnostic)
@@ -392,7 +392,7 @@ func (s *RunLoop) finish(runErr error) (*review.RunResult, error) {
 		// identical to the DB finish-message details recorded by peakHoursStoppedFinishText (sessions why / diff, etc.).
 		var peakErr *usage.PeakHoursError
 		if errors.As(runErr, &peakErr) {
-			fmt.Fprintf(s.stderr, "\n%s\n\n", usage.PeakHoursGuidance(peakErr))
+			fmt.Fprintf(s.stderr, "\n%s\n\n", usage.PeakHoursGuidance(peakErr, s.overrides.ResumePlace))
 		}
 		if isCanceled {
 			slog.Debug("Non-interactive: agent processing cancelled", "session_id", s.sess.ID)

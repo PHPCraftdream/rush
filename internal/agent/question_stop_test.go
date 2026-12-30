@@ -114,7 +114,7 @@ func TestAwaitingAnswerGuidanceRoles(t *testing.T) {
 func TestAwaitingAnswerStoppedFinishText(t *testing.T) {
 	t.Run("generic error falls back gracefully", func(t *testing.T) {
 		underlying := errors.New("agent asked a question and is awaiting an answer (session sess-789): what now?")
-		msg, details := awaitingAnswerStoppedFinishText(underlying, "smart")
+		msg, details := awaitingAnswerStoppedFinishText(underlying, "smart", "")
 
 		if msg == "" {
 			t.Fatal("message must be non-empty — empty message looks identical to a voluntary finish")
@@ -136,7 +136,7 @@ func TestAwaitingAnswerStoppedFinishText(t *testing.T) {
 			Options:   []string{"staging", "prod"},
 			SessionID: "sess-abc",
 		}
-		msg, details := awaitingAnswerStoppedFinishText(err, "smart")
+		msg, details := awaitingAnswerStoppedFinishText(err, "smart", "")
 
 		if msg == "" {
 			t.Fatal("message must be non-empty")

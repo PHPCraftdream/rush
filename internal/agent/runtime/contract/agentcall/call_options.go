@@ -79,6 +79,8 @@ type CallOptions struct {
 	// worker, reviewer). Read by workerSubAgentActiveForCall to decide
 	// worker-slot preference for sub-agent builds.
 	ModelRole config.SelectedModelType
+	// ResumePlace goes into printed resume commands, see apprun.RunOverrides.
+	ResumePlace string
 
 	// RoleContract is the immutable custom-role snapshot selected for this
 	// logical execution. Treat it as immutable after publication; adapters and

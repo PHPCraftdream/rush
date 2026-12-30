@@ -545,10 +545,10 @@ func FinishMessage(cause Cause, toolMaxDuration, hardCap, idleTimeout, stallTime
 	}
 }
 
-func ComposeFinishBody(sessionID string, cause Cause, toolMaxDuration, hardCap, idleTimeout, stallTimeout time.Duration, provider string) string {
+func ComposeFinishBody(sessionID string, cause Cause, toolMaxDuration, hardCap, idleTimeout, stallTimeout time.Duration, provider, place string) string {
 	_, body := FinishMessage(cause, toolMaxDuration, hardCap, idleTimeout, stallTimeout, provider)
 	if cause == CauseHardCap {
-		body = fmt.Sprintf("%s\n\n%s", body, WatchdogResumeGuidance(sessionID, "--timeout-hard-cap"))
+		body = fmt.Sprintf("%s\n\n%s", body, WatchdogResumeGuidance(sessionID, "--timeout-hard-cap", place))
 	}
 	return body
 }

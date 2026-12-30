@@ -364,7 +364,7 @@ func (m *languageModel) streamWebSocketOnce(ctx context.Context, payload []byte,
 				_ = conn.Abort(err)
 				return true, false, nil
 			}
-			if allowRecovery && !state.acceptedOutput && webSocketChained(conn) && codexChainRejected(raw) {
+			if allowRecovery && !state.acceptedOutput && webSocketChained(conn) && codexChainRejected(raw) && !PolicyRefusalEvent(raw) {
 				// Nothing was generated or delivered: retire the connection
 				// (clearing its chain state) and let the caller resend in full.
 				slog.Debug("responses websocket chain rejected before output, retrying with a full frame", "provider", Name, "session_hash", session.HashID(conversation))

@@ -11,15 +11,21 @@ import (
 	"time"
 )
 
+// checkRunOutput mirrors the output summary of a check run.
+type checkRunOutput struct {
+	AnnotationsCount *int `json:"annotations_count"`
+}
+
 // checkRun mirrors GitHub's check-run object.
 type checkRun struct {
-	ID         int64  `json:"id"`
-	Name       string `json:"name"`
-	Status     string `json:"status"`
-	Conclusion string `json:"conclusion"`
-	HeadSHA    string `json:"head_sha"`
-	HTMLURL    string `json:"html_url"`
-	DetailsURL string `json:"details_url"`
+	ID         int64          `json:"id"`
+	Name       string         `json:"name"`
+	Status     string         `json:"status"`
+	Conclusion string         `json:"conclusion"`
+	HeadSHA    string         `json:"head_sha"`
+	HTMLURL    string         `json:"html_url"`
+	DetailsURL string         `json:"details_url"`
+	Output     checkRunOutput `json:"output"`
 }
 
 // checkRunsResponse mirrors the check-runs list payload.
@@ -28,27 +34,9 @@ type checkRunsResponse struct {
 	CheckRuns  []checkRun `json:"check_runs"`
 }
 
-// ghJobStep mirrors one step of an Actions job.
-type ghJobStep struct {
-	Name        string  `json:"name"`
-	Status      string  `json:"status"`
-	Conclusion  *string `json:"conclusion"`
-	StartedAt   *string `json:"started_at"`
-	CompletedAt *string `json:"completed_at"`
-	Number      int     `json:"number"`
-}
-
-// ghJob mirrors an Actions job detail payload.
+// ghJob is the part of an Actions job detail payload that is used here.
 type ghJob struct {
-	ID          int64       `json:"id"`
-	RunID       int64       `json:"run_id"`
-	Status      string      `json:"status"`
-	Conclusion  string      `json:"conclusion"`
-	RunnerID    *int64      `json:"runner_id"`
-	RunnerName  *string     `json:"runner_name"`
-	StartedAt   *string     `json:"started_at"`
-	CompletedAt *string     `json:"completed_at"`
-	Steps       []ghJobStep `json:"steps"`
+	RunID int64 `json:"run_id"`
 }
 
 // ghAnnotation mirrors one check-run annotation.
@@ -67,54 +55,24 @@ func (c checkRun) url() string {
 	return c.DetailsURL
 }
 
-// isNotAcquired reports whether a completed check run is a cancelled job
-// that no runner ever picked up ("The job was not acquired by Runner").
-// Signals read from the GitHub API:
-//  1. the check run conclusion is "cancelled";
-//  2. the Actions job detail has no runner: runner_id is null or 0 and
-//     runner_name is null or empty;
-//  3. the Actions job detail has no started step: every step's started_at
-//     is null/empty and no step is in_progress or completed;
-//  4. the check-run annotations carry GitHub's own text containing
-//     "not acquired by Runner" (case-insensitive).
-//
-// Signal 1 is required; 2+3 together or 4 classify the run as not
-// acquired. Any other cancelled job stays an ordinary failed check.
-func isNotAcquired(conclusion string, job *ghJob, annotations []ghAnnotation) bool {
-	if strings.ToLower(strings.TrimSpace(conclusion)) != "cancelled" {
+// isNotAcquired reports whether GitHub itself says that no runner took the
+// cancelled job. A job without a runner proves nothing: a run that a person
+// cancelled in the queue looks the same.
+func isNotAcquired(conclusion string, annotations []ghAnnotation) bool {
+	if !isCancelled(conclusion) {
 		return false
 	}
-	if job != nil && jobHasNoRunner(job) && jobHasNoStartedStep(job) {
-		return true
-	}
-	var sb strings.Builder
 	for _, a := range annotations {
-		sb.WriteString(a.Message)
-		sb.WriteString("\n")
-		sb.WriteString(a.Title)
-		sb.WriteString("\n")
-		sb.WriteString(a.RawDetails)
-		sb.WriteString("\n")
-	}
-	return strings.Contains(strings.ToLower(sb.String()), "not acquired by runner")
-}
-
-// jobHasNoRunner implements signal 2: the job never reached a runner.
-func jobHasNoRunner(job *ghJob) bool {
-	return (job.RunnerID == nil || *job.RunnerID == 0) &&
-		(job.RunnerName == nil || strings.TrimSpace(*job.RunnerName) == "")
-}
-
-// jobHasNoStartedStep implements signal 3: no step ever started.
-func jobHasNoStartedStep(job *ghJob) bool {
-	for _, s := range job.Steps {
-		status := strings.ToLower(strings.TrimSpace(s.Status))
-		if (s.StartedAt != nil && strings.TrimSpace(*s.StartedAt) != "") ||
-			status == "in_progress" || status == "completed" {
-			return false
+		message := strings.ToLower(strings.Join(strings.Fields(a.Message), " "))
+		if strings.HasPrefix(message, "the job was not acquired by runner") {
+			return true
 		}
 	}
-	return true
+	return false
+}
+
+func isCancelled(conclusion string) bool {
+	return strings.EqualFold(strings.TrimSpace(conclusion), "cancelled")
 }
 
 // jobClassification caches how one cancelled check run was classified.
@@ -122,6 +80,7 @@ type jobClassification struct {
 	checked     bool
 	notAcquired bool
 	runID       int64
+	cancelledBy string
 }
 
 // waiter drives the rate-limited polling loop.
@@ -145,6 +104,7 @@ type waiter struct {
 
 	jobCache       map[int64]jobClassification
 	rerunAttempted map[int64]bool
+	skipReported   map[string]bool
 	rerunCount     int
 	reruns         []rerunRecord
 }
@@ -287,59 +247,162 @@ func (w *waiter) pollOnce(ctx context.Context) (notModified bool, err error) {
 	return false, nil
 }
 
-// classifyCancelled inspects each cancelled check run once and caches it.
+// classifyCancelled reads why each cancelled job of this attempt ended. A person's
+// cancellation, or annotations that cannot be read, on any job of a run decides
+// about the whole run.
 func (w *waiter) classifyCancelled(ctx context.Context) error {
+	w.jobCache = make(map[int64]jobClassification)
+	cancelledRuns := make(map[int64]bool)
+	actors := make(map[int64]string)
+	unreadable := make(map[int64]bool)
 	for _, c := range w.checks {
-		if strings.ToLower(strings.TrimSpace(c.Conclusion)) != "cancelled" {
-			continue
-		}
-		if w.jobCache[c.ID].checked {
+		if !isCancelled(c.Conclusion) {
 			continue
 		}
 		var warnings []string
-		var job *ghJob
-		var runID int64
-		jobEndpoint := fmt.Sprintf("repos/%s/actions/jobs/%d", repoAPIRoot(w.opts.repo), c.ID)
-		out, err := runGh(ctx, "api", jobEndpoint)
+		runID, warning, err := w.readRunID(ctx, c)
 		if err != nil {
-			if ctx.Err() != nil {
-				return fmt.Errorf("fetching job detail for check run %d: %w", c.ID, err)
-			}
-			warnings = append(warnings, err.Error())
-		} else if out.code == 0 {
-			var j ghJob
-			if uerr := json.Unmarshal([]byte(strings.TrimSpace(out.stdout)), &j); uerr != nil {
-				warnings = append(warnings, fmt.Sprintf("job detail decode: %v", uerr))
-			} else {
-				job = &j
-				runID = j.RunID
-			}
-		} else if !looksLikeNotFound(out) {
-			warnings = append(warnings, describeGhFailure([]string{"api", jobEndpoint}, out))
+			return err
 		}
-		var annotations []ghAnnotation
-		annEndpoint := fmt.Sprintf("repos/%s/check-runs/%d/annotations", repoAPIRoot(w.opts.repo), c.ID)
-		annOut, err := runGh(ctx, "api", annEndpoint)
+		if warning != "" {
+			warnings = append(warnings, warning)
+		}
+		annotations, warning, err := w.readAnnotations(ctx, c.ID)
 		if err != nil {
-			if ctx.Err() != nil {
-				return fmt.Errorf("fetching annotations for check run %d: %w", c.ID, err)
-			}
-			warnings = append(warnings, err.Error())
-		} else if annOut.code == 0 {
-			if uerr := json.Unmarshal([]byte(strings.TrimSpace(annOut.stdout)), &annotations); uerr != nil {
-				warnings = append(warnings, fmt.Sprintf("annotations decode: %v", uerr))
-			}
-		} else if !looksLikeNotFound(annOut) {
-			warnings = append(warnings, describeGhFailure([]string{"api", annEndpoint}, annOut))
+			return err
 		}
-		ok := isNotAcquired(c.Conclusion, job, annotations)
-		w.jobCache[c.ID] = jobClassification{checked: true, notAcquired: ok, runID: runID}
-		if len(warnings) > 0 && !ok {
-			fmt.Fprintf(w.stderr, "warning: cancelled check run %q (id %d) details could not be read (%s); treating it as a failed check\n",
+		if warning != "" {
+			warnings = append(warnings, warning)
+			unreadable[runID] = true
+		}
+		actor := cancelledBy(annotations)
+		if actor != "" {
+			actors[runID] = actor
+		}
+		cancelledRuns[runID] = true
+		w.jobCache[c.ID] = jobClassification{
+			checked: true, runID: runID, cancelledBy: actor,
+			notAcquired: actor == "" && isNotAcquired(c.Conclusion, annotations),
+		}
+		if len(warnings) > 0 {
+			fmt.Fprintf(w.stderr, "warning: cancelled check run %q (id %d) details could not be read (%s)\n",
 				c.Name, c.ID, strings.Join(warnings, "; "))
 		}
 	}
+	for _, c := range w.checks {
+		runID := actionsRunID(c.url())
+		if isCancelled(c.Conclusion) || runID == 0 || !cancelledRuns[runID] ||
+			(c.Output.AnnotationsCount != nil && *c.Output.AnnotationsCount == 0) {
+			continue
+		}
+		annotations, warning, err := w.readAnnotations(ctx, c.ID)
+		if err != nil {
+			return err
+		}
+		if warning != "" {
+			unreadable[runID] = true
+			fmt.Fprintf(w.stderr, "warning: annotations of check run %q (id %d) could not be read (%s)\n", c.Name, c.ID, warning)
+		}
+		if actor := cancelledBy(annotations); actor != "" {
+			actors[runID] = actor
+		}
+	}
+	for id, class := range w.jobCache {
+		if class.runID == 0 {
+			continue // no known run: the job speaks only for itself
+		}
+		if actor := actors[class.runID]; actor != "" {
+			class.cancelledBy = actor
+		}
+		class.notAcquired = class.notAcquired && class.cancelledBy == "" && !unreadable[class.runID]
+		w.jobCache[id] = class
+	}
 	return nil
+}
+
+// readRunID returns the workflow run of a check run, 0 when it is not known.
+func (w *waiter) readRunID(ctx context.Context, c checkRun) (int64, string, error) {
+	fallback := actionsRunID(c.url())
+	endpoint := fmt.Sprintf("repos/%s/actions/jobs/%d", repoAPIRoot(w.opts.repo), c.ID)
+	out, err := runGh(ctx, "api", endpoint)
+	if err != nil {
+		if ctx.Err() != nil {
+			return 0, "", fmt.Errorf("fetching job detail for check run %d: %w", c.ID, err)
+		}
+		return fallback, err.Error(), nil
+	}
+	if out.code != 0 {
+		if looksLikeNotFound(out) {
+			return fallback, "", nil
+		}
+		return fallback, describeGhFailure([]string{"api", endpoint}, out), nil
+	}
+	var job ghJob
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out.stdout)), &job); err != nil {
+		return fallback, fmt.Sprintf("job detail decode: %v", err), nil
+	}
+	if job.RunID == 0 {
+		return fallback, "", nil
+	}
+	return job.RunID, "", nil
+}
+
+// readAnnotations returns all annotations, or a warning when they cannot be read.
+func (w *waiter) readAnnotations(ctx context.Context, id int64) ([]ghAnnotation, string, error) {
+	endpoint := fmt.Sprintf("repos/%s/check-runs/%d/annotations", repoAPIRoot(w.opts.repo), id)
+	var annotations []ghAnnotation
+	for page := 1; ; page++ {
+		pageEndpoint := endpoint
+		if page > 1 {
+			pageEndpoint = fmt.Sprintf("%s?page=%d", endpoint, page)
+		}
+		out, err := runGh(ctx, "api", pageEndpoint)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, "", fmt.Errorf("fetching annotations for check run %d: %w", id, err)
+			}
+			return nil, err.Error(), nil
+		}
+		if out.code != 0 {
+			return nil, describeGhFailure([]string{"api", pageEndpoint}, out), nil
+		}
+		var pageAnnotations []ghAnnotation
+		if err := json.Unmarshal([]byte(strings.TrimSpace(out.stdout)), &pageAnnotations); err != nil {
+			return nil, fmt.Sprintf("annotations decode: %v", err), nil
+		}
+		annotations = append(annotations, pageAnnotations...)
+		if len(pageAnnotations) < 30 {
+			return annotations, "", nil
+		}
+	}
+}
+
+// cancelledBy returns the @login of the person who cancelled the run, or "".
+func cancelledBy(annotations []ghAnnotation) string {
+	const prefix = "The run was canceled by @"
+	for _, annotation := range annotations {
+		message := strings.Join(strings.Fields(annotation.Message), " ")
+		if strings.HasPrefix(message, prefix) && strings.HasSuffix(message, ".") {
+			actor := strings.TrimSuffix(strings.TrimPrefix(message, prefix), ".")
+			if actor != "" && !strings.Contains(actor, " ") {
+				return "@" + actor
+			}
+		}
+	}
+	return ""
+}
+
+// actionsRunID reads the run id from a job link (.../actions/runs/<id>/job/<id>).
+func actionsRunID(link string) int64 {
+	_, rest, ok := strings.Cut(link, "/actions/runs/")
+	if !ok {
+		return 0
+	}
+	if end := strings.IndexAny(rest, "/?#"); end >= 0 {
+		rest = rest[:end]
+	}
+	id, _ := strconv.ParseInt(rest, 10, 64)
+	return id
 }
 
 // rerunNotAcquired reruns runs with not-acquired jobs within the budget.
@@ -348,25 +411,40 @@ func (w *waiter) rerunNotAcquired(ctx context.Context) (continued bool, err erro
 		return false, nil
 	}
 	byRun := make(map[int64][]int64)
+	blocked := make(map[int64]string)
 	for _, c := range w.checks {
 		class, ok := w.jobCache[c.ID]
-		if !ok || !class.checked || !class.notAcquired || class.runID <= 0 {
+		if !ok || !class.checked {
 			continue
 		}
-		if w.rerunAttempted[c.ID] {
-			continue
+		switch {
+		case class.notAcquired:
+			if class.runID > 0 && !w.rerunAttempted[c.ID] {
+				byRun[class.runID] = append(byRun[class.runID], c.ID)
+			}
+		case class.runID == 0:
+			w.reportSkip(fmt.Sprintf("check %q", c.Name), class.cancelledBy)
+		case blocked[class.runID] == "":
+			blocked[class.runID] = class.cancelledBy
 		}
-		byRun[class.runID] = append(byRun[class.runID], c.ID)
 	}
-	runIDs := make([]int64, 0, len(byRun))
+	runIDs := make([]int64, 0, len(byRun)+len(blocked))
+	for id := range blocked {
+		runIDs = append(runIDs, id)
+		delete(byRun, id)
+	}
 	for id := range byRun {
 		runIDs = append(runIDs, id)
 	}
 	sort.Slice(runIDs, func(i, j int) bool { return runIDs[i] < runIDs[j] })
 	anySuccess := false
 	for _, runID := range runIDs {
+		if actor, ok := blocked[runID]; ok {
+			w.reportSkip(fmt.Sprintf("run %d", runID), actor)
+			continue
+		}
 		if w.rerunCount >= w.opts.rerunUnacquired {
-			break
+			continue
 		}
 		w.rerunCount++
 		args := []string{"run", "rerun", strconv.FormatInt(runID, 10), "--failed"}
@@ -405,11 +483,26 @@ func (w *waiter) rerunNotAcquired(ctx context.Context) (continued bool, err erro
 	}
 	if anySuccess {
 		w.etag = ""
+		w.jobCache = make(map[int64]jobClassification) // it describes the previous attempt
 		w.hasChecks = false
 		w.checks = nil
 		return true, nil
 	}
 	return false, nil
+}
+
+// reportSkip says once why a requested rerun is not done.
+func (w *waiter) reportSkip(what, actor string) {
+	reason := "it is not known why it was cancelled"
+	if actor != "" {
+		reason = "cancelled by " + actor
+	}
+	line := what + " is not rerun: " + reason
+	if w.skipReported[line] {
+		return
+	}
+	w.skipReported[line] = true
+	fmt.Fprintln(w.stderr, line)
 }
 
 // wait runs the poll loop until terminal or timeout.
@@ -536,9 +629,17 @@ func (w *waiter) checkOutcome(c checkRun) (string, int64) {
 	switch strings.ToLower(strings.TrimSpace(c.Conclusion)) {
 	case "success", "neutral", "skipped":
 		return outcomeOK, 0
-	}
-	if class, ok := w.jobCache[c.ID]; ok && class.checked && class.notAcquired {
-		return outcomeNotAcquired, class.runID
+	case "cancelled":
+		class := w.jobCache[c.ID]
+		switch {
+		case class.notAcquired:
+			return outcomeNotAcquired, class.runID
+		case w.allowFail[c.Name]:
+			return outcomeAllowedFailure, class.runID
+		case class.cancelledBy != "":
+			return outcomeCancelled, class.runID
+		}
+		return outcomeUnknown, class.runID
 	}
 	if w.allowFail[c.Name] {
 		return outcomeAllowedFailure, 0
@@ -559,9 +660,12 @@ func (w *waiter) buildResult(forced string) waitResult {
 		outcome, runID := w.checkOutcome(c)
 		rc.Outcome = outcome
 		rc.RunID = runID
+		if class, ok := w.jobCache[c.ID]; ok {
+			rc.CancelledBy = class.cancelledBy
+		}
 		res.Checks = append(res.Checks, rc)
 		switch outcome {
-		case outcomeFailed:
+		case outcomeFailed, outcomeCancelled, outcomeUnknown:
 			res.Failed = append(res.Failed, rc)
 		case outcomeAllowedFailure:
 			res.AllowedFailures = append(res.AllowedFailures, rc)
