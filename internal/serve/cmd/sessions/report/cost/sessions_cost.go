@@ -133,22 +133,23 @@ func sessionsCostCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Com
 	}
 	sessions = visible
 
-	// Apply --since filter. #1130: a root's activity is its subtree's — a
-	// busy child keeps the root visible even though the root row itself is
-	// idle, without the child ever writing the parent's updated_at.
+	// A root's activity is its subtree's (#1130). Read it once per session:
+	// --since filters on it, --by day and --by session show it.
+	var cutoff int64
 	if sinceStr != "" {
 		sinceDur, err := cmdkit.ParseSinceDuration(sinceStr)
 		if err != nil {
 			return fmt.Errorf("--since: %w", err)
 		}
-		cutoff := time.Now().Add(-sinceDur).Unix()
+		cutoff = time.Now().Add(-sinceDur).Unix()
+	}
+	if sinceStr != "" || by == "day" || by == "session" {
 		filtered := sessions[:0]
 		for _, s := range sessions {
-			active, err := a.Sessions.SubtreeUpdatedAt(cmd.Context(), s.ID)
-			if err != nil {
-				active = s.UpdatedAt
+			if active, err := a.Sessions.SubtreeUpdatedAt(cmd.Context(), s.ID); err == nil {
+				s.UpdatedAt = active
 			}
-			if active >= cutoff {
+			if sinceStr == "" || s.UpdatedAt >= cutoff {
 				filtered = append(filtered, s)
 			}
 		}

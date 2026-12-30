@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -132,6 +133,78 @@ func TestQueueRunCmdRun_ForwardsDataDirToSpawnedChild(t *testing.T) {
 	require.True(t, found, "spawned child argv must include --data-dir: %v", capturedArgs)
 
 	waitForSQLiteHandleRelease(t, explicitDataDir)
+}
+
+// Breaking edit: format --max-cost with %.4f again.
+func TestQueueRunMaxCostPreservesPrecisionAcrossReopen(t *testing.T) {
+	env := newQueueTestEnv(t)
+	cases := []struct {
+		session string
+		cost    string
+		want    string
+	}{
+		{session: "cost-four", cost: "0.00004", want: "0.00004"},
+		{session: "cost-six", cost: "0.00006", want: "0.00006"},
+		{session: "cost-absent"},
+	}
+	ids := make(map[string]string, len(cases))
+	for _, tc := range cases {
+		flags := map[string]string{
+			"session":    tc.session,
+			"max-cost":   "0",
+			"max-tokens": "0",
+			"timeout":    "0s",
+		}
+		if tc.cost != "" {
+			flags["max-cost"] = tc.cost
+		}
+		ids[tc.session] = addPrompt(t, env, "cost limit "+tc.session, flags)
+	}
+
+	// Close and reopen the store before checking persisted limits or running children.
+	db, q := openStore(t, env)
+	t.Cleanup(func() { _ = db.Close() })
+	for _, tc := range cases {
+		stored, err := q.Get(context.Background(), ids[tc.session])
+		require.NoError(t, err)
+		if tc.cost == "" {
+			assert.Zero(t, stored.MaxCost)
+		} else {
+			assert.Equal(t, mustParseQueueCost(t, tc.cost), stored.MaxCost)
+		}
+	}
+	require.NoError(t, db.Close())
+
+	var mu sync.Mutex
+	childArgs := make(map[string][]string, len(cases))
+	queueTaskExecOverride = func(args []string, cwd, prompt string) ([]byte, error) {
+		session := argValue(args, "--session")
+		mu.Lock()
+		childArgs[session] = append([]string(nil), args...)
+		mu.Unlock()
+		return []byte(`{"exit_reason":"done"}`), nil
+	}
+	t.Cleanup(func() { queueTaskExecOverride = nil })
+	require.NoError(t, runQueue(t, env))
+
+	mu.Lock()
+	defer mu.Unlock()
+	for _, tc := range cases {
+		args, ok := childArgs[tc.session]
+		require.True(t, ok, "missing child invocation for %s", tc.session)
+		if tc.want == "" {
+			assert.NotContains(t, args, "--max-cost")
+		} else {
+			assert.Equal(t, tc.want, argValue(args, "--max-cost"), "child max-cost for %s", tc.session)
+		}
+	}
+}
+
+func mustParseQueueCost(t *testing.T, value string) float64 {
+	t.Helper()
+	cost, err := strconv.ParseFloat(value, 64)
+	require.NoError(t, err)
+	return cost
 }
 
 // TestQueueListJSONPromptPreviewTruncation is the regression test for the
