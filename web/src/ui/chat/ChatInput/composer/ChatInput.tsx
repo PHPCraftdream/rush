@@ -30,6 +30,7 @@ import { readFileAsBase64 } from "../attachments/readFileAsBase64";
 import type { PendingAttachment } from "../attachments/PendingAttachment";
 import { slashQueryOf } from "../menus/slashQueryOf";
 import { toWireAttachments } from "../attachments/toWireAttachments";
+import { transitionSessionDrafts } from "./transitionSessionDrafts";
 import {
   attachmentsOf,
   contentOf,
@@ -71,6 +72,10 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
     everConnected: false,
   };
 
+  private draftsBySession = new Map<string, string>();
+
+  private sessionID = currentSessionID();
+
   private readonly textareaRef = createRef<HTMLTextAreaElement>();
 
   private readonly fileInputRef = createRef<HTMLInputElement>();
@@ -92,9 +97,12 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
   /** Reset recall when the session changes — the prompts list is per-session. */
   @bind
   protected resetRecall(): void {
-    const { histIdx, stash, historyOpen } = this.state;
-    if (histIdx === -1 && stash === "" && !historyOpen) return;
-    this.setState({ histIdx: -1, stash: "", historyOpen: false });
+    const activeSessionID = currentSessionID();
+    if (activeSessionID === this.sessionID) return;
+    const transition = transitionSessionDrafts(this.state, this.draftsBySession, this.sessionID, activeSessionID);
+    this.draftsBySession = transition.drafts;
+    this.sessionID = activeSessionID;
+    this.setState({ text: transition.text, histIdx: -1, stash: "", historyOpen: false });
   }
 
   /** Focuses the textarea once a session is active. */
@@ -527,7 +535,7 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
     if (e.key === "ArrowUp") {
       const last = Math.max(myPromptsComputed.get().length - 1, 0);
       e.preventDefault();
-      this.setState((s) => ({ histIdx: Math.min(s.histIdx + 1, last) }));
+      this.setState((s) => ({ histIdx: Math.min(s.histIdx + 1, last), stash: s.histIdx === -1 ? s.text : s.stash }));
       return true;
     }
     if (e.key === "Enter" && !e.shiftKey) {

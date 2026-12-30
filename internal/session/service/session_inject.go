@@ -501,6 +501,8 @@ func (s *service) ReconcileInterruptInjectEnqueue(ctx context.Context, inject Pe
 // everything from srcID into a new top-level session". See the Service
 // interface doc on ForkSessionTx for the zero-value default of each field.
 type ForkOptions struct {
+	// Snapshot receives the source message count from the source transaction.
+	Snapshot *ForkSnapshot
 	// NewID is the caller-chosen ID for the forked session. Empty means
 	// generate a fresh uuid.New().String().
 	NewID string
@@ -530,27 +532,13 @@ func (s *service) ForkSession(ctx context.Context, srcID, title string) (Session
 }
 
 // ForkSessionTx clones srcID into a brand-new session in a single DB
-// transaction. It creates a fresh session row, copies the source's models,
-// system prompt, reasoning effort, and todos/deleted_todos, and copies the
-// first o.LimitMsgs messages (or all of them, when o.LimitMsgs is 0)
-// verbatim — all inside one tx so a failure at any point (e.g. the Nth
-// message copy) rolls back the new session row and every message copied so
-// far. The caller gets an error and no half-built fork is left behind.
-// Mirrors the transactional shape of Delete and TransferChildCostToParent.
-//
-// See the Service interface doc on ForkSessionTx for ForkOptions defaults
-// and the pubsub-publish contract (this method does NOT publish; callers do).
+// transaction. It copies the source's models, prompts, and other settings,
+// plus the first o.LimitMsgs messages (or all messages when zero). Partial
+// forks clear current todos/tombstones; full forks inherit both.
 func (s *service) ForkSessionTx(ctx context.Context, srcID string, o ForkOptions) (Session, int, error) {
 	return s.fork(ctx, o, func(tx *sql.Tx) (ForkSource, error) {
 		return s.readForkSource(ctx, tx, srcID, o.LimitMsgs)
 	})
-}
-
-// ForkSource is a snapshot of the session to fork.
-type ForkSource struct {
-	session  db.Session
-	messages []db.Message
-	marked   bool // the source or an ancestor requires a credential
 }
 
 // ReadForkSource snapshots srcID; limit is ForkOptions.LimitMsgs.
@@ -617,6 +605,7 @@ func (s *service) readForkSource(ctx context.Context, tx *sql.Tx, srcID string, 
 		return none, fmt.Errorf("list source messages: %w", err)
 	}
 
+	messageCount := len(srcMsgs)
 	// 0 copies everything, also from an empty source; otherwise 1..len(srcMsgs).
 	if limit == 0 {
 		limit = len(srcMsgs)
@@ -651,7 +640,7 @@ func (s *service) readForkSource(ctx context.Context, tx *sql.Tx, srcID string, 
 		}
 		ancestorID = parentID.String
 	}
-	return ForkSource{session: src, messages: srcMsgs, marked: marked}, nil
+	return ForkSource{session: src, messages: srcMsgs, messageCount: messageCount, marked: marked}, nil
 }
 
 func (s *service) fork(ctx context.Context, o ForkOptions, read func(*sql.Tx) (ForkSource, error)) (Session, int, error) {
@@ -676,6 +665,9 @@ func (s *service) fork(ctx context.Context, o ForkOptions, read func(*sql.Tx) (F
 		return Session{}, 0, err
 	}
 	src, srcMsgs := source.session, source.messages
+	if o.Snapshot != nil {
+		o.Snapshot.SourceMessageCount = source.messageCount
+	}
 
 	resolvedTitle := o.Title
 	if resolvedTitle == "" {
@@ -757,10 +749,14 @@ func (s *service) fork(ctx context.Context, o ForkOptions, read func(*sql.Tx) (F
 	}); err != nil {
 		return Session{}, 0, fmt.Errorf("copy worker/reviewer reasoning effort into fork: %w", err)
 	}
+	// Session columns hold the live list and deletion tombstones; snapshot
+	// notices live in the transcript. Partial forks keep history but clear
+	// both current todo columns.
+	todos, deletedTodos := source.todoState()
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE sessions SET todos = ?, deleted_todos = ?, updated_at = strftime('%s', 'now') WHERE id = ?`,
-		src.Todos,
-		src.DeletedTodos,
+		todos,
+		deletedTodos,
 		forkID,
 	); err != nil {
 		return Session{}, 0, fmt.Errorf("copy todos into fork: %w", err)

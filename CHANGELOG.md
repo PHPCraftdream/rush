@@ -8,6 +8,14 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- A sequential batch with `on_fail: stop` skips every step after one whose condition cannot be evaluated; before, a later step could end as failed too.
+
+- `rush sessions fork --at N` starts with an empty todo list instead of the tasks that were created after message N.
+
+- A pinned tool result stays visible to the model after the conversation is compacted; before, it was dropped because the call it answered had been deleted.
+
+- Web UI: a pasted copy of a job notice is an ordinary message; every session keeps its own draft; a path in the settings is not lost when the connection is down.
+
 - `rush sessions cost --by day` and `--by session` use the time of the whole session tree; the queue keeps small `--max-cost` limits exactly; `rush sessions gc` and `--since` refuse an age that is out of range.
 
 - MCP tools: large integers in the arguments reach the server exactly; a schema keeps the conditions that stand next to a `$ref`, and a property whose reference is not expanded keeps its type instead of becoming an object.
