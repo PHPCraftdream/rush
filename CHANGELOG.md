@@ -12,6 +12,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 - `rush worktree list`, `remove`, `prune`, `merge` and the publishing commands see live runs of a project whose data is in the user folder; before, they looked only in `<main>/.rush` and could remove the worktree of a live run.
 
+- Windows: a session that ends while another process reads its lock data no longer keeps the PID of its finished process.
+
 - `rush sessions kill`, `cancel` and `reset --force` with a relative `--cwd` clear the queue of the session they stop, not that of a nested folder of the same name.
 
 - `rush run --json --until-review-pass` prints one JSON object when it is stopped between attempts, with `exit_reason: "stopped"`. A run that never gets a slot replaces the `--out` file instead of leaving an older result there.

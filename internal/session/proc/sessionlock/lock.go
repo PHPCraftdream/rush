@@ -1,6 +1,7 @@
 package sessionlock
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -571,10 +572,10 @@ func clearHolderMetadataSynced(path, expectedGeneration string, syncFile func(*o
 	// The sidecars go first, right after the check: the fsync below can
 	// outlast releaseMetadataCleanupBound, and an owner that acquired
 	// meanwhile must keep its own sidecars.
-	if err := os.Remove(pidSidecarPath(path)); err != nil && !os.IsNotExist(err) {
+	if err := dropSidecar(pidSidecarPath(path)); err != nil {
 		slog.Warn("session lock: failed to remove PID sidecar on release", "path", path, "err", err)
 	}
-	if err := os.Remove(generationSidecarPath(path)); err != nil && !os.IsNotExist(err) {
+	if err := dropSidecar(generationSidecarPath(path)); err != nil {
 		slog.Warn("session lock: failed to remove generation sidecar on release", "path", path, "err", err)
 	}
 	// Reopen the file just for metadata operations.
@@ -592,6 +593,20 @@ func clearHolderMetadataSynced(path, expectedGeneration string, syncFile func(*o
 	} else {
 		_ = syncFile(f)
 	}
+}
+
+// dropSidecar removes a sidecar, or empties it: Windows refuses to remove a file
+// that another process is reading, but not to write it. A retry instead would
+// give a new owner time to write its own sidecar first.
+func dropSidecar(path string) error {
+	err := os.Remove(path)
+	if err == nil || os.IsNotExist(err) {
+		return nil
+	}
+	if truncErr := os.Truncate(path, 0); truncErr != nil && !os.IsNotExist(truncErr) {
+		return errors.Join(err, truncErr)
+	}
+	return nil
 }
 
 // logStaleDiagnostics logs (without touching the file) whether the lock
