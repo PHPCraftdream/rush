@@ -22,6 +22,7 @@ jobs:
           - os: ubuntu-latest
             package: ./internal/serve/server/server
             tests: '^Test(ListenerReportOnlyOnFailure|ListenerSnapshotCountsConnectionStates)$'
+            count: 2
             race: '-race'
             mutants: true
           # TestPanicTimelineReportsOnlyOnFailure lives here since the hub split;
@@ -30,6 +31,7 @@ jobs:
           - os: ubuntu-latest
             package: ./internal/serve/server/hub
             tests: '^TestPanicTimelineReportsOnlyOnFailure$'
+            count: 1
             race: '-race'
             mutants: true
           # The two rerun panic-window probes moved here with the rerun handler.
@@ -40,11 +42,13 @@ jobs:
           - os: ubuntu-latest
             package: ./internal/serve/server/ws/wsapi
             tests: '^TestHandleRerunMessage_PanicBeforeHandoff(ReleasesReservation|RecreatesPrompt)$'
+            count: 2
             race: '-race'
             mutants: false
           - os: windows-latest
             package: ./internal/session/run/sessionrun
             tests: '^TestReleaseGate_P350_QueuedNotExecuted'
+            count: 2
             race: ''
             mutants: true
     runs-on: ${{ matrix.os }}
@@ -69,14 +73,17 @@ jobs:
           TEST_PACKAGE: ${{ matrix.package }}
           TEST_FILTER: ${{ matrix.tests }}
           RACE: ${{ matrix.race }}
+          TEST_COUNT: ${{ matrix.count }}
         run: |
           set -o pipefail
           go test $RACE -json -p 1 -parallel 1 -count=100 -timeout=25m -run "$TEST_FILTER" "$TEST_PACKAGE" 2>&1 | tee flake-probe.jsonl
           python -I - <<'PY'
           import json
+          import os
           from pathlib import Path
 
           markers = ('panic-window timeline:', 'listener failure report:', '--- pump failure report', '--- pump setup/cleanup failure report')
+          passed = {}
           for line in Path('flake-probe.jsonl').read_text().splitlines():
               try:
                   event = json.loads(line)
@@ -84,6 +91,13 @@ jobs:
                   continue
               if any(marker in event.get('Output', '') for marker in markers):
                   raise SystemExit('successful run emitted failure-only diagnostics: ' + event.get('Test', ''))
+              name = event.get('Test', '')
+              if event.get('Action') == 'pass' and name and '/' not in name:
+                  passed[name] = passed.get(name, 0) + 1
+          # A filter that matches nothing also exits 0.
+          if len(passed) != int(os.environ['TEST_COUNT']) or set(passed.values()) != {100}:
+              raise SystemExit(f'expected 100 passes of each test, got {passed}')
+          print(passed)
           PY
       - name: Upload test evidence
         if: always()
