@@ -88,7 +88,7 @@ func TestRunTimeoutCommittedFlag_Table(t *testing.T) {
 			cause := &agent.RunTimeoutCause{Duration: time.Minute, Source: "--timeout"}
 			cancel(cause)
 			defer cancel(nil)
-			_, err := classifyRunTimeout(ctx, tc.final, tc.err, "sess", "smart")
+			_, err := classifyRunTimeout(ctx, tc.final, tc.err, "sess", "resume")
 			var timeoutErr *RunTimeoutError
 			require.ErrorAs(t, err, &timeoutErr)
 			require.Equal(t, tc.wantOK, timeoutErr.CommittedResult)

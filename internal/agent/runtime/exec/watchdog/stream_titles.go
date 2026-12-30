@@ -33,16 +33,16 @@ const StreamStalledFinishTitle = "Stream stalled"
 // timeoutFlag is the flag name to suggest raising — "--timeout" for a
 // tool-timeout or run-timeout stop, "--timeout-hard-cap" for a hard-cap
 // stop — so the suggested command actually targets the limit that fired.
-func WatchdogResumeGuidance(sessionID, timeoutFlag string) string {
+func WatchdogResumeGuidance(sessionID, timeoutFlag, place string) string {
 	return fmt.Sprintf(
 		"This is not a crash — rush is intentionally stopping this turn "+
 			"because it ran too long. rush is exiting now; it will not retry "+
 			"on its own.\n\n"+
 			"If an orchestrating agent is driving this session: resume with a "+
 			"larger timeout:\n\n"+
-			"  rush run --role <this run's role> --session %s %s <larger-value> \"continue\"\n\n"+
+			"  rush run --role <this run's role>%s --session %s %s <larger-value> \"continue\"\n\n"+
 			"This is a normal continuation, not a retry from scratch — the "+
 			"session's context is intact.",
-		sessionID, timeoutFlag,
+		place, sessionID, timeoutFlag,
 	)
 }

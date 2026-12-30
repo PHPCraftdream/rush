@@ -115,7 +115,7 @@ func TestRunTimeoutParentDeadlineRemainsCanceled(t *testing.T) {
 	})
 	defer stop()
 	final := &RunResult{SessionID: "parent-deadline", ExitReason: "canceled"}
-	res, err := classifyRunTimeout(ctx, final, ctx.Err(), final.SessionID, "smart")
+	res, err := classifyRunTimeout(ctx, final, ctx.Err(), final.SessionID, "")
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.ErrorIs(t, context.Cause(ctx), context.DeadlineExceeded)
 	var timeoutErr *RunTimeoutError
