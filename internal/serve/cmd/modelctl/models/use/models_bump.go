@@ -36,7 +36,13 @@ are available), ` + "`bump`" + ` writes the new value.
 nothing to lower. At either end of the list, the command prints a message
 and exits 0 (not an error).
 
-Scoped like ` + "`rush models use`" + ` (` + "`--global`" + `/` + "`--local`" + `).`,
+Global scope is the default. ` + "`--global`" + ` targets global configuration;
+` + "`--local`" + ` targets the current workspace's ` + "`.rush/rush.ktav`" + ` configuration.
+A bump changes only a model explicitly stored in the selected scope. If the
+model is defined in the other scope, bump it there and set the stepped atom
+in the target scope with ` + "`rush models use`" + `. If the effective value comes
+from neither model file, set it in the target scope before bumping.
+`,
 	Args: cobra.ExactArgs(2),
 	Example: `
 # Step by step through a GLM-5.2 role: off -> high -> max.
@@ -72,14 +78,45 @@ rush models state   # see the full picture afterward
 		}
 		defer a.Shutdown()
 
-		modelatoms.WarnModelsEditedDirectly(a.Store().ModelsIntegrity())
+		store := a.Store()
+		modelatoms.WarnModelsEditedDirectly(store.ModelsIntegrity())
 
-		cfg := a.Config()
-		current, has := cfg.Models[slot]
-		if !has {
-			fmt.Fprintf(os.Stderr, "%s is not set in any scope — nothing to bump. Set it first with `rush models use`.\n", roleArg)
+		scopeModels, err := store.ReadAllModelsAtScope(scope)
+		if err != nil {
+			return fmt.Errorf("read %s scope: %w", scope, err)
+		}
+		currentInScope := scopeModels[slot]
+		if currentInScope == nil {
+			scopeFlag := "--global"
+			otherScope := config.ScopeWorkspace
+			otherScopeFlag := "--local"
+			if scope == config.ScopeWorkspace {
+				scopeFlag = "--local"
+				otherScope = config.ScopeGlobal
+				otherScopeFlag = "--global"
+			}
+			otherModels, otherErr := store.ReadAllModelsAtScope(otherScope)
+			if otherErr != nil {
+				return fmt.Errorf("read %s scope: %w", otherScope, otherErr)
+			}
+			if inherited := otherModels[slot]; inherited != nil {
+				fmt.Fprintf(os.Stderr,
+					"%s is set in %s scope (%s/%s), not %s scope — nothing to bump in the target scope. Bump it there with `rush models bump %s %s %s`, or set the stepped atom in the target scope with `rush models use %s --%s <atom>`.\n",
+					roleArg, otherScope, inherited.Provider, inherited.Model, scope, otherScopeFlag, roleArg, dirArg, scopeFlag, roleArg)
+				return nil
+			}
+			if effective, hasEffective := a.Config().Models[slot]; hasEffective && effective.Provider != "" && effective.Model != "" {
+				fmt.Fprintf(os.Stderr,
+					"%s resolves to inherited model %s/%s, but no model is stored in either global or workspace scope — nothing to bump. Set it in the target scope with `rush models use %s --%s <atom>`.\n",
+					roleArg, effective.Provider, effective.Model, scopeFlag, roleArg)
+				return nil
+			}
+			fmt.Fprintf(os.Stderr,
+				"%s is not set in either scope — nothing to bump. Set it in the target scope with `rush models use %s --%s <atom>`.\n",
+				roleArg, scopeFlag, roleArg)
 			return nil
 		}
+		current := *currentInScope
 
 		atomKey := modelatoms.LookupAtomForModel(current)
 		if atomKey == "" {
@@ -179,8 +216,8 @@ rush models state   # see the full picture afterward
 // NewBumpCmd returns a fresh command.
 func NewBumpCmd() *cobra.Command {
 	cmd := cmdkit.DeepFreshCmd(modelsBumpCmd)
-	cmd.Flags().Bool("global", false, "Target the global config (default when neither --global nor --local is given)")
-	cmd.Flags().Bool("local", false, "Target the workspace config (./.rush/rush.ktav)")
+	cmd.Flags().Bool("global", false, "Target the global config (default scope)")
+	cmd.Flags().Bool("local", false, "Target the current workspace config (.rush/rush.ktav)")
 	cmd.MarkFlagsMutuallyExclusive("global", "local")
 
 	return cmd

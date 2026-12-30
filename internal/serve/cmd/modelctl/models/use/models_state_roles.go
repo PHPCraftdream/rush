@@ -115,6 +115,8 @@ func customRoleRestoreCommands(global, local map[string]config.CustomRole) []str
 				if err == nil {
 					c += " --tools " + shellQuoteSpec(string(encoded))
 				}
+			} else {
+				c += " --inherit-tools"
 			}
 			cmds = append(cmds, c)
 		}
