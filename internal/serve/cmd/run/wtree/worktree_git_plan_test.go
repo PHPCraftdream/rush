@@ -379,6 +379,55 @@ func TestResolveWorktreeBase(t *testing.T) {
 	require.False(t, fromDefault)
 }
 
+func copyList(patterns ...string) func(string) ([]string, error) {
+	return func(string) ([]string, error) { return patterns, nil }
+}
+
+// Breaking line: `plan.Kind != WorktreePlanReuse` before the patterns are asked.
+func TestPrepareWorktreeCopyRunsOnlyForNewLane(t *testing.T) {
+	main, _ := makeWorktreeOriginTestRepo(t)
+	require.NoError(t, os.WriteFile(filepath.Join(main, ".env.local"), []byte("TOKEN=first\n"), 0o600))
+	var stderr strings.Builder
+	created, err := PrepareWorktree(context.Background(), main, "lane-copy", "", "", "", &stderr,
+		WithWorktreeCopy(copyList(".env.local")))
+	require.NoError(t, err)
+	require.NotNil(t, created.CopiedFiles)
+	require.Equal(t, 1, *created.CopiedFiles)
+
+	require.NoError(t, os.WriteFile(filepath.Join(main, "new-input.txt"), []byte("new input\n"), 0o600))
+	reused, err := PrepareWorktree(context.Background(), main, "lane-copy", "", "", "", &stderr,
+		WithWorktreeCopy(copyList(".env.local", "new-input.txt")))
+	require.NoError(t, err)
+	require.Nil(t, reused.CopiedFiles)
+	contents, err := os.ReadFile(filepath.Join(reused.Path, ".env.local"))
+	require.NoError(t, err)
+	require.Equal(t, "TOKEN=first\n", string(contents))
+	_, err = os.Stat(filepath.Join(reused.Path, "new-input.txt"))
+	require.True(t, os.IsNotExist(err))
+}
+
+// Breaking line: `if branchCreated` in rollbackCreatedWorktree; without it an existing branch is deleted.
+func TestPrepareWorktreeCopyFailureRollsBackWorktreeAndRetainsBranch(t *testing.T) {
+	main, _ := makeWorktreeOriginTestRepo(t)
+	wtTestGitRun(t, main, "branch", "lane-existing")
+	var stderr strings.Builder
+	_, err := PrepareWorktree(context.Background(), main, "lane-copy-fail", "", "lane-existing", "", &stderr,
+		WithWorktreeCopy(copyList("[")))
+	require.ErrorContains(t, err, "copy configured worktree files")
+	_, statErr := os.Stat(filepath.Join(main, WorktreeDirName, "lane-copy-fail"))
+	require.True(t, os.IsNotExist(statErr))
+	entries, listErr := ListGitWorktrees(context.Background(), main)
+	require.NoError(t, listErr)
+	for _, entry := range entries {
+		require.NotEqual(t,
+			filepath.Clean(filepath.FromSlash(entry.Path)),
+			filepath.Clean(filepath.Join(main, WorktreeDirName, "lane-copy-fail")))
+	}
+	exists, branchErr := gitcmd.BranchExists(context.Background(), main, "lane-existing")
+	require.NoError(t, branchErr)
+	require.True(t, exists)
+}
+
 // TestPrepareWorktreeDefaultBaseOption creates from the configured
 // option ref; Revert-check: ignore default_base and the new branch is
 // cut from HEAD instead of origin/main.

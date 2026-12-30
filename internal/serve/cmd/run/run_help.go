@@ -543,7 +543,19 @@ Git-worktree isolation:
                      segment ([a-z0-9][a-z0-9._-]*, no ".."), so a
                      worktree can only ever be created under
                      <main>/worktrees/. Without --session the session
-                     id is the slug. The run's stdout (the --json
+                     id is the slug. options.worktree.copy is resolved
+                     from the main checkout's config, with project consent
+                     checked there before copying. It takes main-relative
+                     paths/globs for new lanes only (not reuse); only
+                     untracked regular files copy, with 200-file/50-MB
+                     preflight limits and no overwrite. Leading ** visits
+                     eligible paths, except reserved paths and nested git
+                     repositories. Exact link paths fail; links reached by
+                     globs/directories are skipped with a summary. Secret-
+                     like names need an exact path entry. The JSON envelope
+                     adds copied_files when configured; stderr reports skips
+                     and unmatched patterns. ` + "`rush worktree commit --all`" + ` excludes copied paths.
+                     The run's stdout (the --json
                      envelope, or terse final answer) is copied to
                      <main>/.rush/stdin/<session>.out when non-empty;
                      captured stderr replaces .err after each run.

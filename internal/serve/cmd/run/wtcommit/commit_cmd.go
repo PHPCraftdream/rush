@@ -14,6 +14,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/run/wthooks"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtree/lanecopy"
 	"github.com/spf13/cobra"
 )
 
@@ -33,9 +34,9 @@ var commitCmd = &cobra.Command{
 		"never run):\n" +
 		"  --all              Stage every tracked change and every " +
 		"untracked file not ignored by .gitignore (`git add -A -- .` in " +
-		"the lane; no --force, so ignored files stay ignored). With " +
-		"--exclude it stages only the candidates the globs do not " +
-		"remove.\n" +
+		"the lane; no --force, so ignored files stay ignored), except " +
+		"lane-copy manifest paths. With --exclude it stages only the " +
+		"candidates the globs do not remove.\n" +
 		"  --paths <p>...     Repeatable. Stage exactly these paths, " +
 		"relative to the lane root, matched literally (no glob magic). A " +
 		"directory path expands to the status candidates under it.\n" +
@@ -73,9 +74,10 @@ var commitCmd = &cobra.Command{
 		"Refusals (exit code 1): unknown slug; detached HEAD; a merge or " +
 		"rebase in progress in the lane; a live session lock for the lane " +
 		"(unless --force); staged paths in the lane index outside the " +
-		"selection; an invalid, absolute or `..` path; a missing or " +
-		".gitignore-ignored path; an empty selection or nothing to commit " +
-		"(an empty commit is never created); a stale, missing, " +
+		"selection; pre-staged lane-copy paths; before-commit hooks " +
+		"staging lane-copy paths; an invalid, absolute or `..` path; a " +
+		"missing or .gitignore-ignored path; an empty selection or " +
+		"nothing to commit (an empty commit is never created); a stale, missing, " +
 		"synthesized or truncated last-run envelope; an invalid trailer; " +
 		"an invalid UTF-8, empty or unreadable message file; a commit " +
 		"hook rejection (git's output is printed verbatim to stderr and " +
@@ -89,7 +91,8 @@ var commitCmd = &cobra.Command{
 		"      --trailer <line>      Repeatable `Key: value` trailer " +
 		"appended as the last paragraph.\n" +
 		"      --all                 Stage every tracked change and every " +
-		"untracked file not ignored by .gitignore.\n" +
+		"untracked file not ignored by .gitignore, except lane-copy " +
+		"manifest paths.\n" +
 		"      --paths <p>...        Repeatable; stage exactly these " +
 		"lane-relative paths.\n" +
 		"      --from-last-run       Stage exactly changed_files + " +
@@ -140,8 +143,7 @@ func NewCommitCmd(live LiveProbe) *cobra.Command {
 			"Repeatable `Key: value` trailer line appended as the last "+
 				"paragraph of the message")
 		commitCmd.Flags().Bool("all", false,
-			"Stage every tracked change and every untracked file not "+
-				"ignored by .gitignore")
+			"Stage tracked changes and untracked files except lane-copy manifest paths")
 		commitCmd.Flags().StringArray("paths", nil,
 			"Repeatable paths relative to the lane root; stage exactly these")
 		commitCmd.Flags().Bool("from-last-run", false,
@@ -285,13 +287,25 @@ func runWorktreeCommit(cmd *cobra.Command, args []string, liveProbe LiveProbe) e
 		}
 	}
 
+	var copied map[string]bool
+	if allFlag {
+		copied, err = lanecopy.Copied(ctx, lane.Path)
+		if err != nil {
+			return err
+		}
+		if len(copied) > 0 {
+			if err := refusePreStagedCopied(ctx, lane.Path, copied); err != nil {
+				return err
+			}
+		}
+	}
 	// Build the selection and refuse pre-staged paths outside it BEFORE
 	// any staging: this command never resets the index.
 	var selected []string
 	stageAll := false
 	switch {
 	case allFlag:
-		selected, stageAll, err = allSelection(ctx, lane.Path, globs)
+		selected, stageAll, err = allSelection(ctx, lane.Path, globs, copied)
 		if err != nil {
 			return err
 		}
@@ -301,7 +315,7 @@ func runWorktreeCommit(cmd *cobra.Command, args []string, liveProbe LiveProbe) e
 			}
 			if len(selected) == 0 {
 				return fmt.Errorf("nothing to commit: selection is empty after " +
-					"--exclude (an empty commit is never created)")
+					"--exclude or lane-copy filtering (an empty commit is never created)")
 			}
 		}
 	case len(rawPaths) > 0:
@@ -338,6 +352,13 @@ func runWorktreeCommit(cmd *cobra.Command, args []string, liveProbe LiveProbe) e
 	} else if err := addPaths(ctx, lane.Path, selected); err != nil {
 		return err
 	}
+	var stagedBeforeHooks []string
+	if allFlag && len(copied) > 0 {
+		stagedBeforeHooks, err = stagedPaths(ctx, lane.Path)
+		if err != nil {
+			return err
+		}
+	}
 	hasStaged, quietOut, err := hasStagedChanges(ctx, lane.Path)
 	if err != nil {
 		if strings.TrimSpace(quietOut) != "" {
@@ -356,6 +377,11 @@ func runWorktreeCommit(cmd *cobra.Command, args []string, liveProbe LiveProbe) e
 	if err := wthooks.Run(ctx, lane.Path, wthooks.ConfigKeyBeforeCommit, hooks,
 		cmd.ErrOrStderr(), cmd.ErrOrStderr()); err != nil {
 		return fmt.Errorf("nothing was committed in worktree %s, the staged changes are left in its index: %w", slug, err)
+	}
+	if allFlag && len(copied) > 0 {
+		if err := refuseHookStagedCopied(ctx, lane.Path, copied, stagedBeforeHooks); err != nil {
+			return err
+		}
 	}
 	paths, err := stagedDiffStatus(ctx, lane.Path)
 	if err != nil {

@@ -496,20 +496,61 @@ func pathsSelection(ctx context.Context, wt string, rawPaths []string, globs []e
 }
 
 // allSelection builds the staging selection for --all: without exclude
-// globs it returns stageAll=true, meaning the caller stages everything
-// with `git add -A -- .`; with globs it returns the filtered candidate
-// file list (possibly empty). Excludes are also checked in the other
+// globs and copied files it returns stageAll=true, meaning the caller stages
+// everything with `git add -A -- .`; otherwise it returns the filtered
+// candidate file list (possibly empty). Excludes are also checked in the other
 // direction: pre-staged paths outside the selection are refused BEFORE
 // any staging, since this command never resets the index.
-func allSelection(ctx context.Context, wt string, globs []excludeGlob) (selected []string, stageAll bool, err error) {
-	if len(globs) == 0 {
+func allSelection(ctx context.Context, wt string, globs []excludeGlob, copied map[string]bool) ([]string, bool, error) {
+	if len(copied) == 0 && len(globs) == 0 {
 		return nil, true, nil
 	}
 	candidates, err := statusCandidates(ctx, wt)
 	if err != nil {
 		return nil, false, err
 	}
-	return applyExcludes(candidates, globs), false, nil
+	selected := applyExcludes(candidates, globs)
+	filtered := make([]string, 0, len(selected))
+	for _, candidate := range selected {
+		if !copied[candidate] {
+			filtered = append(filtered, candidate)
+		}
+	}
+	return filtered, false, nil
+}
+
+// refusePreStagedCopied rejects manifest paths already staged before this
+// command, regardless of the requested selection.
+func refusePreStagedCopied(ctx context.Context, wt string, copied map[string]bool) error {
+	staged, err := stagedPaths(ctx, wt)
+	if err != nil {
+		return err
+	}
+	for _, rel := range staged {
+		if copied[rel] {
+			return fmt.Errorf("lane-copy path %s is already staged; commit or unstage it first", rel)
+		}
+	}
+	return nil
+}
+
+// refuseHookStagedCopied rejects copied paths newly staged by before-commit
+// hooks, while preserving paths that were explicitly selected beforehand.
+func refuseHookStagedCopied(ctx context.Context, wt string, copied map[string]bool, stagedBeforeHooks []string) error {
+	before := make(map[string]bool, len(stagedBeforeHooks))
+	for _, rel := range stagedBeforeHooks {
+		before[rel] = true
+	}
+	staged, err := stagedPaths(ctx, wt)
+	if err != nil {
+		return err
+	}
+	for _, rel := range staged {
+		if copied[rel] && !before[rel] {
+			return fmt.Errorf("before-commit hook staged lane-copy path %s; refusing to commit copied files", rel)
+		}
+	}
+	return nil
 }
 
 // checkStagedWithinSelection refuses when the lane index already holds

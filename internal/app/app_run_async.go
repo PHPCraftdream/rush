@@ -190,7 +190,7 @@ func runNonInteractiveWithAsyncResults(env RunEnv, ctx context.Context, output i
 			HideSpinner: hideSpinner,
 		})
 		if final != nil {
-			final.SlotWaitMs = overrides.SlotWaitMs
+			final.SlotWaitMs, final.CopiedFiles = overrides.SlotWaitMs, overrides.CopiedFiles
 		}
 		if mode == RunModeJSON && final != nil {
 			if err := json.NewEncoder(output).Encode(final); err != nil {
@@ -311,7 +311,7 @@ func (l *cliLoop) runTurn(first bool) (*RunResult, *bytes.Buffer, error) {
 	})
 	result, err := l.host.executeRun(turnCtx, req)
 	if result != nil {
-		result.SlotWaitMs = l.overrides.SlotWaitMs
+		result.SlotWaitMs, result.CopiedFiles = l.overrides.SlotWaitMs, l.overrides.CopiedFiles
 	}
 	if cliLoopTurnDoneSeam != nil {
 		cliLoopTurnDoneSeam()

@@ -123,6 +123,9 @@ type WorktreeOptions struct {
 	// cannot set or widen it. Nil = all three commands refuse.
 	Publish *WorktreePublishOptions `json:"publish,omitempty" jsonschema:"description=Policy for the publish commands (rush worktree push/pr/land). Global config only: a project or workspace config cannot set or widen it. Absent = push, pr and land all refuse."`
 
+	// Copy is applied only when a new rush run worktree lane is created.
+	Copy []string `json:"copy,omitempty" jsonschema:"description=Main checkout relative paths or globs copied into a new worktree before rush run. Only untracked regular files. Maximum 200 files and 50 MB. Existing files are never overwritten. Links and reserved paths are not copied. Secret-like files are skipped unless exactly listed."`
+
 	// AfterSync holds hooks run by `rush worktree sync` after a
 	// successful merge.
 	AfterSync []WorktreeHook `json:"after_sync,omitempty" jsonschema:"description=Hooks run by rush worktree sync after a successful merge; each entry runs cmd (argv list with no shell) in the lane worktree directory then stages its paths with git add (never -f) and amends staged changes into the merge commit."`
@@ -137,6 +140,9 @@ type WorktreeOptions struct {
 func (w *WorktreeOptions) Validate() error {
 	if w == nil {
 		return nil
+	}
+	if err := validateWorktreeCopyPatterns(w.Copy); err != nil {
+		return err
 	}
 	if err := validateWorktreeHooks("options.worktree.after_sync", w.AfterSync); err != nil {
 		return err

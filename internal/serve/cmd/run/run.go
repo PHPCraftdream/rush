@@ -489,6 +489,9 @@ var runCmd = &cobra.Command{
 			WriteDeny:                   scopeCfg.Deny,
 			ScopeRevert:                 scopeCfg.Revert,
 		}
+		if wt != nil {
+			overrides.CopiedFiles = wt.copiedFiles
+		}
 		if err := applyReportRetryOverride(cmd, &overrides); err != nil {
 			return err
 		}

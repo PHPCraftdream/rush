@@ -148,6 +148,9 @@ type RunResult struct {
 	// before its clocks started. Additive, stable envelope field; omitted
 	// when there was no wait.
 	SlotWaitMs int64 `json:"slot_wait_ms,omitempty"`
+	// CopiedFiles is the number of configured files copied into a newly
+	// created worktree. Nil omits the field when copy was not applied.
+	CopiedFiles *int `json:"copied_files,omitempty"`
 
 	// RetryAfterSeconds is the wait before the next attempt when
 	// ExitReason is "rate_limited": the last provider Retry-After, or

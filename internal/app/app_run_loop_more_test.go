@@ -4,6 +4,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/config"
+	stopctl "github.com/PHPCraftdream/rush/internal/kit/fs/stopcontrol"
 	"github.com/PHPCraftdream/rush/internal/session"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
@@ -416,4 +418,110 @@ ORDER BY t.ordinal LIMIT 1`, liveSession.Load().(string)).Scan(&id)
 		}
 	}
 	require.True(t, parentNotice, "the parent's selected delegation notice carries the child's actual retried reaction")
+}
+
+// Breaking change: the new copied_files pointer must distinguish nil from a configured zero.
+func TestRunNonInteractiveCopiedFilesPresence(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		count *int
+		want  *int
+	}{
+		{name: "unconfigured"},
+		{name: "configured zero", count: intPointer(0), want: intPointer(0)},
+		{name: "configured count", count: intPointer(2), want: intPointer(2)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newLoopHarness(t, func(_ *loopHarness, w http.ResponseWriter, _ []byte, _ bool, _ int) {
+				loopText(w, "copied-files", "success", 3, 2)
+			})
+			result, output, err := h.run(loopCtx(t), RunOverrides{SlotWaitMs: 17, CopiedFiles: tc.count})
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.EqualValues(t, 17, result.SlotWaitMs)
+			var envelope RunResult
+			require.NoError(t, json.Unmarshal([]byte(output), &envelope))
+			require.EqualValues(t, 17, envelope.SlotWaitMs)
+			if tc.want == nil {
+				require.Nil(t, envelope.CopiedFiles)
+				var fields map[string]json.RawMessage
+				require.NoError(t, json.Unmarshal([]byte(output), &fields))
+				_, present := fields["copied_files"]
+				require.False(t, present)
+				return
+			}
+			require.NotNil(t, envelope.CopiedFiles)
+			require.Equal(t, *tc.want, *envelope.CopiedFiles)
+		})
+	}
+}
+
+func intPointer(value int) *int { return &value }
+
+func TestRunLoopCopiedFilesProviderError(t *testing.T) {
+	// Breaking change: keeping the count when provider output fails carries the copy operation into its failed envelope.
+	setProviderMaxRetriesForTest(t, 0)
+	h := newLoopHarness(t, func(_ *loopHarness, w http.ResponseWriter, _ []byte, _ bool, _ int) {
+		http.Error(w, `{"error":{"message":"provider failure"}}`, http.StatusInternalServerError)
+	})
+
+	result, output, err := h.run(loopCtx(t), RunOverrides{CopiedFiles: intPointer(2)})
+
+	require.Error(t, err)
+	require.NotNil(t, result)
+	require.NotNil(t, result.CopiedFiles)
+	require.Equal(t, 2, *result.CopiedFiles)
+	var envelope RunResult
+	require.NoError(t, json.Unmarshal([]byte(output), &envelope))
+	require.NotNil(t, envelope.CopiedFiles)
+	require.Equal(t, 2, *envelope.CopiedFiles)
+}
+
+func TestRunLoopCopiedFilesTimeout(t *testing.T) {
+	// Breaking change: keeping the count when timeout ends the run preserves the applied creation metadata.
+	h := newLoopHarness(t, func(_ *loopHarness, w http.ResponseWriter, _ []byte, _ bool, _ int) {
+		loopText(w, "copied-files-timeout", "answer", 3, 2)
+	})
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	h.afterFirstTurn(func() {
+		cancel(&agent.RunTimeoutCause{Duration: time.Minute, Source: "--timeout"})
+	})
+
+	result, output, err := h.run(ctx, RunOverrides{CopiedFiles: intPointer(3)})
+
+	var timeoutErr *RunTimeoutError
+	require.ErrorAs(t, err, &timeoutErr)
+	require.NotNil(t, result)
+	require.NotNil(t, result.CopiedFiles)
+	require.Equal(t, 3, *result.CopiedFiles)
+	var envelope RunResult
+	require.NoError(t, json.Unmarshal([]byte(output), &envelope))
+	require.NotNil(t, envelope.CopiedFiles)
+	require.Equal(t, 3, *envelope.CopiedFiles)
+}
+
+func TestRunLoopCopiedFilesStopRefusal(t *testing.T) {
+	// Breaking change: including the count on a refusal keeps copy results visible to JSON callers.
+	h := newLoopHarness(t, func(_ *loopHarness, w http.ResponseWriter, _ []byte, _ bool, _ int) {
+		loopText(w, "copied-files-stop", "answer", 3, 2)
+	})
+	h.afterFirstTurn(func() {
+		h.seedDebt()
+		require.NoError(t, stopctl.Write(h.dataDir, stopctl.Stop{
+			End: time.Now().UTC().Add(time.Hour), Reason: "maintenance", CreatedAt: time.Now().UTC(), Scope: "local",
+		}))
+	})
+
+	result, output, err := h.run(loopCtx(t), RunOverrides{CopiedFiles: intPointer(4)})
+
+	var stopped *stopctl.ErrStopped
+	require.ErrorAs(t, err, &stopped)
+	require.NotNil(t, result)
+	require.NotNil(t, result.CopiedFiles)
+	require.Equal(t, 4, *result.CopiedFiles)
+	var envelope RunResult
+	require.NoError(t, json.Unmarshal([]byte(output), &envelope))
+	require.NotNil(t, envelope.CopiedFiles)
+	require.Equal(t, 4, *envelope.CopiedFiles)
 }

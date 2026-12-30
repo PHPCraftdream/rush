@@ -117,6 +117,59 @@ func ParseAutoPurgeDuration(value string) (time.Duration, error) {
 	return duration, nil
 }
 
+// ValidateWorktreeCopyPattern validates one main-checkout-relative copy glob.
+func ValidateWorktreeCopyPattern(pattern string) error {
+	if err := ValidateWorktreeCopyPath(pattern); err != nil {
+		return err
+	}
+	for _, component := range strings.Split(pattern, "/") {
+		if _, err := path.Match(component, "probe"); err != nil {
+			return fmt.Errorf("invalid glob component %q: %w", component, err)
+		}
+	}
+	return nil
+}
+
+func validateWorktreeCopyPatterns(patterns []string) error {
+	for i, pattern := range patterns {
+		if err := ValidateWorktreeCopyPattern(pattern); err != nil {
+			return fmt.Errorf("options.worktree.copy[%d]: %w", i, err)
+		}
+	}
+	return nil
+}
+
+// ValidateWorktreeCopyPath validates one main-checkout-relative copied path.
+func ValidateWorktreeCopyPath(name string) error {
+	if name == "" || strings.ContainsRune(name, 0) || strings.HasPrefix(name, "/") || strings.ContainsAny(name, `\\:`) {
+		return fmt.Errorf("path must be a safe relative slash path without NUL")
+	}
+	for _, component := range strings.Split(name, "/") {
+		if component == "" || component == "." || component == ".." {
+			return fmt.Errorf("invalid path component %q", component)
+		}
+		if IsReservedWorktreeCopyComponent(component) {
+			return fmt.Errorf("reserved path component %q", component)
+		}
+	}
+	return nil
+}
+
+// IsReservedWorktreeCopyComponent reports whether a component is reserved.
+func IsReservedWorktreeCopyComponent(component string) bool {
+	return strings.EqualFold(component, ".git") || strings.EqualFold(component, ".rush") || strings.EqualFold(component, "worktrees")
+}
+
+// IsReservedWorktreeCopyPath reports whether a path contains a reserved component.
+func IsReservedWorktreeCopyPath(name string) bool {
+	for _, component := range strings.Split(name, "/") {
+		if IsReservedWorktreeCopyComponent(component) {
+			return true
+		}
+	}
+	return false
+}
+
 // ValidateWorktreePublishOptions checks the global-only
 // options.worktree.publish policy: remote names, branch globs, land
 // targets and the audit file path. Nil sections are always valid.
