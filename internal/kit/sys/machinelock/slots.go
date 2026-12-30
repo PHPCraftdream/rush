@@ -2,6 +2,8 @@ package machinelock
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -11,6 +13,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/PHPCraftdream/rush/internal/kit/fs/filelock"
 )
 
 // ErrSlotWaitTimeout is returned (wrapped by *SlotTimeoutError) when
@@ -29,6 +33,10 @@ var slotStaleGrace = 30 * time.Second
 // slotClaimCreate creates one numbered slot record atomically; a package
 // seam so tests can inject transient create failures.
 var slotClaimCreate = writeJSONExclusive
+
+// slotTimeoutSnapshotWait bounds the wait for the gate lock when an expired
+// --slot-wait lists the holders it waited for.
+var slotTimeoutSnapshotWait = time.Second
 
 // slotTokenCounter disambiguates two acquisitions in the same process that
 // land on the same nanosecond timestamp, so holder tokens never collide.
@@ -94,6 +102,13 @@ type SlotOptions struct {
 	// Test seams (same-package tests drive waits/ticks with channels).
 	waitC   <-chan time.Time
 	statusC <-chan time.Time
+	pollC   <-chan time.Time
+
+	// onRegistered fires after the waiter record is committed and the registration lock is released.
+	onRegistered func()
+
+	// onBlocked fires after every failed admission check, the first included.
+	onBlocked func()
 }
 
 // SlotHandle owns one acquired slot until Release.
@@ -119,8 +134,106 @@ func (h *SlotHandle) Release() error {
 	return removeRetry(h.path)
 }
 
-func slotHoldersDir(gate string) string { return filepath.Join(gate, "holders") }
-func slotWaitersDir(gate string) string { return filepath.Join(gate, "waiters") }
+func slotHoldersDir(gate string) string     { return filepath.Join(gate, "holders") }
+func slotWaitersDir(gate string) string     { return filepath.Join(gate, "waiters") }
+func slotWaiterLockPath(gate string) string { return filepath.Join(gate, ".waiters.lock") }
+
+// requestSlotGateDir stores each hashed provider gate alongside run-slots.
+func requestSlotGateDir(root, provider string) string {
+	sum := sha256.Sum256([]byte(provider))
+	return filepath.Join(root, "provider-slots", hex.EncodeToString(sum[:]))
+}
+
+// Test seams of AcquireRequestSlot; production keeps the defaults.
+var (
+	requestSlotNow   = time.Now
+	requestSlotPollC func() <-chan time.Time
+)
+
+// AcquireRequestSlot acquires one provider request slot under root, the
+// directory of the global data file; a non-positive limit never touches the
+// gate. While the request waits, onWait fires at once and then at most once a
+// minute, and onPoll fires on every poll; both may be nil.
+func AcquireRequestSlot(ctx context.Context, root, provider string, limit int, onWait, onPoll func()) (func(), error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	if strings.TrimSpace(provider) == "" {
+		return nil, errors.New("provider must not be empty")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var reported time.Time
+	opts := SlotOptions{
+		GateDir: requestSlotGateDir(root, provider),
+		Limit:   limit,
+		Command: provider,
+		onBlocked: func() {
+			if now := requestSlotNow(); onWait != nil && (reported.IsZero() || now.Sub(reported) >= time.Minute) {
+				reported = now
+				onWait()
+			}
+			if onPoll != nil {
+				onPoll()
+			}
+		},
+	}
+	if requestSlotPollC != nil {
+		opts.pollC = requestSlotPollC()
+	}
+	h, _, err := AcquireSlot(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	return func() { _ = h.Release() }, nil
+}
+
+// RequestWaiters returns distinct provider names for each live waiter PID.
+// It is read-only: stale waiter records are ignored but never removed.
+func RequestWaiters(root string) map[int][]string {
+	result := make(map[int][]string)
+	seen := make(map[int]map[string]struct{})
+	providerRoot := filepath.Join(root, "provider-slots")
+	providers, err := os.ReadDir(providerRoot)
+	if err != nil {
+		return result
+	}
+	for _, provider := range providers {
+		if !provider.IsDir() {
+			continue
+		}
+		waitersDir := filepath.Join(providerRoot, provider.Name(), "waiters")
+		entries, err := os.ReadDir(waitersDir)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			var waiter Waiter
+			if readJSON(filepath.Join(waitersDir, entry.Name()), &waiter) != nil || waiter.PID <= 0 {
+				continue
+			}
+			if !recordAlive(waiter.PID, waiter.StartKey) {
+				continue
+			}
+			if seen[waiter.PID] == nil {
+				seen[waiter.PID] = make(map[string]struct{})
+			}
+			if _, ok := seen[waiter.PID][waiter.Command]; ok {
+				continue
+			}
+			seen[waiter.PID][waiter.Command] = struct{}{}
+			result[waiter.PID] = append(result[waiter.PID], waiter.Command)
+		}
+	}
+	for pid := range result {
+		sort.Strings(result[pid])
+	}
+	return result
+}
 
 // slotPIDFromName parses the PID prefix of a holder filename; holder tokens
 // always start with the owning PID so unreadable records stay attributable.
@@ -217,7 +330,13 @@ func liveSlotWaiters(gate string) ([]slotWaiterEntry, error) {
 }
 
 // slotSnapshot prunes and reads both sides of the gate at one instant.
-func slotSnapshot(opts SlotOptions, now func() time.Time, wpath string) (SlotStatus, error) {
+func slotSnapshot(ctx context.Context, opts SlotOptions, now func() time.Time, wpath string) (SlotStatus, error) {
+	guard, err := filelock.AcquireFileLockContext(ctx, slotWaiterLockPath(opts.GateDir))
+	if err != nil {
+		return SlotStatus{}, err
+	}
+	defer func() { _ = guard.Release() }()
+
 	holders, err := liveSlotHolders(opts.GateDir, now)
 	if err != nil {
 		return SlotStatus{}, err
@@ -273,6 +392,101 @@ func claimSlotNumber(dir string, i int, opts SlotOptions, now func() time.Time, 
 	return &SlotHandle{path: final, token: token, gateDir: opts.GateDir}, nil
 }
 
+// createSlotWaiter assigns serialized FIFO order under the short gate lock.
+// Its stamp advances beyond the newest entry, including equal/backwards clocks.
+func createSlotWaiter(ctx context.Context, gate, waitersDir string, waiter Waiter, now func() time.Time) (string, error) {
+	guard, err := filelock.AcquireFileLockContext(ctx, slotWaiterLockPath(gate))
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = guard.Release() }()
+
+	var latest int64
+	entries, err := os.ReadDir(waitersDir)
+	if err != nil {
+		return "", err
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		stamp, _, _ := strings.Cut(entry.Name(), "-")
+		seq, parseErr := strconv.ParseInt(stamp, 10, 64)
+		if parseErr == nil && seq > latest {
+			latest = seq
+		}
+	}
+	seq := now().UnixNano()
+	if seq < 0 {
+		seq = 0
+	}
+	if seq <= latest {
+		seq = latest + 1
+	}
+	waiter.Since = time.Unix(0, seq)
+	name := fmt.Sprintf("%020d-%010d-%d.json", seq, waiter.PID, slotTokenCounter.Add(1))
+	path := filepath.Join(waitersDir, name)
+	if err := writeJSONExclusive(path, waiter); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+// admitSlot serializes queue inspection and numbered-slot claim with waiter
+// registration. The lock is released before the caller snapshots or waits. A
+// nil handle without an error means the caller has to keep waiting.
+func admitSlot(ctx context.Context, opts SlotOptions, holdersDir, waitersDir, wpath string, now func() time.Time, startKey string, timerC <-chan time.Time) (h *SlotHandle, expired bool, err error) {
+	guard, err := filelock.AcquireFileLockContext(ctx, slotWaiterLockPath(opts.GateDir))
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = guard.Release() }()
+
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	select {
+	case <-timerC:
+		return nil, true, nil
+	default:
+	}
+
+	holders, err := liveSlotHolders(opts.GateDir, now)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(holders) >= opts.Limit {
+		return nil, false, nil
+	}
+	head, err := firstWaiter(waitersDir)
+	if err != nil {
+		return nil, false, err
+	}
+	if head != wpath {
+		return nil, false, nil
+	}
+	if slotBeforeAdmit != nil {
+		slotBeforeAdmit()
+	}
+	for i := 0; i < opts.Limit; i++ {
+		select {
+		case <-timerC:
+			return nil, true, nil
+		default:
+		}
+		h, claimErr := claimSlotNumber(holdersDir, i, opts, now, startKey)
+		if claimErr == nil {
+			_ = removeRetry(wpath)
+			return h, false, nil
+		}
+		if errors.Is(claimErr, os.ErrExist) || transientCreateError(claimErr) {
+			continue // Taken, or Windows delete-pending: try the next number.
+		}
+		return nil, false, claimErr
+	}
+	return nil, false, nil
+}
+
 // AcquireSlot blocks until this process holds one of opts.Limit slots, ctx is
 // done, or opts.Wait expires. Only the FIFO head may claim a numbered slot
 // file (fairness), and the claim itself is an atomic exclusive create, so
@@ -307,27 +521,57 @@ func AcquireSlot(ctx context.Context, opts SlotOptions) (*SlotHandle, bool, erro
 		return nil, false, fmt.Errorf("create slot waiters directory: %w", err)
 	}
 
-	pid := os.Getpid()
-	startKey, _ := processStartKey(pid)
-	ts := now()
-	wpath := filepath.Join(waitersDir,
-		fmt.Sprintf("%020d-%010d-%d.json", ts.UnixNano(), pid, time.Now().UnixNano()))
-	waiter := Waiter{PID: pid, Since: ts, Command: opts.Command, StartKey: startKey}
-	if err := writeJSONExclusive(wpath, waiter); err != nil {
-		return nil, false, err
-	}
-	// Retried like Acquire: a concurrent poller reading this file makes a
-	// plain remove fail on Windows, and a stale record would head the FIFO.
-	defer func() { _ = removeRetry(wpath) }()
-
+	// The bound covers the waits for the gate lock too, registration included.
 	var timerC <-chan time.Time
+	lockCtx := ctx
 	if opts.waitC != nil {
 		timerC = opts.waitC
 	} else if opts.Wait > 0 {
 		timer := time.NewTimer(opts.Wait)
 		defer timer.Stop()
 		timerC = timer.C
+		var cancel context.CancelFunc
+		lockCtx, cancel = context.WithTimeout(ctx, opts.Wait)
+		defer cancel()
 	}
+	wpath := ""
+	timedOut := func() error {
+		// The snapshot only describes the holders: a held lock may not extend the bound.
+		snapCtx, cancel := context.WithTimeout(ctx, slotTimeoutSnapshotWait)
+		defer cancel()
+		st, err := slotSnapshot(snapCtx, opts, now, wpath)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if !errors.Is(err, context.DeadlineExceeded) {
+				return err
+			}
+			st = SlotStatus{Limit: opts.Limit}
+		}
+		return &SlotTimeoutError{Wait: opts.Wait, Status: st}
+	}
+	lockExpired := func(err error) bool {
+		return ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded)
+	}
+
+	pid := os.Getpid()
+	startKey, _ := processStartKey(pid)
+	waiter := Waiter{PID: pid, Command: opts.Command, StartKey: startKey}
+	wpath, err := createSlotWaiter(lockCtx, opts.GateDir, waitersDir, waiter, now)
+	if err != nil {
+		if lockExpired(err) {
+			return nil, false, timedOut()
+		}
+		return nil, false, err
+	}
+	if opts.onRegistered != nil {
+		opts.onRegistered()
+	}
+	// Retried like Acquire: a concurrent poller reading this file makes a
+	// plain remove fail on Windows, and a stale record would head the FIFO.
+	defer func() { _ = removeRetry(wpath) }()
+
 	var statusC <-chan time.Time
 	if opts.statusC != nil {
 		statusC = opts.statusC
@@ -337,64 +581,29 @@ func AcquireSlot(ctx context.Context, opts SlotOptions) (*SlotHandle, bool, erro
 		statusC = ticker.C
 	}
 
-	timedOut := func() error {
-		st, err := slotSnapshot(opts, now, wpath)
-		if err != nil {
-			return err
-		}
-		return &SlotTimeoutError{Wait: opts.Wait, Status: st}
-	}
-
 	first := true
 	reportPending := opts.OnWait != nil
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, false, err
 		}
-		holders, err := liveSlotHolders(opts.GateDir, now)
-		if err != nil {
-			return nil, false, err
+		h, expired, admitErr := admitSlot(lockCtx, opts, holdersDir, waitersDir, wpath, now, startKey, timerC)
+		if admitErr != nil && !lockExpired(admitErr) {
+			return nil, false, admitErr
 		}
-		if len(holders) < opts.Limit {
-			head, err := firstWaiter(waitersDir)
-			if err != nil {
-				return nil, false, err
-			}
-			if head == wpath {
-				if slotBeforeAdmit != nil {
-					slotBeforeAdmit()
-				}
-				var h *SlotHandle
-				for i := 0; i < opts.Limit; i++ {
-					select {
-					case <-timerC: // expired meanwhile, for example in OnWait
-						return nil, false, timedOut()
-					default:
-					}
-					h, err = claimSlotNumber(holdersDir, i, opts, now, startKey)
-					if err == nil {
-						break
-					}
-					if errors.Is(err, os.ErrExist) || transientCreateError(err) {
-						h = nil // Taken, or Windows delete-pending: try the next number.
-						continue
-					}
-					return nil, false, err
-				}
-				if h != nil {
-					// Leave the queue before anyone can observe us as both
-					// holder and waiter. The record already sits in its
-					// final numbered file; nothing to rewrite.
-					_ = removeRetry(wpath)
-					return h, !first, nil
-				}
-				// Every number below the limit was taken or transiently
-				// uncreatable between the liveness read and our claim: keep
-				// polling.
-			}
+		if expired || admitErr != nil {
+			return nil, false, timedOut()
 		}
-		if first {
-			first = false
+		if h != nil {
+			return h, !first, nil
+		}
+		if opts.onBlocked != nil {
+			opts.onBlocked()
+		}
+		first = false
+		pollC := opts.pollC
+		if pollC == nil {
+			pollC = time.After(poll)
 		}
 		select {
 		case <-ctx.Done():
@@ -407,18 +616,24 @@ func AcquireSlot(ctx context.Context, opts SlotOptions) (*SlotHandle, bool, erro
 				return nil, false, err
 			}
 			if opts.OnWait != nil {
-				st, serr := slotSnapshot(opts, now, wpath)
+				st, serr := slotSnapshot(lockCtx, opts, now, wpath)
+				if serr != nil && lockExpired(serr) {
+					return nil, false, timedOut()
+				}
 				if serr != nil {
 					return nil, false, serr
 				}
 				opts.OnWait(st)
 			}
-		case <-time.After(poll):
+		case <-pollC:
 			// The first OnWait fires here, not on the failed attempt, so a
 			// reported wait has always lasted at least one poll interval.
 			if reportPending {
 				reportPending = false
-				st, serr := slotSnapshot(opts, now, wpath)
+				st, serr := slotSnapshot(lockCtx, opts, now, wpath)
+				if serr != nil && lockExpired(serr) {
+					return nil, false, timedOut()
+				}
 				if serr != nil {
 					return nil, false, serr
 				}

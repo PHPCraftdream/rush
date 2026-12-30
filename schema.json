@@ -582,6 +582,13 @@
           "$ref": "#/$defs/WorktreeOptions",
           "description": "Options for rush run --worktree worktree creation"
         },
+        "max_concurrent_requests": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "type": "object",
+          "description": "Global-only map of provider IDs to maximum concurrent API requests; values must be positive integers; unknown and CLI providers are ignored with a warning."
+        },
         "max_concurrent_runs": {
           "type": "integer",
           "description": "Machine-wide ceiling on simultaneous rush run processes, which then wait in FIFO order for a free slot. Global-only key. 0 = unlimited (default). The RUSH_MAX_RUNS environment variable overrides it.",

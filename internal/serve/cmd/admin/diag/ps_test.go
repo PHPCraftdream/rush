@@ -710,7 +710,7 @@ func TestPsPartialScanNotDefinitiveNoActive(t *testing.T) {
 		"healthy slots must survive an empty heartbeat")
 
 	var buf bytes.Buffer
-	require.NoError(t, psEncodeJSON(&buf, frame.rows, frame.slots, frame.skips))
+	require.NoError(t, psEncodeJSON(&buf, frame.rows, frame.slots, frame.skips, frame.requestWaiters))
 	var doc struct {
 		SlotsKnown bool         `json:"slots_known"`
 		Entries    []any        `json:"entries"`

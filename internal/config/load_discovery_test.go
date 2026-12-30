@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	cfgmodel "github.com/PHPCraftdream/rush/internal/config/model"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/stretchr/testify/require"
 )
@@ -575,6 +576,14 @@ func TestConfig_ExplicitSkillsPathsClaudeDirKept(t *testing.T) {
 		cfg.Options.SkillsPaths)
 }
 
+// Breaking line: values must be positive at the model validation boundary.
+func TestValidateMaxConcurrentRequests(t *testing.T) {
+	require.NoError(t, cfgmodel.ValidateMaxConcurrentRequests(nil))
+	require.NoError(t, cfgmodel.ValidateMaxConcurrentRequests(map[string]int{"openai": 2}))
+	require.ErrorContains(t, cfgmodel.ValidateMaxConcurrentRequests(map[string]int{"openai": 0}), "options.max_concurrent_requests.openai")
+	require.ErrorContains(t, cfgmodel.ValidateMaxConcurrentRequests(map[string]int{"openai": -1}), "positive integer")
+}
+
 func TestValidateMaxConcurrentRuns(t *testing.T) {
 	require.NoError(t, validateMaxConcurrentRuns(nil))
 	require.NoError(t, validateMaxConcurrentRuns(&Options{MaxConcurrentRuns: 0}))
@@ -596,6 +605,36 @@ func TestParseMaxConcurrentRunsEnv(t *testing.T) {
 	require.ErrorContains(t, err, "non-negative integer")
 	_, err = ParseMaxConcurrentRunsEnv("-1")
 	require.Error(t, err)
+}
+
+// Breaking line: loading must ignore project-only request caps and reject non-positive global values.
+func TestGlobalMaxConcurrentRequestsIsGlobalOnlyAndValidates(t *testing.T) {
+	_, dataDir := isolateAllGlobalConfigPaths(t)
+	project := t.TempDir()
+	workspaceData := filepath.Join(project, ".rush")
+	store, err := Load(project, workspaceData, false)
+	require.NoError(t, err)
+	require.Empty(t, store.Config().Options.MaxConcurrentRequests)
+
+	globalPath := filepath.Join(dataDir, "rush.json")
+	require.NoError(t, os.MkdirAll(dataDir, 0o755))
+	require.NoError(t, os.WriteFile(globalPath, []byte(`{"options":{"max_concurrent_requests":{"openai":4}}}`), 0o600))
+	store, err = Load(project, workspaceData, false)
+	require.NoError(t, err)
+	require.Equal(t, map[string]int{"openai": 4}, store.Config().Options.MaxConcurrentRequests)
+
+	projectConfig := filepath.Join(project, "rush.json")
+	// An invalid project value is ignored like a valid one.
+	for _, value := range []string{"9", "0", "-3"} {
+		require.NoError(t, os.WriteFile(projectConfig, []byte(`{"options":{"max_concurrent_requests":{"openai":`+value+`}}}`), 0o600))
+		store, err = Load(project, workspaceData, false)
+		require.NoError(t, err, "project value %s", value)
+		require.Equal(t, map[string]int{"openai": 4}, store.Config().Options.MaxConcurrentRequests)
+	}
+
+	require.NoError(t, os.WriteFile(globalPath, []byte(`{"options":{"max_concurrent_requests":{"openai":0}}}`), 0o600))
+	_, err = Load(project, workspaceData, false)
+	require.ErrorContains(t, err, "options.max_concurrent_requests.openai")
 }
 
 func TestResolveMaxConcurrentRunsGlobalAndEnvOverride(t *testing.T) {

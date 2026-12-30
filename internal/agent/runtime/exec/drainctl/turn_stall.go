@@ -52,14 +52,20 @@ type turnPhase struct {
 
 // StallClock is one turn's stall-detection state, shared by turnStream,
 // the runTurn body and the sampler via the armed registry below. Every
-// field is an atomic or an atomic.Pointer, so the sampler can read a
-// consistent-enough snapshot without locks.
+// field outside the pause group is an atomic or an atomic.Pointer, so the
+// sampler can read a consistent-enough snapshot; pauseMu guards the group.
 type StallClock struct {
 	// lastProgress is UnixNano of the last DURABLE progress point
 	// (tool call, tool result, step finish, checkpoint persist, text
 	// delta). Reasoning deltas deliberately do NOT move it — extended
 	// thinking can stream for a long time without producing output.
 	lastProgress atomic.Int64
+	// Waits excluded from the durable stall clock (see SetPaused).
+	pauseMu            sync.Mutex
+	pauseDepth         int
+	pauseTotalNanos    int64
+	pauseStartedNanos  int64
+	progressPauseTotal int64
 	// lastByte mirrors the stream watchdog's liveness clock (bumped on
 	// EVERY stream callback, keepalives and retries included); it is
 	// diagnostics-only, to distinguish "provider silent at the wire"
@@ -262,7 +268,65 @@ func (sc *StallClock) MarkProgress() {
 	if sc == nil {
 		return
 	}
-	sc.lastProgress.Store(stallNow().UnixNano())
+	// MarkProgress advances the durable timestamp and pause baseline together.
+	sc.pauseMu.Lock()
+	now := stallNow()
+	sc.lastProgress.Store(now.UnixNano())
+	sc.progressPauseTotal = sc.pauseTotalAtLocked(now)
+	sc.pauseMu.Unlock()
+}
+
+func (sc *StallClock) pauseTotalAtLocked(now time.Time) int64 {
+	elapsed := sc.pauseTotalNanos
+	if sc.pauseDepth > 0 {
+		elapsed += now.UnixNano() - sc.pauseStartedNanos
+	}
+	return elapsed
+}
+
+// SetPaused excludes overlapping waits from the durable stall clock.
+func (sc *StallClock) SetPaused(paused bool) {
+	if sc == nil {
+		return
+	}
+	sc.pauseMu.Lock()
+	defer sc.pauseMu.Unlock()
+	if paused {
+		if sc.pauseDepth == 0 {
+			sc.pauseStartedNanos = stallNow().UnixNano()
+		}
+		sc.pauseDepth++
+		return
+	}
+	if sc.pauseDepth == 0 {
+		return
+	}
+	sc.pauseDepth--
+	if sc.pauseDepth == 0 {
+		sc.pauseTotalNanos += stallNow().UnixNano() - sc.pauseStartedNanos
+		sc.pauseStartedNanos = 0
+	}
+}
+
+func (sc *StallClock) sinceProgress(now time.Time) time.Duration {
+	sc.pauseMu.Lock()
+	defer sc.pauseMu.Unlock()
+	paused := sc.pauseTotalAtLocked(now) - sc.progressPauseTotal
+	return now.Sub(time.Unix(0, sc.lastProgress.Load())) - time.Duration(paused)
+}
+
+type stallPauseContextKey struct{}
+
+// WithStallPause attaches the current turn's durable-stall pause hook.
+func WithStallPause(ctx context.Context, pause func(bool)) context.Context {
+	return context.WithValue(ctx, stallPauseContextKey{}, pause)
+}
+
+// NotifyStallPause pauses or resumes the durable stall clock when present.
+func NotifyStallPause(ctx context.Context, paused bool) {
+	if pause, ok := ctx.Value(stallPauseContextKey{}).(func(bool)); ok && pause != nil {
+		pause(paused)
+	}
 }
 
 // AddReasoning records reasoning-delta bytes for diagnostics only; it never
@@ -487,7 +551,7 @@ func StallSamplerCheck(sessionID string, clock *StallClock) {
 // diagnostics-only here; the abort policy reads it via abortAfter.
 func stallSamplerCheck(sessionID string, clock *StallClock, now time.Time) {
 	threshold := StreamIdleTimeoutDefault
-	sinceProgress := now.Sub(time.Unix(0, clock.lastProgress.Load()))
+	sinceProgress := clock.sinceProgress(now)
 	sinceByte := now.Sub(time.Unix(0, clock.lastByte.Load()))
 	if sinceProgress < threshold {
 		return
@@ -722,6 +786,14 @@ func NewStallClockForTest(t testing.TB, sid string, call *agentcall.CallOptions)
 	armedStallClocks.Store(sid, sc)
 	t.Cleanup(func() { armedStallClocks.Delete(sid) })
 	return sc
+}
+
+// StallLastWarnNanosForTest returns the last warning timestamp for a fixture.
+func StallLastWarnNanosForTest(sc *StallClock) int64 {
+	if sc == nil {
+		return 0
+	}
+	return sc.lastWarnNanos.Load()
 }
 
 // StallSnapshot reads the diagnostics snapshot: lastProgress, lastByte and

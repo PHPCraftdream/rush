@@ -186,12 +186,13 @@ func psLoadFrame(ctx context.Context, hb, sl *psSource, showAll bool, modelFilte
 }
 
 type psSourceOut struct {
-	entries    []heartbeat.Entry
-	slots      psSlots
-	skipped    int
-	hidden     int
-	rowCapOver int
-	err        error
+	entries        []heartbeat.Entry
+	slots          psSlots
+	requestWaiters map[int][]string
+	skipped        int
+	hidden         int
+	rowCapOver     int
+	err            error
 }
 
 type psAttempt struct {
@@ -295,19 +296,21 @@ func psScanSource(showAll bool, modelFilter string) func(ctx context.Context, se
 
 func psSlotsSource() func(ctx context.Context, set func(psSourceOut)) {
 	return func(ctx context.Context, set func(psSourceOut)) {
+		waiters := psRequestWaiters()
 		slots, err := psSlotsFunc()
-		set(psSourceOut{slots: slots, err: err})
+		set(psSourceOut{slots: slots, requestWaiters: waiters, err: err})
 	}
 }
 
 type psFrame struct {
-	rows      []psRow
-	hidden    int
-	slots     psSlots
-	warnings  []string
-	skips     []psJSONSkip
-	hbPartial bool
-	at        time.Time
+	rows           []psRow
+	hidden         int
+	slots          psSlots
+	warnings       []string
+	skips          []psJSONSkip
+	requestWaiters map[int][]string
+	hbPartial      bool
+	at             time.Time
 }
 
 func psBuildFrame(hb, sl psSourceOut, showAll bool, modelFilter string) psFrame {
@@ -317,13 +320,14 @@ func psBuildFrame(hb, sl psSourceOut, showAll bool, modelFilter string) psFrame 
 	hidden += hb.hidden
 	sortPsRows(visible)
 	return psFrame{
-		rows:      visible,
-		hidden:    hidden,
-		slots:     slots,
-		warnings:  psCollectWarnings(hb, sl),
-		skips:     psCollectSkips(hb, sl),
-		hbPartial: hb.err != nil || hb.skipped > 0 || hb.rowCapOver > 0,
-		at:        now,
+		rows:           visible,
+		hidden:         hidden,
+		slots:          slots,
+		warnings:       psCollectWarnings(hb, sl),
+		skips:          psCollectSkips(hb, sl),
+		requestWaiters: sl.requestWaiters,
+		hbPartial:      hb.err != nil || hb.skipped > 0 || hb.rowCapOver > 0,
+		at:             now,
 	}
 }
 
@@ -375,7 +379,7 @@ var psRenderFunc = psRenderFrame
 func psRenderFrame(f psFrame, asJSON bool) (string, error) {
 	if asJSON {
 		var b bytes.Buffer
-		if err := psEncodeJSON(&b, f.rows, f.slots, f.skips); err != nil {
+		if err := psEncodeJSON(&b, f.rows, f.slots, f.skips, f.requestWaiters); err != nil {
 			return "", err
 		}
 		return b.String(), nil
@@ -451,11 +455,12 @@ func (r *psRenderer) render(ctx context.Context, hb, sl psSourceOut, showAll boo
 // costs no unbounded work on the caller.
 func (r *psRenderer) fallback(hb, sl psSourceOut, asJSON bool) (string, error) {
 	f := psFrame{
-		hidden:    len(hb.entries),
-		slots:     sl.slots,
-		warnings:  psCollectWarnings(hb, sl),
-		skips:     psCollectSkips(hb, sl),
-		hbPartial: hb.err != nil || hb.skipped > 0 || hb.rowCapOver > 0,
+		hidden:         len(hb.entries),
+		slots:          sl.slots,
+		warnings:       psCollectWarnings(hb, sl),
+		skips:          psCollectSkips(hb, sl),
+		requestWaiters: sl.requestWaiters,
+		hbPartial:      hb.err != nil || hb.skipped > 0 || hb.rowCapOver > 0,
 	}
 	if asJSON {
 		return psRenderFallbackJSON(f)
@@ -476,6 +481,9 @@ func psRenderFallbackText(f psFrame) string {
 		}
 		b.WriteString("note: " + warn + "\n")
 	}
+	if line := psRequestWaitersLine(f.requestWaiters); line != "" {
+		b.WriteString(line + "\n")
+	}
 	return b.String()
 }
 
@@ -484,10 +492,15 @@ func psRenderFallbackText(f psFrame) string {
 // a "render" skip so the document never lies about completeness.
 func psRenderFallbackJSON(f psFrame) (string, error) {
 	var b bytes.Buffer
+	providerWaits := f.requestWaiters
+	if providerWaits == nil {
+		providerWaits = map[int][]string{}
+	}
 	doc := psJSONDoc{
-		SlotsKnown: f.slots.known,
-		Entries:    []psJSONEntry{},
-		Summary:    []psJSONSummary{},
+		SlotsKnown:    f.slots.known,
+		ProviderWaits: providerWaits,
+		Entries:       []psJSONEntry{},
+		Summary:       []psJSONSummary{},
 		Skipped: append(f.skips, psJSONSkip{
 			Source: "render",
 			Reason: fmt.Sprintf("render did not finish within %s; %d row(s) omitted", psRenderTimeout, f.hidden),

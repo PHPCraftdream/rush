@@ -214,6 +214,13 @@ granted), a real wait is reported as `slot_wait_ms` in the `--json`
 envelope, and expiry exits code 1 with `exit_reason: "slot_wait_timeout"`
 naming the holders. No numeric ceiling is recommended.
 
+For provider API request caps, `options.max_concurrent_requests` is a global-only
+map from provider IDs to positive integer limits. Unknown IDs and local CLI providers are ignored with a once-per-ID warning; CLI providers are
+exempt because request concurrency happens inside their subprocesses. Use
+`rush limits set --max-requests provider=N,...` to replace the provider map and
+`rush limits clear --max-requests` to remove it; `rush limits show` lists the
+configured entries.
+
 This is git-level isolation of the workspace, **not** an OS sandbox —
 see [README: Security — `rush run`
 permissions](../README.md#security--rush-run-permissions).

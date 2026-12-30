@@ -25,7 +25,30 @@ import (
 	"github.com/PHPCraftdream/rush/internal/kit/sys/env"
 )
 
-var DiscoverZAIEffortDocs = discover.DiscoverZAIEffortDocs
+var (
+	ignoredRequestLimits  sync.Map
+	DiscoverZAIEffortDocs = discover.DiscoverZAIEffortDocs
+)
+
+func warnIgnoredRequestLimits(cfg *cfgmodel.Config) {
+	if cfg == nil || cfg.Options == nil {
+		return
+	}
+	for id := range cfg.Options.MaxConcurrentRequests {
+		provider, ok := cfg.Providers.Get(id)
+		reason := "unknown provider"
+		if ok {
+			if cfgmodel.IsLocalCLIProvider(id, string(provider.Type)) {
+				reason = "CLI provider"
+			} else {
+				continue
+			}
+		}
+		if _, loaded := ignoredRequestLimits.LoadOrStore(id, struct{}{}); !loaded {
+			slog.Warn("Ignoring options.max_concurrent_requests entry", "provider", id, "reason", reason)
+		}
+	}
+}
 
 // scoped resolves value as field of providerID through a per-field view of
 // resolver; the view shares the concrete resolver (its admission option
@@ -757,5 +780,6 @@ func ConfigureProvidersWithScope(ctx context.Context, cfg *cfgmodel.Config, base
 		}
 	}
 
+	warnIgnoredRequestLimits(cfg)
 	return nil
 }

@@ -110,20 +110,20 @@ func TestSettingsLockKeepsUnsignedProvidersAndMCPOnReload(t *testing.T) {
 		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
 		require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
 	}
-	global := func(host, mcp string) string {
-		return `{"options":{"network":{"proxy":"http://` + host + `:1"}},` +
+	global := func(host, limit, mcp string) string {
+		return `{"options":{"network":{"proxy":"http://` + host + `:1"},"max_concurrent_requests":{"acme":` + limit + `}},` +
 			`"providers":{"acme":{"type":"openai-compat","base_url":"http://` + host + `","api_key":"k","discover_models":false,` +
 			`"models":[{"id":"m1","name":"m1","context_window":1000,"default_max_tokens":500}]}},"mcp":{` + mcp + `}}`
 	}
 	project := filepath.Join(work, "rush.json")
-	write(GlobalConfig(), global("acme.example", ""))
+	write(GlobalConfig(), global("acme.example", "2", ""))
 	write(project, `{"mcp":{"proj":{"type":"http","url":"http://proj.example"}}}`)
 	store, err := Load(work, "", false)
 	require.NoError(t, err)
 	SetProcessPassword("")
 	require.NoError(t, store.LockSettings(ScopeGlobal, "pw"))
 
-	write(GlobalConfig(), global("other.example", `"added":{"type":"stdio","command":"added-cmd"}`))
+	write(GlobalConfig(), global("other.example", "7", `"added":{"type":"stdio","command":"added-cmd"}`))
 	write(filepath.Join(work, ".mcp.json"), `{"mcpServers":{"ext":{"type":"http","url":"http://ext.example"}}}`)
 	require.NoError(t, os.Remove(project))
 	require.NoError(t, store.ReloadFromDisk(t.Context()))
@@ -132,6 +132,7 @@ func TestSettingsLockKeepsUnsignedProvidersAndMCPOnReload(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "http://acme.example", provider.BaseURL)
 	require.Equal(t, "http://acme.example:1", store.Config().Options.Network.Proxy)
+	require.Equal(t, map[string]int{"acme": 2}, store.Config().Options.MaxConcurrentRequests)
 	require.NotContains(t, store.Config().MCP, "added")
 	require.NotContains(t, store.Config().MCP, "ext")
 	require.Equal(t, "http://proj.example", store.Config().MCP["proj"].URL)
@@ -141,6 +142,7 @@ func TestSettingsLockKeepsUnsignedProvidersAndMCPOnReload(t *testing.T) {
 	provider, _ = store.Config().Providers.Get("acme")
 	require.Equal(t, "http://other.example", provider.BaseURL)
 	require.Equal(t, "http://other.example:1", store.Config().Options.Network.Proxy)
+	require.Equal(t, map[string]int{"acme": 7}, store.Config().Options.MaxConcurrentRequests)
 	require.Contains(t, store.Config().MCP, "added")
 	require.NotContains(t, store.Config().MCP, "proj")
 }

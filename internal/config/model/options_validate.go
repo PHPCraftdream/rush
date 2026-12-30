@@ -65,6 +65,19 @@ func ValidateRunLimits(options *Options) error {
 	return nil
 }
 
+// ValidateMaxConcurrentRequests checks that every provider limit is positive.
+func ValidateMaxConcurrentRequests(limits map[string]int) error {
+	for provider, limit := range limits {
+		if strings.TrimSpace(provider) == "" {
+			return fmt.Errorf("options.max_concurrent_requests: provider ID must not be empty")
+		}
+		if limit <= 0 {
+			return fmt.Errorf("options.max_concurrent_requests.%s: must be a positive integer (got %d)", provider, limit)
+		}
+	}
+	return nil
+}
+
 // ParseAutoPurgeDuration parses a session age.
 func ParseAutoPurgeDuration(value string) (time.Duration, error) {
 	value = strings.TrimSpace(value)

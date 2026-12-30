@@ -678,6 +678,10 @@ func (s *ConfigStore) keepLockedPolicy(cfg, prev *Config, allowCarry bool) (carr
 			slog.Warn("Settings are locked: changed network settings are not applied; restart rush to apply them")
 		}
 		cfg.Options.Network = prev.Options.Network
+		if !reflect.DeepEqual(cfg.Options.MaxConcurrentRequests, prev.Options.MaxConcurrentRequests) {
+			slog.Warn("Settings are locked: changed provider request limits are not applied; restart rush to apply them")
+		}
+		cfg.Options.MaxConcurrentRequests = maps.Clone(prev.Options.MaxConcurrentRequests)
 		// Tri-state: nil would mean "no carry", so the carried value's
 		// provenance — the previous generation's, an exact scoped metadata
 		// claim — is returned as a non-nil bool. A carried global network
