@@ -4,7 +4,7 @@ import { sendMockWSMessage } from "./helpers";
 import { waitForWSSend } from "./helpers";
 import { makeSession } from "./helpers";
 import { makeConfig } from "./helpers";
-import { fulfillAuthOk } from "./helpers";
+import { fulfillAuthOk, closeMockSocket, mockSocketIsOpen } from "./helpers";
 
 test.beforeEach(async ({ page }) => {
   await setupMockWS(page);
@@ -86,6 +86,34 @@ test("MCP server removal stays confirmed until correlated request succeeds", asy
   await expect(page.getByText("Remove?")).toBeVisible();
   await sendMockWSMessage(page, { type: "response", id: request.id, payload: { status: "ok" } });
   await expect(page.getByText("Remove?")).not.toBeVisible();
+});
+
+test("Offline MCP server toggle reports the failed send", async ({ page }) => {
+  // Breaking edit: ignore the result of ws.send in ServerRow.toggle.
+  await primeSession(page);
+  await sendMockWSMessage(page, {
+    type: "mcp_state",
+    payload: { servers: [{ name: "local-tools", tools: [], disabled: false }] },
+  });
+  await openMoreMenu(page);
+  await page.getByTestId("header-mcp-button").click();
+  const row = page.getByLabel("MCP servers").getByText("local-tools", { exact: true });
+  await expect(row).toBeVisible({ timeout: 3000 });
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now() + 60_000));
+  await page.evaluate(closeMockSocket);
+  await page.getByTitle("Disable").click();
+  await expect(page.getByRole("alert")).toContainText("Server state was not changed");
+  await page.clock.runFor(1_050);
+  await page.clock.resume();
+  await page.waitForFunction(mockSocketIsOpen, null, { timeout: 5000 });
+  await page.getByTitle("Disable").click();
+  await waitForWSSend(page, "set_mcp_disabled");
+  await sendMockWSMessage(page, {
+    type: "mcp_state",
+    payload: { servers: [{ name: "local-tools", tools: [], disabled: true }] },
+  });
+  await expect(page.getByTitle("Enable")).toBeVisible();
 });
 
 // ── Open / close ─────────────────────────────────────────────────────────────

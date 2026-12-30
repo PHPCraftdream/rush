@@ -42,6 +42,7 @@ interface IServerRowState {
   confirmRemove: boolean;
   removeBusy: boolean;
   removeError: string | null;
+  toggleError: string | null;
   expanded: boolean;
   editing: boolean;
 }
@@ -52,6 +53,7 @@ export class ServerRow extends AntiHookComponent<IServerRowProps, IServerRowStat
     confirmRemove: false,
     removeBusy: false,
     removeError: null,
+    toggleError: null,
     expanded: false,
     editing: false,
   };
@@ -60,7 +62,11 @@ export class ServerRow extends AntiHookComponent<IServerRowProps, IServerRowStat
   @bind
   protected toggle(): void {
     const { info } = this.props;
-    ws.send("set_mcp_disabled", { name: info.name, disabled: !info.disabled });
+    if (!ws.send("set_mcp_disabled", { name: info.name, disabled: !info.disabled })) {
+      this.setState({ toggleError: "Not connected. Server state was not changed; reconnect and retry." });
+    } else {
+      this.setState({ toggleError: null });
+    }
   }
 
   /** Expands or collapses the tool list, when there are tools. */
@@ -232,6 +238,7 @@ export class ServerRow extends AntiHookComponent<IServerRowProps, IServerRowStat
           </div>
         </div>
 
+        {this.state.toggleError && <span role="alert" className="text-[10px] text-red">{this.state.toggleError}</span>}
         {/* Tools list */}
         {expanded && hasTools && (
           <div className="px-4 pb-3 pl-10">

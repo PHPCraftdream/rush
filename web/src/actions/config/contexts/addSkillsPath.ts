@@ -5,6 +5,6 @@ import { ws } from "../../../backend/ws/client";
  *
  * @param path - directory path
  */
-export function addSkillsPath(path: string): void {
-  ws.send("add_skills_path", { path });
+export function addSkillsPath(path: string): boolean {
+  return ws.send("add_skills_path", { path });
 }

@@ -5,6 +5,6 @@ import { ws } from "../../../backend/ws/client";
  *
  * @param path - directory or file path
  */
-export function removeContextPath(path: string): void {
-  ws.send("remove_context_path", { path });
+export function removeContextPath(path: string): boolean {
+  return ws.send("remove_context_path", { path });
 }

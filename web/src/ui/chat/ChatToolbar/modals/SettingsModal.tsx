@@ -5,6 +5,7 @@ import type { TReadonly } from "@react-carburetor/core";
 import { addContextPath, removeContextPath, addSkillsPath, removeSkillsPath, setActiveSession } from "../../../../actions";
 import { wsRequest, sendLoadMessages } from "../../../../backend";
 import { X, Plus, Trash2, RefreshCw, FolderOpen, Loader2 } from "lucide-react";
+import { attemptPathMutation } from "./pathMutation";
 import type { SkillInfo, SkillsSnapshot } from "../../../../domain/types";
 import { configCarburetor } from "../../../../state/config/config";
 import type { IConfigState } from "../../../../state/config/ConfigCarburetor";
@@ -76,8 +77,11 @@ class PathItem extends AntiHookComponent<IPathItemProps> {
 /** Props of the path list. */
 interface IPathListProps {
   paths: readonly string[];
-  onAdd: (p: string) => void;
-  onRemove: (p: string) => void;
+  onAdd: (p: string) => boolean;
+  /**
+   * Reports send failure so PathList can show an error and retain the row.
+   */
+  onRemove: (p: string) => boolean;
   placeholder: string;
   testId: string;
 }
@@ -85,19 +89,33 @@ interface IPathListProps {
 /** Local state of the path list. */
 interface IPathListState {
   draft: string;
+  error: string | null;
 }
 
 /** Editable list of paths with an input to add more. */
 class PathList extends AntiHookComponent<IPathListProps, IPathListState> {
-  public state: IPathListState = { draft: "" };
+  public state: IPathListState = { draft: "", error: null };
 
   /** Adds the trimmed draft and clears the input; ignores a blank draft. */
   @bind
   protected add(): void {
-    const v = this.state.draft.trim();
-    if (!v) return;
-    this.props.onAdd(v);
-    this.setState({ draft: "" });
+    const result = attemptPathMutation(this.state.draft, this.props.onAdd);
+    if (result.sent) this.setState({ draft: result.draft, error: null });
+    else if (result.error) this.setState({ error: result.error });
+  }
+
+  /**
+   * Removes the path and reports a failed write without removing the row.
+   *
+   * @param path - configured path
+   */
+  @bind
+  protected onRemove(path: string): void {
+    if (!this.props.onRemove(path)) {
+      this.setState({ error: "Not connected. Path was not changed; reconnect and retry." });
+    } else {
+      this.setState({ error: null });
+    }
   }
 
   /**
@@ -128,15 +146,16 @@ class PathList extends AntiHookComponent<IPathListProps, IPathListState> {
    */
   @bind
   protected renderPath(p: string, idx: number) {
-    return <PathItem key={p} path={p} index={idx} testId={this.props.testId} onRemove={this.props.onRemove} />;
+    return <PathItem key={p} path={p} index={idx} testId={this.props.testId} onRemove={this.onRemove} />;
   }
 
   /** Renders the list and the add input. */
   public render() {
     const { paths, placeholder, testId } = this.props;
-    const { draft } = this.state;
+    const { draft, error } = this.state;
     return (
       <div className="space-y-2" data-test-id={testId}>
+        {error && <p className="text-xs text-red" role="alert" data-test-id={`${testId}-error`}>{error}</p>}
         {paths.length > 0 ? (
           <ul className="space-y-1">
             {paths.map(this.renderPath)}

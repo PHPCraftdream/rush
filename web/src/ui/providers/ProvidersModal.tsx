@@ -114,8 +114,8 @@ export class ProvidersModal extends AntiHookComponent<IProvidersModalProps, IPro
    * @param scope - the scope to remove from
    */
   @bind
-  protected removeProvider(id: string, scope: ConfigScope): void {
-    removeCustomProvider(id, scope);
+  protected removeProvider(id: string, scope: ConfigScope): boolean {
+    return removeCustomProvider(id, scope);
   }
 
   /**

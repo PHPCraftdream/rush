@@ -41,6 +41,7 @@ function makeMessage(overrides: Partial<Message> & { ID: string; Parts: Message[
     Hidden: false,
     AutoResumed: false,
     BackgroundJobNotice: false,
+    HumanTyped: false,
     ...overrides,
   };
 }
@@ -156,18 +157,65 @@ test("structuredStatus maps every batchTerminal state", () => {
 });
 
 test("buildMyPrompts keeps HumanTyped rows and drops completion notices", () => {
-  const typed: Message = {
-    ...makeMessage({ ID: "m-typed", Parts: [{ type: "text", Text: "hello" }] }),
+  const typed: Message = makeMessage({
+    ID: "m-typed",
     HumanTyped: true,
-  };
-  const notice: Message = {
-    ...makeMessage({
-      ID: "m-notice2",
-      BackgroundJobNotice: true,
-      Parts: [{ type: "text", Text: "Async job root-1 (bash) finished.\n\nout" }],
-    }),
-    HumanTyped: true,
-  };
+    Parts: [{ type: "text", Text: "hello" }],
+  });
+  const notice: Message = makeMessage({
+    ID: "m-notice2",
+    BackgroundJobNotice: true,
+    Parts: [{ type: "text", Text: "Async job root-1 (bash) finished.\n\nout" }],
+  });
   const prompts = buildMyPrompts([typed, notice], isAsyncCompletionNotice);
   assert.deepEqual(prompts.map(promptID), ["m-typed"]);
+});
+
+// Breaking edit: drop the HumanTyped check from indexAsyncJobCompletions.
+test("HumanTyped async-notice copies remain chat prompts without structured results", () => {
+  const typedCopy = makeMessage({
+    ID: "m-typed-copy",
+    HumanTyped: true,
+    Parts: [{ type: "text", Text: "Async job root-1 (bash) finished.\n\nthis was typed" }],
+  });
+  const messages = [historicalMessages[1], historicalMessages[2], typedCopy];
+  const prose = indexAsyncJobCompletions(messages);
+  const merged = mergeCompletionIndex(prose, []);
+
+  assert.equal(isAsyncCompletionNotice(typedCopy), false);
+  assert.equal(merged.byToolCallID.has("tc1"), false);
+  assert.equal(merged.attachedNoticeIDs.has("m-typed-copy"), false);
+  assert.deepEqual(buildMyPrompts([typedCopy], isAsyncCompletionNotice).map(promptID), ["m-typed-copy"]);
+});
+
+// Breaking edit: drop !message.BackgroundJobNotice from the HumanTyped check.
+test("HumanTyped notice contradicting BackgroundJobNotice remains a notice", () => {
+  const contradictedNotice = makeMessage({
+    ID: "m-contradicted-notice",
+    HumanTyped: true,
+    BackgroundJobNotice: true,
+    Parts: [{ type: "text", Text: "Async job root-1 (bash) finished.\n\nserver notice" }],
+  });
+  const contradictedIndex = indexAsyncJobCompletions([
+    historicalMessages[1], historicalMessages[2], contradictedNotice,
+  ]);
+
+  assert.equal(isAsyncCompletionNotice(contradictedNotice), true);
+  assert.equal(contradictedIndex.byToolCallID.get("tc1")?.content, "server notice");
+  assert.equal(contradictedIndex.attachedNoticeIDs.has("m-contradicted-notice"), true);
+});
+
+// Breaking edit: drop the HumanTyped check from indexAsyncJobCompletions.
+test("HumanTyped async-notice copies cannot override structured job results", () => {
+  const typedCopy = makeMessage({
+    ID: "m-typed-copy-structured",
+    HumanTyped: true,
+    Parts: [{ type: "text", Text: "Async job root-1 (bash) failed.\n\nuser text" }],
+  });
+  const prose = indexAsyncJobCompletions([historicalMessages[1], historicalMessages[2], typedCopy]);
+  const merged = mergeCompletionIndex(prose, [completion({ state: "completed", outcomeSummary: "structured output" })]);
+
+  assert.equal(prose.byToolCallID.has("tc1"), false);
+  assert.equal(merged.byToolCallID.get("tc1")?.source, "structured");
+  assert.equal(merged.byToolCallID.get("tc1")?.content, "structured output");
 });
