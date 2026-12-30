@@ -120,8 +120,7 @@ func TestBashLeafCancellationWaitsDoneNoBackgroundEscape(t *testing.T) {
 	require.NoError(t, e.Dispose(t.Context()))
 }
 
-// isolateLockWrap points machine locks at a temp dir, wraps matching commands
-// and returns the lock name.
+// isolateLockWrap points machine locks at a temp dir and returns the lock name.
 func isolateLockWrap(t *testing.T, pattern, command string) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -130,8 +129,6 @@ func isolateLockWrap(t *testing.T, pattern, command string) string {
 	t.Setenv("TEMP", dir)
 	wrap, name := lockwrap.Decision([]string{pattern}, command, false)
 	require.True(t, wrap)
-	lockwrap.SetLockWrapPatterns([]string{pattern})
-	t.Cleanup(func() { lockwrap.SetLockWrapPatterns(nil) })
 	return name
 }
 
@@ -150,13 +147,15 @@ func TestRetainedLeafRunsUnderMachineLock(t *testing.T) {
 		tool, pattern, command string
 		params                 any
 		background             bool
-		build                  func(*testing.T) fantasy.AgentTool
+		build                  func(*testing.T, string) fantasy.AgentTool
 		leaf                   func(context.Context, func()) context.Context
 	}{
 		{
 			tool: BashToolName, pattern: "exact:echo lockleaf", command: "echo lockleaf",
 			params: BashParams{Command: "echo lockleaf"},
-			build:  func(t *testing.T) fantasy.AgentTool { return newBashToolForTest(t.TempDir()) },
+			build: func(t *testing.T, pattern string) fantasy.AgentTool {
+				return NewBashToolWithLockWrapPatterns(&mockBashPermissionService{}, t.TempDir(), &config.Attribution{TrailerStyle: config.TrailerStyleNone}, "test", nil, []string{pattern})
+			},
 			leaf: func(ctx context.Context, started func()) context.Context {
 				return WithShellLeaf(ctx, ShellLeaf{OnStart: func(*shellbg.BackgroundExecution) { started() }})
 			},
@@ -165,7 +164,9 @@ func TestRetainedLeafRunsUnderMachineLock(t *testing.T) {
 			// The flag must not bypass the lock: a leaf runs it as a job anyway.
 			tool: BashToolName, pattern: "exact:echo lockleaf", command: "echo lockleaf", background: true,
 			params: BashParams{Command: "echo lockleaf", RunInBackground: true},
-			build:  func(t *testing.T) fantasy.AgentTool { return newBashToolForTest(t.TempDir()) },
+			build: func(t *testing.T, pattern string) fantasy.AgentTool {
+				return NewBashToolWithLockWrapPatterns(&mockBashPermissionService{}, t.TempDir(), &config.Attribution{TrailerStyle: config.TrailerStyleNone}, "test", nil, []string{pattern})
+			},
 			leaf: func(ctx context.Context, started func()) context.Context {
 				return WithShellLeaf(ctx, ShellLeaf{OnStart: func(*shellbg.BackgroundExecution) { started() }})
 			},
@@ -174,7 +175,9 @@ func TestRetainedLeafRunsUnderMachineLock(t *testing.T) {
 			tool: RunCommandToolName, pattern: "regex:.*argv_leaf_helper.*",
 			command: RunCommandPermissionsParams{Program: argv.Program, Args: argv.Args}.RunAllowlistCommand(),
 			params:  argv,
-			build:   func(t *testing.T) fantasy.AgentTool { return newRunCommandToolForTest(t, t.TempDir()) },
+			build: func(t *testing.T, pattern string) fantasy.AgentTool {
+				return newRunCommandToolForTest(t, t.TempDir(), pattern)
+			},
 			leaf: func(ctx context.Context, started func()) context.Context {
 				return WithArgvLeaf(ctx, &ArgvLeaf{OnStart: func(*ArgvProcess) { started() }})
 			},
@@ -186,7 +189,7 @@ func TestRetainedLeafRunsUnderMachineLock(t *testing.T) {
 				held, err := machinelock.Acquire(t.Context(), name, machinelock.Record{Command: "other"}, time.Minute)
 				require.NoError(t, err)
 				t.Cleanup(func() { _ = held.Release() })
-				tool := tc.build(t)
+				tool := tc.build(t, tc.pattern)
 				input, err := json.Marshal(tc.params)
 				require.NoError(t, err)
 
@@ -250,15 +253,17 @@ func TestRetainedLeafLockHolderIsChildProcess(t *testing.T) {
 	// read returns the leaf's first output.
 	type read func(context.Context) ([]byte, error)
 	for _, tc := range []struct {
-		tool, command string
-		params        any
-		build         func(*testing.T) fantasy.AgentTool
-		leaf          func(context.Context, chan<- read) context.Context
+		tool, pattern, command string
+		params                 any
+		build                  func(*testing.T, string) fantasy.AgentTool
+		leaf                   func(context.Context, chan<- read) context.Context
 	}{
 		{
-			tool: BashToolName, command: shellCommand,
+			tool: BashToolName, pattern: "regex:.*argv_leaf_helper.*", command: shellCommand,
 			params: BashParams{Command: shellCommand},
-			build:  func(t *testing.T) fantasy.AgentTool { return newBashToolForTest(t.TempDir()) },
+			build: func(t *testing.T, pattern string) fantasy.AgentTool {
+				return NewBashToolWithLockWrapPatterns(&mockBashPermissionService{}, t.TempDir(), &config.Attribution{TrailerStyle: config.TrailerStyleNone}, "test", nil, []string{pattern})
+			},
 			leaf: func(ctx context.Context, started chan<- read) context.Context {
 				return WithShellLeaf(ctx, ShellLeaf{OnStart: func(e *shellbg.BackgroundExecution) {
 					started <- func(ctx context.Context) ([]byte, error) {
@@ -270,9 +275,12 @@ func TestRetainedLeafLockHolderIsChildProcess(t *testing.T) {
 		},
 		{
 			tool:    RunCommandToolName,
+			pattern: "regex:.*argv_leaf_helper.*",
 			command: RunCommandPermissionsParams{Program: argv.Program, Args: argv.Args}.RunAllowlistCommand(),
 			params:  argv,
-			build:   func(t *testing.T) fantasy.AgentTool { return newRunCommandToolForTest(t, t.TempDir()) },
+			build: func(t *testing.T, pattern string) fantasy.AgentTool {
+				return newRunCommandToolForTest(t, t.TempDir(), pattern)
+			},
 			leaf: func(ctx context.Context, started chan<- read) context.Context {
 				return WithArgvLeaf(ctx, &ArgvLeaf{OnStart: func(p *ArgvProcess) {
 					started <- func(ctx context.Context) ([]byte, error) {
@@ -284,8 +292,12 @@ func TestRetainedLeafLockHolderIsChildProcess(t *testing.T) {
 		},
 	} {
 		t.Run(tc.tool, func(t *testing.T) {
-			isolateLockWrap(t, "regex:.*argv_leaf_helper.*", tc.command)
-			tool := tc.build(t)
+			pattern := tc.pattern
+			if pattern == "" {
+				pattern = "regex:.*argv_leaf_helper.*"
+			}
+			isolateLockWrap(t, pattern, tc.command)
+			tool := tc.build(t, pattern)
 			input, err := json.Marshal(tc.params)
 			require.NoError(t, err)
 			ctx, cancel := context.WithCancel(context.WithValue(t.Context(), SessionIDContextKey, "leaf-holder"))
@@ -331,7 +343,7 @@ func TestRetainedLeafLockHolderIsChildProcess(t *testing.T) {
 func TestRetainedLeafLockForcesIdleLimit(t *testing.T) {
 	isolateLockWrap(t, "exact:echo lockidle", "echo lockidle")
 	ctx := WithBackgroundJobLimits(t.Context(), 0, 0)
-	release, err := holdLeafLock(&ctx, "echo lockidle")
+	release, err := holdLeafLock(&ctx, "echo lockidle", []string{"exact:echo lockidle"})
 	require.NoError(t, err)
 	defer release()
 	limits, ok := BackgroundJobLimitsFrom(ctx)

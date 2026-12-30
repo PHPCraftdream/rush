@@ -22,6 +22,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
+	"github.com/PHPCraftdream/rush/internal/session/heartbeat"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -43,6 +44,9 @@ type SessionAgentOptions struct {
 	// Coord is the owning coordinator (batch facts, reaction store, notice
 	// pull route through it). Nil on bare fixtures.
 	Coord agentcall.CoordinatorPort
+	// HeartbeatOwner receives the provider calls of this agent, also of turns
+	// that start on a detached context (wakes). Nil keeps the owner of the context.
+	HeartbeatOwner *heartbeat.Owner
 	// OnSessionIdle -- see sessionAgent.onSessionIdle's doc. Nil in every
 	// test that builds a bare sessionAgent directly (no coordinator to
 	// notify).

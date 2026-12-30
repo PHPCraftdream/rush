@@ -27,10 +27,13 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/agent/safety/lockwrap"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/machinelock"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/PHPCraftdream/rush/sdk"
 	"github.com/stretchr/testify/require"
@@ -372,4 +375,114 @@ func TestSDKRunSameSessionConcurrentStartExactlyOneWins(t *testing.T) {
 	require.NotNil(t, winner.res)
 	require.Equal(t, "end_turn", winner.res.ExitReason)
 	require.Equal(t, firstMarker, winner.res.FinalText)
+}
+
+// TestSDKConcurrentClientsLockWrapPolicyIsolation holds the machine lock of
+// client A's pattern: A's command waits for it, the same command of B does not.
+// Break: pass nil instead of lockWrapPatterns to a tool constructor in BuildPolicyTools.
+func TestSDKConcurrentClientsLockWrapPolicyIsolation(t *testing.T) {
+	const pattern, command = "regex:^go version", "go version"
+	for _, tc := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"bash", map[string]any{"command": command, "description": "lock probe"}},
+		{"run_command", map[string]any{"program": "go", "args": []string{"version"}, "description": "lock probe"}},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			isolateGlobalConfig(t)
+			t.Setenv("RUSH_HEARTBEAT_DIR", t.TempDir())
+			lockTmp := t.TempDir()
+			for _, name := range []string{"TMPDIR", "TMP", "TEMP"} {
+				t.Setenv(name, lockTmp)
+			}
+
+			open := func(name, lockWrap string) (*sdk.Client, string) {
+				t.Helper()
+				var calls atomic.Int32
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.Copy(io.Discard, r.Body)
+					if calls.Add(1) == 1 {
+						sseChunks(t, w, []map[string]any{toolCallChunkNamed("probe-a", "lock-call-"+name, tc.tool, tc.args), finishChunk("probe-a", "tool_calls")})
+						return
+					}
+					sseChunks(t, w, []map[string]any{textChunk("probe-a", "LOCK_WRAP_OK"), finishChunk("probe-a", "stop")})
+				}))
+				t.Cleanup(server.Close)
+				work := t.TempDir()
+				writeHeartbeatProbeConfig(t, work, server.URL, "probe-a")
+				if lockWrap != "" {
+					path := filepath.Join(work, "rush.json")
+					data, err := os.ReadFile(path)
+					require.NoError(t, err)
+					var cfg map[string]any
+					require.NoError(t, json.Unmarshal(data, &cfg))
+					cfg["permissions"] = map[string]any{"run": map[string]any{"lock_wrap": []string{lockWrap}}}
+					data, err = json.Marshal(cfg)
+					require.NoError(t, err)
+					require.NoError(t, os.WriteFile(path, data, 0o600))
+				}
+				session := "sdk-lock-wrap-" + name
+				seedTenantSession(t, work, session)
+				client, err := sdk.Open(context.Background(), sdk.Options{WorkingDir: work, DataDir: filepath.Join(work, ".rush")})
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = client.Close() })
+				return client, session
+			}
+			type outcome struct {
+				result *sdk.RunResult
+				err    error
+			}
+			start := func(client *sdk.Client, session string) <-chan outcome {
+				done := make(chan outcome, 1)
+				go func() {
+					result, err := client.Run(context.Background(), sdk.RunRequest{
+						Prompt:            "run the lock probe",
+						Mode:              sdk.RunModeJSON,
+						ContinueSessionID: session,
+						Stdout:            io.Discard,
+						HideSpinner:       true,
+					})
+					done <- outcome{result, err}
+				}()
+				return done
+			}
+			finish := func(client *sdk.Client, session string, done <-chan outcome) {
+				t.Helper()
+				select {
+				case got := <-done:
+					require.NoError(t, got.err)
+					require.Equal(t, "LOCK_WRAP_OK", got.result.FinalText)
+				case <-time.After(2 * time.Minute):
+					t.Fatal("run did not finish")
+				}
+				messages, err := client.Messages(context.Background(), session)
+				require.NoError(t, err)
+				results := toolResultsOf(messages)
+				require.NotEmpty(t, results)
+				require.False(t, results[0].IsError, results[0].Content)
+				require.Contains(t, results[0].Content, "go version go")
+			}
+
+			wrap, lock := lockwrap.Decision([]string{pattern}, command, false)
+			require.True(t, wrap)
+			held, err := machinelock.Acquire(t.Context(), lock, machinelock.Record{Command: "other"}, time.Minute)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = held.Release() })
+
+			clientA, sessionA := open("a", pattern)
+			clientB, sessionB := open("b", "") // opened later, without patterns
+			finish(clientB, sessionB, start(clientB, sessionB))
+			require.False(t, clientB.Close().Forced)
+
+			doneA := start(clientA, sessionA)
+			require.Eventually(t, func() bool {
+				entries, err := machinelock.List()
+				return err == nil && len(entries) == 1 && len(entries[0].Waiters) == 1
+			}, time.Minute, 20*time.Millisecond, "client A never waited for its machine lock")
+			require.Empty(t, doneA)
+			require.NoError(t, held.Release())
+			finish(clientA, sessionA, doneA)
+		})
+	}
 }

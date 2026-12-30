@@ -119,6 +119,13 @@ func blockFuncs() []shell.BlockFunc {
 }
 
 func NewBashTool(permissions permission.Service, workingDir string, attribution *config.Attribution, modelID string, onBackgroundComplete func(sessionID string, sh *shellbg.BackgroundShell), managers ...*shellbg.BackgroundShellManager) fantasy.AgentTool {
+	return NewBashToolWithLockWrapPatterns(permissions, workingDir, attribution, modelID, onBackgroundComplete, nil, managers...)
+}
+
+// NewBashToolWithLockWrapPatterns builds a bash tool with patterns captured
+// from the owning agent configuration. Machine lock names remain shared.
+func NewBashToolWithLockWrapPatterns(permissions permission.Service, workingDir string, attribution *config.Attribution, modelID string, onBackgroundComplete func(sessionID string, sh *shellbg.BackgroundShell), lockWrapPatterns []string, managers ...*shellbg.BackgroundShellManager) fantasy.AgentTool {
+	lockWrapPatterns = append([]string(nil), lockWrapPatterns...)
 	var bgManager *shellbg.BackgroundShellManager
 	if len(managers) > 0 && managers[0] != nil {
 		bgManager = managers[0]
@@ -233,7 +240,7 @@ func NewBashTool(permissions permission.Service, workingDir string, attribution 
 			// path; leaves lock below, a detached background job never does.
 			if !params.RunInBackground {
 				if _, retained := ctx.Value(shellLeafKey{}).(ShellLeaf); !retained {
-					if wrap, lockName := lockwrap.Decision(lockwrap.CurrentLockWrapPatterns(), params.Command, false); wrap {
+					if wrap, lockName := lockwrap.Decision(lockWrapPatterns, params.Command, false); wrap {
 						argv, ok := shell.ParseSimpleCommand(params.Command)
 						if !ok {
 							return fantasy.NewTextErrorResponse("machine lock requires a simple literal command"), nil
@@ -259,7 +266,7 @@ func NewBashTool(permissions permission.Service, workingDir string, attribution 
 				return testCommandSpawn(ctx, BashToolName, []string{params.Command})
 			}
 			if leaf, ok := ctx.Value(shellLeafKey{}).(ShellLeaf); ok {
-				release, err := holdLeafLock(&ctx, params.Command)
+				release, err := holdLeafLock(&ctx, params.Command, lockWrapPatterns)
 				if err != nil {
 					return leafLockFailure(ctx, err)
 				}
@@ -618,8 +625,8 @@ func WithLockWaitProgress(ctx context.Context, fn func(lock string)) context.Con
 // process starts, so wall and idle limits do not count the wait and canceling
 // ctx ends it. A locked command always gets an idle limit, so a frozen holder
 // is stopped. release is non-nil when err is nil.
-func holdLeafLock(ctx *context.Context, command string) (release func(), err error) {
-	wrap, lockName := lockwrap.Decision(lockwrap.CurrentLockWrapPatterns(), command, false)
+func holdLeafLock(ctx *context.Context, command string, lockWrapPatterns []string) (release func(), err error) {
+	wrap, lockName := lockwrap.Decision(lockWrapPatterns, command, false)
 	if !wrap {
 		return func() {}, nil
 	}

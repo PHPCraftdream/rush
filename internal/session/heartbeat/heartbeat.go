@@ -41,6 +41,7 @@ type Context struct {
 	AgentID       string
 	Purpose       Purpose
 	Role, Source  string
+	owner         *Owner
 }
 
 // Usage is a token/cost delta.
@@ -51,8 +52,67 @@ type Usage struct {
 
 type contextKey struct{}
 
+type ownerContextKey struct{}
+
+var ownerSequence atomic.Uint64
+
+// Owner isolates one App's heartbeat rows and immutable startup metadata.
+type Owner struct {
+	id        string
+	workspace string
+	slots     map[string]string
+	disabled  bool
+	closed    atomic.Bool
+}
+
+// NewOwner creates an isolated heartbeat namespace with immutable metadata.
+func NewOwner(workspace string, slots map[string]string, disabled bool) *Owner {
+	return &Owner{
+		id:        fmt.Sprintf("%d-%d", os.Getpid(), ownerSequence.Add(1)),
+		workspace: persistString(workspace, 256),
+		slots:     copySlots(slots),
+		disabled:  disabled,
+	}
+}
+
+// WithOwner binds writes to one App's heartbeat namespace.
+func WithOwner(ctx context.Context, owner *Owner) context.Context {
+	return context.WithValue(ctx, ownerContextKey{}, owner)
+}
+
+// OwnerFromContext returns the owner bound to ctx, nil without one.
+func OwnerFromContext(ctx context.Context) *Owner {
+	if ctx == nil {
+		return nil
+	}
+	owner, _ := ctx.Value(ownerContextKey{}).(*Owner)
+	return owner
+}
+
+func (o *Owner) recordable() bool {
+	return o == nil || !o.disabled && !o.closed.Load()
+}
+
+func (o *Owner) Shutdown(timeout time.Duration) {
+	if o == nil || o.disabled || !o.closed.CompareAndSwap(false, true) {
+		return
+	}
+	shutdownOwner(o.id, timeout)
+}
+
+// EndSession ends only the session row in this owner namespace.
+func (o *Owner) EndSession(rootSessionID string) {
+	if o == nil || o.disabled || o.closed.Load() {
+		return
+	}
+	endSession(o.id, rootSessionID)
+}
+
 // WithContext attaches heartbeat attribution to ctx.
 func WithContext(ctx context.Context, c Context) context.Context {
+	if c.owner != nil && OwnerFromContext(ctx) == nil {
+		ctx = WithOwner(ctx, c.owner)
+	}
 	return context.WithValue(ctx, contextKey{}, c)
 }
 
@@ -62,6 +122,9 @@ func FromContext(ctx context.Context) Context {
 		return Context{}
 	}
 	c, _ := ctx.Value(contextKey{}).(Context)
+	if c.owner == nil {
+		c.owner = OwnerFromContext(ctx)
+	}
 	return c
 }
 
@@ -240,6 +303,8 @@ type record struct {
 	// rate-limit wait; empty when not waiting.
 	RateLimitedUntil string `json:"rate_limited_until,omitempty"`
 	identity         string `json:"-"`
+	ownerID          string `json:"-"`
+	owner            *Owner `json:"-"`
 	dirty            bool   `json:"-"`
 	generation       uint64 `json:"-"`
 }
@@ -287,6 +352,9 @@ func Init(workspace string, slots map[string]string) {
 	initWorkspace = persistString(workspace, 256)
 	initSlots = copySlots(slots)
 	for _, r := range registry.rows {
+		if r.ownerID != "" {
+			continue
+		}
 		r.Workspace = initWorkspace
 		r.SlotsAtStart = copySlots(initSlots)
 		r.dirty = true
@@ -355,6 +423,13 @@ func rootID(c Context) string {
 
 func keyFor(c Context) string { return rootID(c) }
 
+func ownerKey(owner *Owner, c Context) string {
+	if owner == nil {
+		return keyFor(c)
+	}
+	return owner.id + "\x00" + keyFor(c)
+}
+
 // slug lowercases and keeps only [a-z0-9._-]; everything else becomes "_".
 func slug(s string) string {
 	var b strings.Builder
@@ -396,9 +471,11 @@ func filename(dir, identity string) string {
 }
 
 // fresh builds a new running record using only cached process metadata.
-func fresh(c Context) *record {
+func fresh(c Context) *record { return freshFor(c, nil) }
+
+func freshFor(c Context, owner *Owner) *record {
 	t := now().UTC().Format(time.RFC3339)
-	return &record{
+	r := &record{
 		Version: 1, PID: processPID, PPID: processPPID, Parent: processParent,
 		ProcStart: processStart, LaunchCwd: persistString(launchCwd, 256),
 		Workspace: initWorkspace, Session: persistString(keyFor(c), 200), State: "running",
@@ -407,6 +484,15 @@ func fresh(c Context) *record {
 		Models: map[string]*model{}, Agents: []*agent{},
 		identity: keyFor(c),
 	}
+	if owner != nil {
+		r.ownerID = owner.id
+		r.owner = owner
+		r.Workspace = owner.workspace
+		r.SlotsAtStart = copySlots(owner.slots)
+		r.Session = persistString(rootID(c), 200)
+		r.identity = ownerKey(owner, c)
+	}
+	return r
 }
 
 func dirtyRows() bool {
@@ -484,14 +570,21 @@ func resetWorkerForTest() {
 // RecordRequest counts one provider call.
 func RecordRequest(ctx context.Context, provider, modelName string, err error) {
 	c := FromContext(ctx)
+	owner := OwnerFromContext(ctx)
+	if owner != nil && !owner.recordable() {
+		return
+	}
 	ensureProcessMeta()
 	registry.Lock()
 	defer registry.Unlock()
+	if owner != nil && !owner.recordable() {
+		return
+	}
 	ensureWorker()
-	k := keyFor(c)
+	k := ownerKey(owner, c)
 	r := registry.rows[k]
 	if r == nil {
-		r = fresh(c)
+		r = freshFor(c, owner)
 		registry.rows[k] = r
 	}
 	r.State = "running"
@@ -501,14 +594,21 @@ func RecordRequest(ctx context.Context, provider, modelName string, err error) {
 // AddUsage folds a usage delta into the model and both purpose maps.
 func AddUsage(ctx context.Context, provider, modelName string, u Usage) {
 	c := FromContext(ctx)
+	owner := OwnerFromContext(ctx)
+	if owner != nil && !owner.recordable() {
+		return
+	}
 	ensureProcessMeta()
 	registry.Lock()
 	defer registry.Unlock()
+	if owner != nil && !owner.recordable() {
+		return
+	}
 	ensureWorker()
-	k := keyFor(c)
+	k := ownerKey(owner, c)
 	r := registry.rows[k]
 	if r == nil {
-		r = fresh(c)
+		r = freshFor(c, owner)
 		registry.rows[k] = r
 	}
 	r.State = "running"
@@ -727,14 +827,34 @@ func RedactError(err error) string {
 // rate-limit wait deadline; a zero time clears it. No row for the
 // session is a silent no-op.
 func SetRateLimitedUntilFor(sessionID string, until time.Time) {
+	setRateLimitedUntil(nil, "", sessionID, until)
+}
+
+// SetRateLimitedUntil updates only the session row owned by ctx's heartbeat owner.
+func SetRateLimitedUntil(ctx context.Context, sessionID string, until time.Time) {
+	owner := OwnerFromContext(ctx)
+	if owner != nil && !owner.recordable() {
+		return
+	}
+	ownerID := ""
+	if owner != nil {
+		ownerID = owner.id
+	}
+	setRateLimitedUntil(owner, ownerID, sessionID, until)
+}
+
+func setRateLimitedUntil(owner *Owner, ownerID, sessionID string, until time.Time) {
 	registry.Lock()
 	defer registry.Unlock()
+	if owner != nil && !owner.recordable() {
+		return
+	}
 	stamp := ""
 	if !until.IsZero() {
 		stamp = until.UTC().Format(time.RFC3339)
 	}
 	for _, r := range registry.rows {
-		if r.Session != sessionID {
+		if r.ownerID != ownerID || r.Session != sessionID {
 			continue
 		}
 		r.RateLimitedUntil = stamp

@@ -90,9 +90,9 @@ func (p batchArgvPerms) Request(ctx context.Context, r permission.CreatePermissi
 	return p.request(ctx, r)
 }
 
-func batchArgvTool(t *testing.T, allow bool) fantasy.AgentTool {
+func batchArgvTool(t *testing.T, allow bool, lockWrapPatterns ...string) fantasy.AgentTool {
 	t.Helper()
-	return tools.NewRunCommandTool(batchArgvPerms{request: func(context.Context, permission.CreatePermissionRequest) (bool, error) { return allow, nil }}, t.TempDir())
+	return tools.NewRunCommandToolWithLockWrapPatterns(batchArgvPerms{request: func(context.Context, permission.CreatePermissionRequest) (bool, error) { return allow, nil }}, t.TempDir(), lockWrapPatterns)
 }
 
 func batchArgvPayload(t *testing.T, mode string) batchLeafPayload {
