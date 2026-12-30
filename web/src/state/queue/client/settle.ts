@@ -19,6 +19,8 @@ export interface Op {
   opID: string;
   draft?: Draft;
   parked: boolean;
+  /** Frame id of the latest successful replay, used to reject stale missing receipts. */
+  lastMutationFrame?: number;
   /** An accepted inject or interrupt: open until dispatched, expired or uncertain. */
   accepted?: boolean;
 }

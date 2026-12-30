@@ -307,6 +307,92 @@ func (m *finishingModel) Stream(_ context.Context, call fantasy.Call) (fantasy.S
 	}, nil
 }
 
+// Remove SetToolCalls(nil) from truncateStaleRetryContentLocked to break this test.
+func TestOnToolCallRetryTruncationPersistsCleanCallAndNextPrompt(t *testing.T) {
+	env := testEnv(t)
+	tool := fantasy.NewAgentTool("probe_tool", "return a fixed probe result", func(context.Context, struct{}, fantasy.ToolCall) (fantasy.ToolResponse, error) {
+		return fantasy.NewTextResponse("probe-result"), nil
+	})
+	fake := &incompleteStreamModel{steps: [][]fantasy.StreamPart{
+		{
+			{Type: fantasy.StreamPartTypeTextStart, ID: "cut-text"},
+			{Type: fantasy.StreamPartTypeTextDelta, ID: "cut-text", Delta: "cut-attempt-secret"},
+			{Type: fantasy.StreamPartTypeToolInputStart, ID: "abandoned-call", ToolCallName: "probe_tool"},
+			{Type: fantasy.StreamPartTypeToolInputDelta, ID: "abandoned-call", Delta: `{"abandoned":true}`},
+			{Type: fantasy.StreamPartTypeError, Error: codexCutError()},
+		},
+		append(incompleteProbeToolParts(), fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonToolCalls}),
+		incompleteTextParts("done", fantasy.FinishReasonStop),
+	}}
+	sa := testSessionAgent(env, fake, fake, "test system prompt", tool).(*sessionAgent)
+	sa.streamWatchdogTick = time.Hour
+	sess, err := env.sessions.Create(t.Context(), "tool-only provider retry")
+	require.NoError(t, err)
+
+	_, err = sa.Run(t.Context(), SessionAgentCall{SessionID: sess.ID, Prompt: "run the probe"})
+	require.NoError(t, err)
+	require.Equal(t, 3, fake.count(), "provider should retry the failed stream, execute the tool, then compose a final response")
+
+	stored, err := env.messages.List(t.Context(), sess.ID)
+	require.NoError(t, err)
+	var toolExchange []message.Message
+	for _, row := range stored {
+		if row.Role == message.Assistant || row.Role == message.Tool {
+			toolExchange = append(toolExchange, row)
+		}
+	}
+	require.NotEmpty(t, toolExchange)
+	assistantWithCall := -1
+	toolResult := -1
+	var storedCallIDs, storedResultIDs []string
+	for i, row := range toolExchange {
+		require.NotContains(t, row.FullText(), "cut-attempt-secret")
+		for _, call := range row.ToolCalls() {
+			storedCallIDs = append(storedCallIDs, call.ID)
+			if call.ID == "call-1" {
+				assistantWithCall = i
+			}
+		}
+		for _, result := range row.ToolResults() {
+			storedResultIDs = append(storedResultIDs, result.ToolCallID)
+			if result.ToolCallID == "call-1" {
+				require.Equal(t, "probe-result", result.Content)
+				toolResult = i
+			}
+		}
+	}
+	require.Equal(t, []string{"call-1"}, storedCallIDs, "only the current assistant call must be stored")
+	require.Equal(t, []string{"call-1"}, storedResultIDs, "only the current call's result must be stored")
+	require.NotEqual(t, -1, assistantWithCall, "stored assistant call must survive truncation")
+	require.NotEqual(t, -1, toolResult, "stored tool result must match the call")
+	require.Less(t, assistantWithCall, toolResult)
+
+	fake.mu.Lock()
+	prompts := append([]fantasy.Prompt(nil), fake.prompts...)
+	fake.mu.Unlock()
+	require.Len(t, prompts, 3, "first provider attempt, tool-only retry, and post-tool prompt")
+	lastPrompt := prompts[2]
+	promptText := ""
+	var promptCallIDs, promptResultIDs []string
+	for _, msg := range lastPrompt {
+		for _, part := range msg.Content {
+			if text, ok := fantasy.AsMessagePart[fantasy.TextPart](part); ok {
+				promptText += text.Text
+			}
+			if call, ok := fantasy.AsMessagePart[fantasy.ToolCallPart](part); ok {
+				promptCallIDs = append(promptCallIDs, call.ToolCallID)
+			}
+			if result, ok := fantasy.AsMessagePart[fantasy.ToolResultPart](part); ok {
+				promptResultIDs = append(promptResultIDs, result.ToolCallID)
+			}
+		}
+	}
+	require.NotContains(t, promptText, "cut-attempt-secret")
+	require.NotContains(t, promptText, "abandoned-call")
+	require.Equal(t, []string{"call-1"}, promptCallIDs, "next prompt must contain only the current call")
+	require.Equal(t, []string{"call-1"}, promptResultIDs, "next prompt must contain only the current result")
+}
+
 // fantasy drops OnStepFinish's error, so a refused finish write must still
 // fail the turn: after the last step, and before a next provider call.
 func TestStepFinishPersistFailureFailsTheTurn(t *testing.T) {

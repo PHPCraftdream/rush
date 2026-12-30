@@ -168,6 +168,8 @@ type coordinator struct {
 
 	currentAgent SessionAgent
 	agents       map[string]SessionAgent
+	// retryBackoffTimer optionally supplies the coordinator's transient-retry timer.
+	retryBackoffTimer func(time.Duration) <-chan time.Time
 
 	// Skills discovery results (session-start snapshot).
 	allSkills    []*skills.Skill // Pre-filter: all discovered after dedup.

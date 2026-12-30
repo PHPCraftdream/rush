@@ -230,25 +230,31 @@ func TestProjectsDUUnreadable(t *testing.T) {
 	require.NotEmpty(t, got.Rows[0].Note)
 }
 
-// TestProjectsPrunePreviewAndYes breaks if preview mutates registrations or prune removes a newly registered live project.
+// TestProjectsPrunePreviewAndYes breaks if ConfirmedMissing is changed to return false.
 func TestProjectsPrunePreviewAndYes(t *testing.T) {
 	projectEnv(t)
 	root := t.TempDir()
-	gone := filepath.Join(root, "gone")
-	require.NoError(t, projects.Register(gone, filepath.Join(root, "absent")))
+	gone, goneData := filepath.Join(root, "gone"), filepath.Join(root, "gone-data")
+	require.NoError(t, os.Mkdir(gone, 0o700))
+	require.NoError(t, os.Mkdir(goneData, 0o700))
+	require.NoError(t, projects.Register(gone, goneData))
+	require.NoError(t, os.RemoveAll(gone))
+	require.NoError(t, os.RemoveAll(goneData))
 	out := captureCommand(t, "prune")
-	require.Contains(t, out, "would remove\t"+gone)
-	require.Contains(t, out, "would remove 1 of 1 registrations")
+	compact := func(text string) string { return strings.Join(strings.Fields(text), " ") }
+	require.Equal(t, compact("would remove\t"+gone+"\nwould remove 1 of 1 registrations; run with --yes to remove them\n"), compact(out))
 	rows, err := projects.List()
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
 	kept, data := filepath.Join(root, "new-live"), filepath.Join(root, "new-data")
+	require.NoError(t, os.Mkdir(kept, 0o700))
 	require.NoError(t, os.Mkdir(data, 0o700))
 	require.NoError(t, projects.Register(kept, data))
 	keptMissingData := filepath.Join(root, "new-missing-data")
 	require.NoError(t, os.Mkdir(keptMissingData, 0o700))
 	require.NoError(t, projects.Register(keptMissingData, filepath.Join(root, "missing-data")))
-	captureCommand(t, "prune", "--yes")
+	removedOut := strings.Join(strings.Fields(captureCommand(t, "prune", "--yes")), " ")
+	require.Equal(t, strings.Join(strings.Fields("removed\t"+gone+"\nremoved 1 of 3 registrations\n"), " "), removedOut)
 	rows, err = projects.List()
 	require.NoError(t, err)
 	var keptPaths []string
@@ -258,7 +264,55 @@ func TestProjectsPrunePreviewAndYes(t *testing.T) {
 	require.ElementsMatch(t, []string{kept, keptMissingData}, keptPaths)
 }
 
-// TestProjectsPruneUnreachableVolumeKeepsRegistration breaks if pruning drops registrations on unavailable Windows drives.
+// TestProjectsPruneUnknownIdentityKeepsRegistration breaks if an empty Unix ID is changed to return true.
+func TestProjectsPruneUnknownIdentityKeepsRegistration(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix-only recorded-volume semantics")
+	}
+	projectEnv(t)
+	root := t.TempDir()
+	unknown := filepath.Join(root, "never-existed")
+	require.NoError(t, projects.Register(unknown, filepath.Join(root, "also-never-existed")))
+	preview := strings.Join(strings.Fields(captureCommand(t, "prune")), " ")
+	require.Equal(t, "would remove 0 of 1 registrations", preview)
+	removed := strings.Join(strings.Fields(captureCommand(t, "prune", "--yes")), " ")
+	require.Equal(t, "removed 0 of 1 registrations", removed)
+	rows, err := projects.List()
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+}
+
+// TestProjectsPruneKeepsExistingMountpoint breaks if identity matching returns ok instead of ok && identity == registeredVolumeID.
+func TestProjectsPruneKeepsExistingMountpoint(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix-only recorded-volume semantics")
+	}
+	projectEnv(t)
+	root := t.TempDir()
+	mountpoint := filepath.Join(root, "mountpoint")
+	project := filepath.Join(mountpoint, "project")
+	data := filepath.Join(mountpoint, "data")
+	require.NoError(t, os.Mkdir(mountpoint, 0o700))
+	require.NoError(t, os.Mkdir(project, 0o700))
+	require.NoError(t, os.Mkdir(data, 0o700))
+	require.NoError(t, projects.Register(project, data))
+	rows, err := projects.List()
+	require.NoError(t, err)
+	rows[0].PathVolumeID = "registered-mounted-volume"
+	rows[0].DataVolumeID = "registered-mounted-volume"
+	require.NoError(t, projects.Save(&projects.ProjectList{Projects: rows}))
+	require.NoError(t, os.RemoveAll(project))
+	require.NoError(t, os.RemoveAll(data))
+	preview := strings.Join(strings.Fields(captureCommand(t, "prune")), " ")
+	require.Equal(t, "would remove 0 of 1 registrations", preview)
+	removed := strings.Join(strings.Fields(captureCommand(t, "prune", "--yes")), " ")
+	require.Equal(t, "removed 0 of 1 registrations", removed)
+	rows, err = projects.List()
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+}
+
+// TestProjectsPruneUnreachableVolumeKeepsRegistration breaks if Windows prune removes a path after its drive becomes unavailable.
 func TestProjectsPruneUnreachableVolumeKeepsRegistration(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Windows volume semantics")

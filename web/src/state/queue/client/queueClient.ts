@@ -3,6 +3,7 @@ import { failOp } from "./failOp.ts";
 import { applyReceipt } from "./settle.ts";
 import type { Draft, Op } from "./settle.ts";
 import { SnapshotPager } from "./snapshots.ts";
+import { Recovery } from "./recovery.ts";
 import type { PageAction, PageBuffer, PageCorr } from "./snapshots.ts";
 import type {
   QueueExecutionPayload,
@@ -73,6 +74,7 @@ interface SessionState {
   refusal?: QueueRefusal;
   rejected: RejectedDraft[];
   pending: Map<string, Op>;
+  recovery: Recovery;
   probeID?: string;
   page?: PageBuffer;
   /** Per-session paging correlation; head replies bump its generation. */
@@ -133,10 +135,10 @@ const asPayload = <T>(payload: unknown): T => payload as T;
  * Ownership is granted per session when the correlated probe reply
  * (`queueProtocol: 1`, `capNormal`, matching id and session) arrives and the
  * session is not blocked, then stays sticky across disconnects. Rollback
- * disables probes and therefore ownership entirely. Reconnect settles by
- * status then snapshot: parked ops replay with their exact stored payload and
- * op id after the handshake; accepted ops are never replayed and never
- * translated to legacy frames.
+ * disables probes and therefore ownership entirely. After a reconnect sent ops
+ * wait for their status; missing and parked ops then go out in the user's order
+ * with their stored payload and op id. Accepted ops are never replayed and
+ * never translated to legacy frames.
  */
 export class QueueClient {
   private readonly send: SendFn;
@@ -162,14 +164,14 @@ export class QueueClient {
   }
 
   /**
-   * Reconnects: re-probes the selected session and every owned one with parked
-   * ops, and asks status for outstanding sent ops; replay waits for the handshake.
-   *
-   * Rollback disables probes and ownership entirely.
+   * Reconnects by probing the selected session and owned sessions with pending
+   * work, then polls sent operations. Parked replay waits for each handshake;
+   * idle owned sessions are not probed. Rollback disables queue traffic.
    */
   public connect(): void {
     if (QUEUE_ROLLBACK) return;
     for (const state of this.sessions.values()) {
+      state.recovery.reset(state.pending);
       state.negotiated = false;
       state.probeID = undefined;
       state.page = undefined;
@@ -180,7 +182,7 @@ export class QueueClient {
     }
     this.frames.clear();
     for (const sessionID of this.owned) {
-      if (sessionID === this.selected || this.parkedCount(sessionID) > 0) this.probe(sessionID);
+      if (sessionID === this.selected || this.sessions.get(sessionID)?.pending.size) this.probe(sessionID);
     }
     if (this.selected && !this.owned.has(this.selected)) this.probe(this.selected);
     this.pollStatus();
@@ -222,9 +224,9 @@ export class QueueClient {
   }
 
   /**
-   * Confirmed sessions refresh their snapshot (continuing open paging at the
-   * pinned revision); unconfirmed ones re-probe, so a periodic refresh cuts a
-   * session over once its legacy drain clears the blocked gate.
+   * Refreshes a negotiated session's snapshot and drains eligible parked ops.
+   * Unnegotiated sessions are probed, subject to unsupported-server and retry
+   * backoff rules; successful negotiation drains parked work.
    *
    * @param sessionID - the session to refresh
    */
@@ -285,7 +287,7 @@ export class QueueClient {
         this.onState(asPayload<QueueStatePayload>(msg.payload), msg.id);
         return true;
       case "queue_receipt":
-        this.onReceipt(asPayload<QueueReceiptPayload>(msg.payload));
+        this.onReceipt(asPayload<QueueReceiptPayload>(msg.payload), msg.id);
         return true;
       case "queue_hint":
         this.onHint(asPayload<QueueHintPayload>(msg.payload));
@@ -324,7 +326,7 @@ export class QueueClient {
       blocked: this.blockedFn(sessionID) && state?.confirmedWaiting === true,
       items: state ? [...state.items] : [],
       sessionStoppedCount: state?.sessionStoppedCount ?? 0,
-      error: state?.error,
+      error: state?.error ?? state?.recovery.error(),
       refusal: state?.refusal,
       activeTarget: state?.activeTarget,
       pending: state ? state.pending.size : 0,
@@ -488,8 +490,11 @@ export class QueueClient {
   }
 
   /**
-   * Periodic recovery: refreshes the active session and every owned one with
-   * parked ops or a failed probe, and asks status for all outstanding sent ops.
+   * Periodically refreshes the active session and owned sessions with pending
+   * work or a failed probe, and polls every sent pending op for its outcome.
+   * Missing receipts replay safely; only active-control stays open, not replayed.
+   *
+   * @param activeID - the active session, if any
    */
   public recoverOwned(activeID?: string | null): void {
     if (QUEUE_ROLLBACK) return;
@@ -497,7 +502,7 @@ export class QueueClient {
     for (const sessionID of this.owned) {
       if (sessionID === activeID) continue;
       const state = this.sessions.get(sessionID);
-      if (this.parkedCount(sessionID) > 0 || state?.probeFailed) this.refresh(sessionID);
+      if (state?.pending.size || state?.probeFailed) this.refresh(sessionID);
     }
     this.pollStatus();
     this.changed();
@@ -526,11 +531,15 @@ export class QueueClient {
    */
   private probe(sessionID: string): void {
     const state = this.session(sessionID);
+    if (state.recovery.probing(state.probeID)) return;
     const id = this.frameID();
     state.probeID = id;
-    // The probe opens a fresh head; older snapshot/probe replies are superseded.
     const corr = state.pager.head();
-    this.send("queue_snapshot", { sessionID, queueProtocol: PROTOCOL }, id);
+    if (!this.send("queue_snapshot", { sessionID, queueProtocol: PROTOCOL }, id)) {
+      state.probeID = undefined;
+      return;
+    }
+    state.recovery.probeAt = Date.now();
     this.frames.set(id, { sessionID, kind: "probe", page: corr });
     this.supersedeStalePages(sessionID, id);
   }
@@ -601,13 +610,11 @@ export class QueueClient {
   private onState(p: QueueStatePayload, id?: string): void {
     const sessionID = p.sessionID;
     const state = this.session(sessionID);
-    // Only fully correlated replies (registered frame id, matching session and
-    // kind) are consumed; uncorrelated ones never grant or mutate anything.
+    // Consume only correlated replies for this session.
     const reg = id ? this.frames.get(id) : undefined;
     if (!reg || reg.sessionID !== sessionID) return;
     this.frames.delete(id ?? "");
-    // A snapshot/probe reply commits only at its head generation: superseded
-    // or uncorrelated pages are dropped before anything is granted or applied.
+    // Apply snapshot/probe replies only for the current head generation.
     if ((reg.kind === "snapshot" || reg.kind === "probe") &&
         (!reg.page || reg.page.generation !== state.pager.current)) {
       return;
@@ -630,7 +637,6 @@ export class QueueClient {
         this.changed();
         return;
       }
-      // Sticky ownership starts here and survives disconnects.
       this.owned.add(sessionID);
       state.confirmedWaiting = false;
       state.probeFailed = false;
@@ -646,7 +652,6 @@ export class QueueClient {
     if (reg.kind === "snapshot" && reg.page) {
       this.runPageAction(sessionID, state, state.pager.apply(state, p, reg.page));
     } else if (reg.kind === "probe" && reg.page) {
-      // A probe reply is a fresh head: it drops any stale page buffer.
       this.runPageAction(sessionID, state, state.pager.apply(state, p, reg.page));
     }
     this.changed();
@@ -709,12 +714,16 @@ export class QueueClient {
    *
    * @param p - the receipt payload
    */
-  private onReceipt(p: QueueReceiptPayload): void {
+  private onReceipt(p: QueueReceiptPayload, id?: string): void {
     const state = this.session(p.sessionID);
+    const op = p.clientOpId ? state.pending.get(p.clientOpId) : undefined;
+    if (p.outcome === "missing" && state.recovery.isStaleMissing(op, id)) return;
     const action = applyReceipt(state, p);
     if (action.kind === "ignored") return;
+    if (p.clientOpId) state.recovery.release(p.clientOpId);
     if (action.kind === "replay") {
-      this.sendFrame("mutation", p.sessionID, action.op.type, action.op.payload, action.op.opID);
+      action.op.parked = true;
+      if (state.negotiated) this.replayParked(p.sessionID);
     } else {
       if (action.kind === "settled") {
         // The op settled: its outstanding frame registration goes with it.
@@ -773,7 +782,9 @@ export class QueueClient {
       if (state.probeFailed) state.probeRetryDelay = Math.min(8, Math.max(2, state.probeRetryDelay * 2));
       state.error = error;
     } else if (reg.kind === "mutation") {
+      if (reg.opID) state.recovery.release(reg.opID);
       failOp(state, reg.opID, error);
+      if (state.negotiated) this.replayParked(reg.sessionID);
     } else if (reg.kind === "snapshot") {
       state.error = error;
       state.page = undefined;
@@ -783,21 +794,19 @@ export class QueueClient {
   }
 
   /**
-   * Replays a session's parked ops in their original order with their exact
-   * stored payload and op id; called once the handshake is confirmed.
+   * Drains parked operations in insertion order after negotiation, preserving
+   * their exact payload and op id. A failed transport write leaves that op and
+   * all later parked operations in place for a subsequent recovery attempt.
    *
    * @param sessionID - the session to replay
    */
   private replayParked(sessionID: string): void {
     const state = this.session(sessionID);
-    for (const op of state.pending.values()) {
-      if (!op.parked) continue;
-      if (!this.sendFrame("mutation", sessionID, op.type, op.payload, op.opID)) {
-        op.parked = true;
-        break;
-      }
-      op.parked = false;
-    }
+    if (!state.negotiated) return;
+    state.recovery.replayParked(state.pending, (op) => {
+      if (!this.sendFrame("mutation", sessionID, op.type, op.payload, op.opID)) return undefined;
+      return this.counter;
+    });
   }
 
   /**
@@ -823,6 +832,7 @@ export class QueueClient {
         epoch: 0,
         rejected: [],
         pending: new Map(),
+        recovery: new Recovery(),
         pager: new SnapshotPager(),
       };
       this.sessions.set(sessionID, state);
@@ -858,8 +868,10 @@ export class QueueClient {
     opID?: string,
     corr?: PageCorr,
   ): boolean {
-    // Mutations ride a negotiated connection only; otherwise they park.
-    if (kind === "mutation" && !this.sessions.get(sessionID)?.negotiated) return false;
+    if (kind === "mutation") {
+      const state = this.sessions.get(sessionID);
+      if (!state?.negotiated || state.recovery.blocked(state.pending, opID)) return false;
+    }
     const id = this.frameID();
     const ok = this.send(type, payload, id);
     if (ok) this.frames.set(id, { sessionID, kind, opID, page: corr });

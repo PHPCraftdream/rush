@@ -15,8 +15,8 @@ import (
 	"github.com/PHPCraftdream/rush/internal/app/projects"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sessobs"
-	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/spf13/cobra"
 )
 
@@ -94,6 +94,9 @@ func purgeRun(cmd *cobra.Command, args []string) error {
 	if err := tw.Flush(); err != nil {
 		return err
 	}
+	if failed > 0 {
+		fmt.Fprintf(w, "Count incomplete: could not read %d project(s)\n", failed)
+	}
 	if !yes {
 		hint := ""
 		if total > 0 {
@@ -131,6 +134,7 @@ func purgeOne(cmd *cobra.Command, s purgeStore, age string) error {
 		return err
 	}
 	child.Stdout, child.Stderr = cmd.OutOrStdout(), cmd.ErrOrStderr()
+	child.Env = append(child.Environ(), cmdkit.ProjectsPurgeChildEnv+"=1")
 	return child.Run()
 }
 
@@ -156,9 +160,6 @@ func storesWithOldSessions(ctx context.Context, cutoff time.Time) ([]purgeStore,
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 4)
 	for _, p := range latest {
-		if info, err := os.Stat(p.DataDir); err != nil || !info.IsDir() {
-			continue
-		}
 		sem <- struct{}{}
 		wg.Add(1)
 		go func() {
@@ -180,12 +181,23 @@ func storesWithOldSessions(ctx context.Context, cutoff time.Time) ([]purgeStore,
 }
 
 func countOldSessions(ctx context.Context, dataDir string, cutoff time.Time) (old int, err error) {
+	info, err := os.Stat(dataDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if !info.IsDir() {
+		return 0, fmt.Errorf("data directory %q is not a directory", dataDir)
+	}
+
 	ctx, cancel := context.WithTimeout(ctx, purgeReadBudget)
 	defer cancel()
 	err = sessobs.Read(ctx, dataDir, func(obs *sessobs.Observer) error {
 		old = 0 // Read may run this again
 		sessions, err := obs.App.Sessions.ListAll(ctx)
-		if err != nil && !treestore.IsUnreadable(err) {
+		if err != nil {
 			return err
 		}
 		for _, s := range sessions {
