@@ -360,6 +360,22 @@ func TestPruneOlderThan(t *testing.T) {
 	if !strings.Contains(out.Stdout, "skipped mirror (newer than --older-than 30d)") {
 		t.Fatalf("stdout %q lacks mirror skip reason", out.Stdout)
 	}
+
+	// Revert-check: read only <main>/.rush/locks and this lane counts as old.
+	f.commitOnMainThenLane("stored", "aged4.txt", "2020-01-01T00:00:00Z")
+	store := filepath.Join(t.TempDir(), "user-store")
+	if err := os.MkdirAll(filepath.Join(store, "locks"), 0o755); err != nil {
+		t.Fatalf("mkdir locks: %v", err)
+	}
+	f.write(filepath.Join(f.main, ".rush"), "project-store.json", store+"\n")
+	f.write(filepath.Join(store, "locks"), "session-stored.lock", "")
+	out, err = f.runPrune(map[string]string{
+		"merged-into": "main", "older-than": "30d", "cwd": f.main,
+	})
+	requireNoError(t, err)
+	if !strings.Contains(out.Stdout, "skipped stored (newer than --older-than 30d)") {
+		t.Fatalf("stdout %q lacks stored skip reason", out.Stdout)
+	}
 }
 
 // Revert-check: kills a mutant that removes during dry-run or breaks

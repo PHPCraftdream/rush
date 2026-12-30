@@ -187,10 +187,11 @@ rush claude-init --global
 		"Override the .rush/ data directory (sessions DB, logs, attachments). "+
 			"Selection order: this flag; options.data_directory from the config; an existing "+
 			"worktree-local .rush with a rush.db (legacy, kept as-is); inside a linked git "+
-			"worktree the main checkout's <main>/.rush (shared -- sessions and logs live with "+
+			"worktree the main checkout's store or <main>/.rush (shared -- sessions and logs live with "+
 			"the project and survive `git worktree remove`); dev builds (go run / go build -o "+
 			"in a checkout or temp) isolate to <wt>/.rush/dev so branch builds never touch the "+
-			"shared DB; otherwise <cwd>/.rush.")
+			"shared DB; an existing .rush with sessions; otherwise the project's folder in the user "+
+			"data directory, or <cwd>/.rush when `rush projects store project` was set.")
 	root.PersistentFlags().String("global-dir", "",
 		"Relocate ALL Rush-owned global state under DIR so an experimental build "+
 			"runs side by side with a production install. Fixed layout: DIR/config "+

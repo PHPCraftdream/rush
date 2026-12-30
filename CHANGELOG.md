@@ -8,6 +8,10 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- The data of a new project (sessions, logs, workspace settings) is kept in the user data directory, `projects/<name>-<hash>`, instead of `<project>/.rush`. Projects that already have data in `.rush` keep it there; nothing is moved. `rush projects store project` keeps a project's data in its own folder, `rush projects store user` undoes that, `rush projects store` shows the folder in use, and `RUSH_PROJECT_STORE=0` keeps the old default for all new projects.
+
+- `rush worktree list`, `remove`, `prune`, `merge` and the publishing commands see live runs of a project whose data is in the user folder; before, they looked only in `<main>/.rush` and could remove the worktree of a live run.
+
 - `rush sessions kill`, `cancel` and `reset --force` with a relative `--cwd` clear the queue of the session they stop, not that of a nested folder of the same name.
 
 - `rush run --json --until-review-pass` prints one JSON object when it is stopped between attempts, with `exit_reason: "stopped"`. A run that never gets a slot replaces the `--out` file instead of leaving an older result there.

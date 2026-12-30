@@ -51,6 +51,7 @@ func runCLIExecuteHelper(t *testing.T) {
 	if os.Getenv(cliE2EDeployedEnv) == "1" {
 		// A test binary never redirects a linked worktree to its main checkout.
 		datadir.SetDataDirRedirectionOverride(1)
+		datadir.SetUserStoreDefaultForTest(true)
 		datadir.SetOSExecutablePathForTest(filepath.Join(
 			filepath.VolumeName(os.TempDir()), string(os.PathSeparator), "opt", "rush", "rush.exe"))
 	}

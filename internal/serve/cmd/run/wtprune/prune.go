@@ -14,6 +14,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/config/domains/datadir"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	"github.com/spf13/cobra"
@@ -71,7 +72,7 @@ const pruneLong = "Remove every rush-managed worktree whose branch is fully " +
 	"creation included, and (c) its session activity artifacts " +
 	"is older than the duration. Session activity is the newest " +
 	"modification time among existing files: " +
-	"<mainRoot>/.rush/locks/session-<slug>.lock (and any other " +
+	"locks/session-<slug>.lock in the project's data directory (and any other " +
 	"session-<slug>.lock in that locks dir), " +
 	"<mainRoot>/.rush/agent-dbs/<slug>/.rush/locks/session-<slug>.lock, " +
 	"any <wt>/.rush/locks/session-*.lock, and the run mirrors " +
@@ -423,14 +424,15 @@ func newestPruneActivity(ctx context.Context, entry Entry, mainRoot string) (tim
 // for the slug; only existing files are measured by the caller.
 func pruneActivityPaths(entry Entry, mainRoot string) []string {
 	slug := entry.Slug
-	locks := filepath.Join(mainRoot, ".rush", "locks")
 	iso := filepath.Join(mainRoot, ".rush", "agent-dbs", slug, ".rush", "locks")
 	stdin := filepath.Join(mainRoot, ".rush", "stdin")
 	paths := []string{
-		filepath.Join(locks, "session-"+slug+".lock"),
 		filepath.Join(iso, "session-"+slug+".lock"),
 		filepath.Join(stdin, slug+".out"),
 		filepath.Join(stdin, slug+".err"),
+	}
+	for _, dataDir := range datadir.MainDataDirs(mainRoot) {
+		paths = append(paths, filepath.Join(dataDir, "locks", "session-"+slug+".lock"))
 	}
 	matches, _ := filepath.Glob(filepath.Join(entry.Path, ".rush", "locks", "session-*.lock"))
 	paths = append(paths, matches...)

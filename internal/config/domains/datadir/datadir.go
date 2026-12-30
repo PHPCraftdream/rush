@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -48,7 +49,8 @@ const (
 	DataDirSourceDevIsolated DataDirSource = "dev-isolated"
 	// DataDirSourceDefault: nothing else applied; <cwd>/.rush (priority 5).
 	DataDirSourceDefault DataDirSource = "default"
-	// DataDirSourceUserProject is the opt-in user-folder project store.
+	// DataDirSourceUserProject is the project's store in the user folder, the
+	// default of a project without data of its own.
 	DataDirSourceUserProject DataDirSource = "user-project"
 )
 
@@ -100,7 +102,9 @@ func redirectionAllowed() bool {
 //  4. a linked worktree, when redirection is allowed: a dev build goes
 //     to <wt>/.rush/dev (dev-isolated), everything else to
 //     <main>/.rush (shared)
-//  5. <cwd>/.rush (default)
+//  5. the project's store in the user folder, unless the project is flagged
+//     to keep its data (see userStore); it also stands in for <main>/.rush
+//  6. <cwd>/.rush (default)
 //
 // The result is deterministic for a given (workingDir, flags, disk
 // state): Load and ResolveDataDirectory both call this one function, so
@@ -112,7 +116,7 @@ func resolveDataDirectory(workingDir, dataDirFlag, dataDirFromConfig string) (st
 	if dataDirFromConfig != "" {
 		return cleanDataDirPath(workingDir, dataDirFromConfig), DataDirSourceConfig
 	}
-	return defaultDataDirForWorkspace(workingDir)
+	return defaultDataDirForWorkspace(workingDir, true)
 }
 
 // cleanDataDirPath absolutizes a data-directory override the same way
@@ -122,7 +126,7 @@ func cleanDataDirPath(workingDir, dir string) string {
 }
 
 // dataDirIsSharedOfLinkedWorktree reports whether dataDir IS the shared
-// data directory of a linked worktree (<main>/.rush), whatever source
+// data directory of a linked worktree (see MainDataDirs), whatever source
 // picked it: the redirected default (source shared), or an explicit
 // --data-dir / options.data_directory pointing there. The directory,
 // not the resolution step, defines shared-from-linked (WS-1). Outside a
@@ -139,25 +143,18 @@ func dataDirIsSharedOfLinkedWorktree(workingDir, dataDir string, source DataDirS
 	if info == nil || info.mainRoot == "" {
 		return false
 	}
-	mainDataDir := filepath.Join(info.mainRoot, cfgmodel.DefaultDataDirectory)
-	if source == DataDirSourceUserProject {
-		pointed, ok := ResolveProjectPointer(info.mainRoot)
-		if !ok {
-			return false
-		}
-		mainDataDir = pointed
-	}
-	return sameDir(dataDir, mainDataDir)
+	return slices.ContainsFunc(MainDataDirs(info.mainRoot), func(dir string) bool { return sameDir(dataDir, dir) })
 }
 
 // defaultDataDirForWorkspace implements priorities 3-5 for the case
 // where neither the flag nor the config named a directory.
-func defaultDataDirForWorkspace(workingDir string) (string, DataDirSource) {
+// create makes the project's folder in the user directory when it has none.
+func defaultDataDirForWorkspace(workingDir string, create bool) (string, DataDirSource) {
 	fallback := filepath.Join(workingDir, cfgmodel.DefaultDataDirectory)
 
 	wtRoot := worktreeRoot(workingDir)
 	if wtRoot == "" {
-		if dir, ok := userStore(workingDir); ok {
+		if dir, ok := userStore(workingDir, create); ok {
 			return dir, DataDirSourceUserProject
 		}
 		// Not inside any git working tree: the closest .rush (bounded
@@ -193,7 +190,7 @@ func defaultDataDirForWorkspace(workingDir string) (string, DataDirSource) {
 				return filepath.Join(wtRoot, cfgmodel.DefaultDataDirectory, "dev"), DataDirSourceDevIsolated
 			}
 			if info.mainRoot != "" {
-				if dir, ok := userStore(info.mainRoot); ok {
+				if dir, ok := userStore(info.mainRoot, create); ok {
 					return dir, DataDirSourceUserProject
 				}
 				return filepath.Join(info.mainRoot, cfgmodel.DefaultDataDirectory), DataDirSourceShared
@@ -207,9 +204,7 @@ func defaultDataDirForWorkspace(workingDir string) (string, DataDirSource) {
 		return localDir, DataDirSourceLegacyLocal
 	}
 
-	// User-folder storage is an explicit opt-in. Pointers from relink are
-	// honored regardless of the current opt-in setting.
-	if dir, ok := userStore(workingDir); ok {
+	if dir, ok := userStore(workingDir, create); ok {
 		return dir, DataDirSourceUserProject
 	}
 
@@ -513,9 +508,9 @@ func DataDirIsSharedOfLinkedWorktree(workingDir, dataDir string, source DataDirS
 	return dataDirIsSharedOfLinkedWorktree(workingDir, dataDir, source)
 }
 
-// DefaultDataDirForWorkspace forwards defaultDataDirForWorkspace.
+// DefaultDataDirForWorkspace forwards defaultDataDirForWorkspace and creates nothing.
 func DefaultDataDirForWorkspace(workingDir string) (string, DataDirSource) {
-	return defaultDataDirForWorkspace(workingDir)
+	return defaultDataDirForWorkspace(workingDir, false)
 }
 
 // IsDevBuild forwards isDevBuild.

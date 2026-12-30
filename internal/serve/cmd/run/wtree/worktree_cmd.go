@@ -13,6 +13,7 @@ import (
 	"sync"
 	"text/tabwriter"
 
+	"github.com/PHPCraftdream/rush/internal/config/domains/datadir"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	wtcommit "github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtcommit"
@@ -59,7 +60,7 @@ var worktreeRemoveCmd = &cobra.Command{
 
 		"Live-run refusal: if a session lock for this worktree is held " +
 		"right now (the slug-named session in the main checkout's shared " +
-		"<mainRoot>/.rush data directory, that slug's isolated store " +
+		"data directory, in the user folder or in <mainRoot>/.rush, that slug's isolated store " +
 		"<mainRoot>/.rush/agent-dbs/<slug>/.rush when it exists, or any " +
 		"session lock in the worktree's own legacy <wt>/.rush/locks " +
 		"store), removal refuses " +
@@ -225,8 +226,7 @@ type worktreeLiveSessionInfo struct {
 	// distinguish them.
 	Store wtStoreKind
 	// KillCommand is the full `rush sessions kill` command line. It
-	// carries `--data-dir` only for the worktree's isolated store; the
-	// shared main and legacy local stores need no --data-dir.
+	// carries `--data-dir` only for a store that rush would not pick by itself.
 	KillCommand string
 }
 
@@ -246,10 +246,10 @@ func wtQuoteDataPath(dataDir string) string {
 }
 
 // wtSessionKillCommand builds the operator-facing stop command for a
-// session locked in dataDir. Only isolated stores (isolated=true) make
-// the kill command name their data dir explicitly.
-func wtSessionKillCommand(sessionID, dataDir string, isolated bool) string {
-	if isolated {
+// session locked in dataDir. named adds the data dir: for an isolated store
+// and for a shared one that is no longer the project's current.
+func wtSessionKillCommand(sessionID, dataDir string, named bool) string {
+	if named {
 		return fmt.Sprintf("rush sessions kill %s --data-dir %s", sessionID, wtQuoteDataPath(dataDir))
 	}
 	return fmt.Sprintf("rush sessions kill %s", sessionID)
@@ -257,7 +257,7 @@ func wtSessionKillCommand(sessionID, dataDir string, isolated bool) string {
 
 // worktreeLiveSession reports info on a session whose OS-level lock is
 // held right now for this worktree: the slug-named session in the MAIN
-// checkout's shared data directory (<mainRoot>/.rush — a run inside the
+// checkout's shared data directories (datadir.MainDataDirs — a run inside the
 // worktree resolves its data directory there), the slug's isolated store,
 // the top-level sessions the shared or any isolated store records against this
 // worktree (live by their lock or their `rush run` driver), plus EVERY session lock in the worktree's own local
@@ -277,26 +277,32 @@ func worktreeLiveSessionIn(wtPath, mainRoot string, recorded func() ([]recordedL
 	// The default naming of `rush run --worktree <slug>` is a session
 	// named after the slug, in the MAIN checkout's shared data dir.
 	probeID := filepath.Base(filepath.Clean(wtPath))
-	mainData := filepath.Join(mainRoot, ".rush")
-	if err := probeSessionLock(mainData, probeID); err != nil {
-		return worktreeLiveSessionInfo{}, err
-	}
-	lock, err := sessionlock.TryAcquireSessionLock(mainData, probeID)
-	if err != nil {
-		var busy *sessionlock.SessionLockBusyError
-		if !errors.As(err, &busy) {
-			return worktreeLiveSessionInfo{}, fmt.Errorf("could not probe session lock for %s: %w",
+	for i, mainData := range datadir.MainDataDirs(mainRoot) {
+		// No locks directory: nothing is locked, and a probe would create one.
+		exists, err := locksDirExists(mainData)
+		if err != nil {
+			return worktreeLiveSessionInfo{}, err
+		}
+		if !exists {
+			continue
+		}
+		lock, err := sessionlock.TryAcquireSessionLock(mainData, probeID)
+		if err != nil {
+			var busy *sessionlock.SessionLockBusyError
+			if !errors.As(err, &busy) {
+				return worktreeLiveSessionInfo{}, fmt.Errorf("could not probe session lock for %s: %w",
+					probeID, err)
+			}
+			return worktreeLiveSessionInfo{
+				SessionID:   probeID,
+				Store:       wtStoreSharedMain,
+				KillCommand: wtSessionKillCommand(probeID, mainData, i > 0),
+			}, nil
+		}
+		if err := lock.Release(); err != nil {
+			return worktreeLiveSessionInfo{}, fmt.Errorf("could not release probe lock for %s: %w",
 				probeID, err)
 		}
-		return worktreeLiveSessionInfo{
-			SessionID:   probeID,
-			Store:       wtStoreSharedMain,
-			KillCommand: wtSessionKillCommand(probeID, mainData, false),
-		}, nil
-	}
-	if err := lock.Release(); err != nil {
-		return worktreeLiveSessionInfo{}, fmt.Errorf("could not release probe lock for %s: %w",
-			probeID, err)
 	}
 
 	// Runs recorded against this worktree: a custom session id, or a run
@@ -316,7 +322,7 @@ func worktreeLiveSessionIn(wtPath, mainRoot string, recorded func() ([]recordedL
 		return worktreeLiveSessionInfo{
 			SessionID:   run.id,
 			Store:       store,
-			KillCommand: wtSessionKillCommand(run.id, run.dataDir, run.isolated),
+			KillCommand: wtSessionKillCommand(run.id, run.dataDir, run.named),
 		}, nil
 	}
 

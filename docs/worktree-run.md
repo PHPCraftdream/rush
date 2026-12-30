@@ -57,7 +57,8 @@ final answer) and everything on stderr are additionally mirrored into
   A worktree can therefore only ever be created under
   `<main>/worktrees/`.
 - **Session default** — without `--session`, the session id is the
-  slug. Data lives in the main checkout's shared `<main>/.rush`
+  slug. Data lives in the main checkout's shared store (its folder in the
+  user data directory, or `<main>/.rush`)
   (production binaries; dev builds isolate to `<wt>/.rush/dev`).
 - **Mirroring** — the run's stdout and stderr are also written to
   `<main>/.rush/stdin/<session>.{out,err}`, each capped at the last
@@ -123,7 +124,7 @@ inspect it.
 `rush worktree remove --help`):
 
 - Refuses while a live run holds a session lock: the slug-named session
-  in `<main>/.rush`, the slug's isolated store
+  in the project's data directory or `<main>/.rush`, the slug's isolated store
   `<main>/.rush/agent-dbs/<slug>/.rush` when it exists, or any lock in
   `<wt>/.rush/locks` — **even with `--force`**; it prints the holding
   session id plus the exact `rush sessions kill` command; stop the run

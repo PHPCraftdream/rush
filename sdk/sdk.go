@@ -252,7 +252,8 @@ type Options struct {
 	// process that depends on it — is unaffected.
 	WorkingDir string
 	// DataDir overrides the data directory (sessions DB, logs). Empty
-	// means <WorkingDir>/.rush, same as the CLI default.
+	// means the CLI default: the project's folder in the user data directory,
+	// or an existing <WorkingDir>/.rush (library mode: always the latter).
 	DataDir string
 	// Debug enables debug logging and config verbosity.
 	Debug bool
