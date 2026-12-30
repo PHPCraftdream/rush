@@ -375,7 +375,7 @@ func resumeWorktreeFixture(t *testing.T) *fixture {
 
 func resumeGit(t *testing.T, dir string, args ...string) {
 	t.Helper()
-	cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir}, args...)...)
+	cmd := platform.Command(t.Context(), "git", append([]string{"-C", dir}, args...)...)
 	env := make([]string, 0, len(os.Environ())+2)
 	for _, item := range os.Environ() {
 		if !strings.HasPrefix(strings.ToUpper(item), "GIT_") {
