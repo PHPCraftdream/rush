@@ -345,6 +345,10 @@ func resumeWorktreeFixture(t *testing.T) *fixture {
 	require.NoError(t, os.Rename(f.cwd, main))
 	f.cwd = main
 	f.data = filepath.Join(main, ".rush")
+	// A new worktree would need its own consent for a project config.
+	global := filepath.Join(filepath.Dir(main), "global-config")
+	require.NoError(t, os.MkdirAll(global, 0o700))
+	require.NoError(t, os.Rename(filepath.Join(main, "rush.json"), filepath.Join(global, "rush.json")))
 	gitConfig := filepath.Join(filepath.Dir(main), "isolated-git-config")
 	require.NoError(t, os.WriteFile(gitConfig, nil, 0o600))
 	f.env = append(f.env,
@@ -364,7 +368,7 @@ func resumeWorktreeFixture(t *testing.T) *fixture {
 	resumeGit(t, main, "symbolic-ref", "HEAD", "refs/heads/main")
 	resumeGit(t, main, "config", "user.email", "resume-test@example.invalid")
 	resumeGit(t, main, "config", "user.name", "resume test")
-	resumeGit(t, main, "add", ".gitignore", "README.md", "rush.json")
+	resumeGit(t, main, "add", ".gitignore", "README.md")
 	resumeGit(t, main, "commit", "-q", "-m", "resume fixture")
 	return f
 }
@@ -476,7 +480,7 @@ func runTimeoutResumeScenario(t *testing.T, slug, session string, flags, want []
 	case <-ctx.Done():
 	}
 	waitErr := cmd.Wait()
-	require.True(t, requestWasHeld, "provider request was not held before timeout")
+	require.True(t, requestWasHeld, "provider request was not held before timeout\nstdout: %s\nstderr: %s", stdout, stderr)
 	require.Error(t, waitErr, "the interrupted CLI run must exit with its timeout")
 	output := strings.Join(strings.Fields(stdout.String()+" "+stderr.String()), " ")
 	var initial struct {
