@@ -278,3 +278,22 @@ func TestP1_5_OwnerAcquiringDuringCleanupSyncKeepsSidecars(t *testing.T) {
 	require.Equal(t, "new-owner", ReadLockGeneration(path))
 	require.FileExists(t, pidSidecarPath(path))
 }
+
+// A reader that has the sidecars open must not leave the released PID behind.
+// Fails on Windows if dropSidecar only removes: the open file refuses that.
+func TestP1_5_CleanupClearsSidecarsBeingRead(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.lock")
+	require.NoError(t, os.WriteFile(path, []byte("111"), 0o644))
+	writePIDSidecar(path, 111, 0)
+	writeGenerationSidecar(path, "owner")
+	for _, sidecar := range []string{pidSidecarPath(path), generationSidecarPath(path)} {
+		reader, err := os.Open(sidecar)
+		require.NoError(t, err)
+		defer reader.Close()
+	}
+
+	clearHolderMetadata(path, "owner")
+
+	require.Zero(t, ReadLockPID(path))
+	require.Empty(t, ReadLockGeneration(path))
+}

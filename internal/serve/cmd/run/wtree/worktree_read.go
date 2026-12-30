@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/config/domains/datadir"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
@@ -140,14 +141,23 @@ func worktreeReadEnv(cmd *cobra.Command) (ctx context.Context, startDir, mainRoo
 type recordedLiveRun struct {
 	id, root, dataDir string
 	isolated          bool
+	// named: the stop command must name dataDir.
+	named bool
 }
 
-// recordedLiveRuns lists the live top-level sessions of the shared main store
+// recordedLiveRuns lists the live top-level sessions of the shared main stores
 // and of every isolated agent-dbs store.
 func recordedLiveRuns(ctx context.Context, mainRoot string, target ...string) ([]recordedLiveRun, error) {
-	runs, err := storeLiveRuns(ctx, filepath.Join(mainRoot, ".rush"), false, target...)
-	if err != nil {
-		return nil, err
+	var runs []recordedLiveRun
+	for i, dataDir := range datadir.MainDataDirs(mainRoot) {
+		more, err := storeLiveRuns(ctx, dataDir, false, target...)
+		if err != nil {
+			return nil, err
+		}
+		for _, run := range more {
+			run.named = i > 0
+			runs = append(runs, run)
+		}
 	}
 	for _, dataDir := range agentStoreDirs(mainRoot) {
 		// Finished lanes leave their stores behind: do not open them all.
@@ -247,7 +257,7 @@ func storeLiveRuns(ctx context.Context, dataDir string, isolated bool, target ..
 			}
 		}
 		if live {
-			runs = append(runs, recordedLiveRun{id: s.id, root: s.root, dataDir: dataDir, isolated: isolated})
+			runs = append(runs, recordedLiveRun{id: s.id, root: s.root, dataDir: dataDir, isolated: isolated, named: isolated})
 		}
 	}
 	return runs, nil

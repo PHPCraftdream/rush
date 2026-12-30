@@ -362,3 +362,34 @@ func TestWorktreeLiveCheckSeesATreeSession(t *testing.T) {
 	_, err = worktreeLiveSession(t.Context(), lane, main)
 	require.ErrorContains(t, err, "tree-sess")
 }
+
+// The project's store is in the user folder; a run started before the switch
+// is still live in <main>/.rush. Fails if the check reads only <main>/.rush, or
+// only the current store, or leaves --data-dir out of the second stop command.
+func TestWorktreeLiveCheckReadsTheUserFolderStore(t *testing.T) {
+	main := makeWorktreeTestRepo(t)
+	t.Cleanup(func() { wtWaitRemove(t, filepath.Dir(main)) })
+	local, store := filepath.Join(main, ".rush"), filepath.Join(filepath.Dir(main), "user-store")
+	for _, dir := range []string{local, store} {
+		require.NoError(t, os.MkdirAll(dir, 0o700))
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(local, "project-store.json"), []byte(store+"\n"), 0o600))
+
+	wtMergeMu.Lock()
+	defer wtMergeMu.Unlock()
+	for _, tc := range []struct{ slug, session, dataDir, kill string }{
+		{"task-slug", "task-slug", store, "rush sessions kill task-slug"},
+		{"task-custom", "custom-sess", store, "rush sessions kill custom-sess"},
+		{"task-old", "old-sess", local, "rush sessions kill old-sess --data-dir " + local},
+	} {
+		lane := wtAddWorktree(t, main, tc.slug)
+		wtSeedSession(t, tc.dataDir, tc.session, lane)
+		lock, err := sessionlock.TryAcquireSessionLock(tc.dataDir, tc.session)
+		require.NoError(t, err)
+		live, err := worktreeLiveSession(t.Context(), lane, main)
+		require.NoError(t, lock.Release())
+		require.NoError(t, err)
+		require.Equal(t, tc.session, live.SessionID, tc.slug)
+		require.Equal(t, tc.kill, live.KillCommand)
+	}
+}

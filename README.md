@@ -15,9 +15,11 @@ rush run --role smart "summarize what this repo does"
 
 ## Project data storage
 
-Rush keeps project data in `<cwd>/.rush` by default. To opt in to a user-folder store, set `RUSH_PROJECT_STORE=1`; set `RUSH_PROJECT_DATA_DIR` to choose its parent directory (default: Rush's platform-specific global data directory under `projects`, e.g. `%LOCALAPPDATA%/rush/projects` on Windows). Existing data is not moved or deleted. After moving a project, run `rush projects relink <old-root> <new-root>` to write a pointer to its existing store. Linked git worktrees continue sharing the main checkout store.
+A new project keeps its data (sessions, logs, workspace settings) in its own folder under the user data directory, e.g. `%LOCALAPPDATA%/rush/projects/<name>-<hash>` on Windows, so the data of all projects is in one place. `<project>/.rush/project-store.json` points to it; run output (`.rush/stdin`), prompts and skills stay in the project. Set `RUSH_PROJECT_DATA_DIR` to choose another parent directory.
 
-A project that already has sessions in `.rush` keeps using them: opting in moves no data. `rush projects` lists registered projects; `rush projects ls --all` includes registrations whose data directories are missing. `rush projects du [--limit N]` reports data usage without opening databases, and `rush projects prune` previews confirmed-missing registrations (`--yes` removes them). `rush projects purge <age>` counts the sessions older than that in every project, and with `--yes` deletes them, keeping those in use or with unfinished work. `rush projects relink <old-root> <new-root>` reconnects a moved project to its existing user-folder store.
+To keep the data in `<project>/.rush`, run `rush projects store project` there: it sets the flag file `.rush/store-local`, which also covers the linked git worktrees. `rush projects store user` removes the flag and `rush projects store` shows the folder in use. `RUSH_PROJECT_STORE=0` keeps the data of all new projects in their own folders. `--data-dir` and `options.data_directory` still win over all of this. After moving a project, run `rush projects relink <old-root> <new-root>` to write a pointer to its existing store. Linked git worktrees share the store of the main checkout.
+
+A project that already has sessions or settings in `.rush` keeps using them; no data is moved or deleted. `rush projects` lists registered projects; `rush projects ls --all` includes registrations whose data directories are missing. `rush projects du [--limit N]` reports data usage without opening databases, and `rush projects prune` previews confirmed-missing registrations (`--yes` removes them). `rush projects purge <age>` counts the sessions older than that in every project, and with `--yes` deletes them, keeping those in use or with unfinished work. `rush projects relink <old-root> <new-root>` reconnects a moved project to its existing user-folder store.
 
 ## Remote API
 
@@ -558,7 +560,7 @@ the previous attempt by accident. Archived envelopes remain readable via
   clean errors.
 - **Session** — if `--session` is not given, the session id is the
   slug. Inside a linked worktree rush already resolves the data
-  directory to the main checkout's shared `<main>/.rush` (production
+  directory to the main checkout's shared store (see "Project data storage"; production
   binaries; dev builds isolate to `<wt>/.rush/dev`), so sessions live
   with the project.
 - **Ignore warning** — if `worktrees/` is not git-ignored (`git
@@ -598,7 +600,7 @@ the previous attempt by accident. Archived envelopes remain readable via
   detached branches show `(detached)`.
 - **`rush worktree remove <slug> [--keep-branch] [--force]`** —
   refuses while a live run holds a session lock: the slug-named session
-  in `<main>/.rush`, the slug's isolated store
+  in the project's data directory or `<main>/.rush`, the slug's isolated store
   `<main>/.rush/agent-dbs/<slug>/.rush` when it exists, or any lock in
   `<wt>/.rush/locks`; **this refusal holds even with `--force`** — it
   prints the holding session id plus the exact `rush sessions kill`

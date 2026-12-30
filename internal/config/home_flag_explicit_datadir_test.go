@@ -55,6 +55,17 @@ func TestLoad_HomeFlag_ExplicitDataDirAtMainRush(t *testing.T) {
 		require.False(t, store.MayMigrateData(), "a dev build on the shared directory must not migrate")
 	})
 
+	t.Run("flag data dir at the user-folder store of main is not home", func(t *testing.T) {
+		mainRoot, wtRoot := makeMainRepoWithWorktree(t)
+		store := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(mainRoot, ".rush"), 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(mainRoot, ".rush", "project-store.json"), []byte(store+"\n"), 0o600))
+
+		loaded, err := Load(wtRoot, store, false)
+		require.NoError(t, err)
+		require.False(t, loaded.WorkspaceHome(), "MainDataDirs must name the store the pointer leads to")
+	})
+
 	t.Run("flag data dir elsewhere in a linked worktree stays home", func(t *testing.T) {
 		_, wtRoot := makeMainRepoWithWorktree(t)
 		other := filepath.Join(t.TempDir(), "other-data")

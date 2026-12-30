@@ -276,6 +276,7 @@ projects prune|prune
 projects purge|--yes||bool|false
 projects purge|purge <age>
 projects relink|relink <old-root> <new-root>
+projects store|store [user|project]
 projects|--all||bool|false
 projects|--json||bool|false
 projects|projects
