@@ -325,9 +325,7 @@ func FSWriteExecuteGroup(ctx context.Context, scope permission.FolderScope, file
 	}
 	resp, err := commitFileChange(editCtx, sessionID, group.Path, oldContent, current)
 	if err != nil {
-		// commitFileChange only returns an error for level-3
-		// failures: a fatal write error or a history-service
-		// failure.
+		// commitFileChange only returns an error for fatal write failures.
 		return nil, &FSBatchAbortError{Err: err}
 	}
 	if resp.IsError {
@@ -710,11 +708,9 @@ func FSWriteLinesExecuteGroup(ctx context.Context, scope permission.FolderScope,
 		WorkingDir:  workingDir,
 		Disk:        disk,
 	}
-	resp, err := commitFileChange(editCtx, sessionID, group.Path, oldContent, writeContent)
+	resp, err := commitFileChange(editCtx, sessionID, group.Path, raw, writeContent)
 	if err != nil {
-		// commitFileChange only returns an error for level-3
-		// failures: a fatal write error or a history-service
-		// failure.
+		// commitFileChange only returns an error for fatal write failures.
 		return nil, &FSBatchAbortError{Err: err}
 	}
 	if resp.IsError {

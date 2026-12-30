@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"os"
@@ -121,7 +122,7 @@ type editEffectFailingHistory struct {
 }
 
 func (h *editEffectFailingHistory) GetByPathAndSession(context.Context, string, string) (history.File, error) {
-	return history.File{}, os.ErrNotExist
+	return history.File{}, sql.ErrNoRows
 }
 
 func (h *editEffectFailingHistory) Create(context.Context, string, string, string) (history.File, error) {
@@ -141,7 +142,10 @@ func TestEditPostWriteHistoryErrorHasNoNoWriteProof(t *testing.T) {
 	input, err := json.Marshal(EditParams{FilePath: path, OldString: "alpha", NewString: "beta"})
 	require.NoError(t, err)
 	response, err := tool.Run(ctx, fantasy.ToolCall{ID: "edit", Name: EditToolName, Input: string(input)})
-	require.ErrorIs(t, err, failure)
+	require.NoError(t, err, "a history failure must not end the run")
+	require.True(t, response.IsError)
+	require.Contains(t, response.Content, "File changed on disk, but history was not saved")
+	require.Contains(t, response.Content, failure.Error())
 	require.Empty(t, response.Metadata)
 	content, err := os.ReadFile(path)
 	require.NoError(t, err)

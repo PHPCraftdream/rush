@@ -62,7 +62,7 @@ func (s *service) Shutdown() {
 }
 
 func (s *service) Create(ctx context.Context, sessionID, path, content string) (File, error) {
-	return s.createWithVersion(ctx, sessionID, path, content, InitialVersion)
+	return s.CreateVersion(ctx, sessionID, path, content)
 }
 
 // CreateVersion creates a new version of a file with auto-incremented version
