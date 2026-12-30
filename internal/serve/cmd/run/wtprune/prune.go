@@ -410,7 +410,11 @@ func newestPruneActivity(ctx context.Context, entry Entry, mainRoot string) (tim
 			}
 		}
 	}
-	for _, p := range pruneActivityPaths(entry, mainRoot) {
+	paths, err := pruneActivityPaths(entry, mainRoot)
+	if err != nil {
+		return newest, err
+	}
+	for _, p := range paths {
 		if fi, ferr := os.Stat(p); ferr == nil {
 			if fi.ModTime().After(newest) {
 				newest = fi.ModTime()
@@ -422,7 +426,7 @@ func newestPruneActivity(ctx context.Context, entry Entry, mainRoot string) (tim
 
 // pruneActivityPaths lists every candidate session activity artifact
 // for the slug; only existing files are measured by the caller.
-func pruneActivityPaths(entry Entry, mainRoot string) []string {
+func pruneActivityPaths(entry Entry, mainRoot string) ([]string, error) {
 	slug := entry.Slug
 	iso := filepath.Join(mainRoot, ".rush", "agent-dbs", slug, ".rush", "locks")
 	stdin := filepath.Join(mainRoot, ".rush", "stdin")
@@ -431,12 +435,15 @@ func pruneActivityPaths(entry Entry, mainRoot string) []string {
 		filepath.Join(stdin, slug+".out"),
 		filepath.Join(stdin, slug+".err"),
 	}
-	for _, dataDir := range datadir.MainDataDirs(mainRoot) {
+	dataDirs, err := datadir.MainDataDirs(mainRoot)
+	if err != nil {
+		return nil, err
+	}
+	for _, dataDir := range dataDirs {
 		paths = append(paths, filepath.Join(dataDir, "locks", "session-"+slug+".lock"))
 	}
 	matches, _ := filepath.Glob(filepath.Join(entry.Path, ".rush", "locks", "session-*.lock"))
-	paths = append(paths, matches...)
-	return paths
+	return append(paths, matches...), nil
 }
 
 // printDryRun renders the dry-run output: a tabwriter table, or NDJSON

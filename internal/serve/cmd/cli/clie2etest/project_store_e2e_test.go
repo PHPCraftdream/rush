@@ -74,8 +74,8 @@ func TestProjectStoreCLIEntry(t *testing.T) {
 			args: []string{"sessions", "locks"},
 			env:  map[string]string{"RUSH_PROJECT_STORE": "1", "RUSH_PROJECT_DATA_DIR": "__BLOCKED_PATH__"},
 			want: func(t *testing.T, cwd, _ string) {
-				// Returning the local fallback when the configured store cannot be created preserves startup.
-				require.FileExists(t, filepath.Join(cwd, ".rush", "rush_store_v1.db"))
+				// Removing the one-line userProjectDataDir error return would create an unintended local DB.
+				require.NoFileExists(t, filepath.Join(cwd, ".rush", "rush_store_v1.db"))
 			},
 		},
 	} {
@@ -109,6 +109,11 @@ func TestProjectStoreCLIEntry(t *testing.T) {
 				require.NoError(t, err, stderr)
 			}
 			_, stderr, err := runCLIProcess(t, cwd, cliE2EDispatch, args, extra)
+			if tc.name == "fallback" {
+				require.Error(t, err, stderr)
+				tc.want(t, cwd, root)
+				return
+			}
 			require.NoError(t, err, stderr)
 			if tc.name == "default unchanged" {
 				_, _, err = runCLIProcess(t, cwd, cliE2EDispatch, []string{"projects"}, extra)

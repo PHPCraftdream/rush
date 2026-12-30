@@ -69,6 +69,33 @@ func wtWorktreeRegistered(t *testing.T, main, path string) bool {
 	return false
 }
 
+func TestWorktreeListAndRemoveFailClosedOnBrokenProjectStorePointer(t *testing.T) {
+	// Revert-check: ignore MainDataDirs errors and worktree removal can unlink a live lane.
+	main := makeWorktreeTestRepo(t)
+	lane := wtAddWorktree(t, main, "task-a")
+	pointer := filepath.Join(main, ".rush", "project-store.json")
+	broken := filepath.Join(t.TempDir(), "missing-store")
+	require.NoError(t, os.MkdirAll(filepath.Dir(pointer), 0o700))
+	require.NoError(t, os.WriteFile(pointer, []byte(broken+"\n"), 0o600))
+	before, err := os.ReadFile(pointer)
+	require.NoError(t, err)
+
+	_, err = wtRunRemove(t, main, "task-a", map[string]string{"force": "true"})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), broken)
+	require.True(t, wtWorktreeRegistered(t, main, lane))
+	var out bytes.Buffer
+	wtRegisterCwdFlag(t, worktreeListCmd, main)
+	worktreeListCmd.SetContext(t.Context())
+	worktreeListCmd.SetOut(&out)
+	require.ErrorContains(t, runWorktreeList(worktreeListCmd, nil), broken)
+	_, statErr := os.Stat(lane)
+	require.NoError(t, statErr)
+	after, err := os.ReadFile(pointer)
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+}
+
 func TestWorktreeRemoveHappyPath(t *testing.T) {
 	// Revert-check: skip the worktree removal or the branch deletion and
 	// a removed run would leave stale worktrees and merged branches

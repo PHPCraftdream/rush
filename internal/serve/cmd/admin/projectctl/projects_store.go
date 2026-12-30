@@ -36,24 +36,46 @@ func storeRun(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	if len(args) == 1 {
-		// The workspace settings, and a lock in them, live in the data directory.
-		if err := config.SettingsWriteAllowed(cwd); err != nil {
-			return err
+	root := datadir.ProjectMainRoot(cwd)
+	pointed, pointerErr := datadir.ResolveProjectPointer(root)
+	local := filepath.Join(root, cfgmodel.DefaultDataDirectory)
+	if len(args) == 0 {
+		dir, err := config.ResolveDataDirectory(cwd, cmdkit.CmdFlagString(cmd, "data-dir"))
+		if err != nil {
+			if pointerErr == nil || pointed == "" {
+				return err
+			}
+			dir = pointed
 		}
-		if err := datadir.SetLocalStoreFlag(cwd, args[0] == "project"); err != nil {
-			return err
-		}
+		return reportStore(cmd.OutOrStdout(), root, dir, args, pointed, pointerErr)
+	}
+
+	// Check before changing the local flag: workspace settings live in this store.
+	if err := config.SettingsWriteAllowed(cwd); err != nil {
+		return err
+	}
+	if args[0] == "user" && pointerErr != nil {
+		return pointerErr
+	}
+	if err := datadir.SetLocalStoreFlag(cwd, args[0] == "project"); err != nil {
+		return err
+	}
+	if args[0] == "project" && pointerErr != nil {
+		return reportStore(cmd.OutOrStdout(), root, local, args, pointed, pointerErr)
 	}
 	dir, err := config.ResolveDataDirectory(cwd, cmdkit.CmdFlagString(cmd, "data-dir"))
 	if err != nil {
 		return err
 	}
-	return reportStore(cmd.OutOrStdout(), datadir.ProjectMainRoot(cwd), dir, args)
+	return reportStore(cmd.OutOrStdout(), root, dir, args, "", nil)
 }
 
-func reportStore(w io.Writer, root, dir string, args []string) error {
+func reportStore(w io.Writer, root, dir string, args []string, brokenTarget string, pointerErr error) error {
 	if _, err := fmt.Fprintln(w, dir); err != nil {
+		return err
+	}
+	if pointerErr != nil {
+		_, err := fmt.Fprintf(w, "Broken project store target: %s (%v)\n", brokenTarget, pointerErr)
 		return err
 	}
 	if len(args) == 0 {
@@ -64,7 +86,11 @@ func reportStore(w io.Writer, root, dir string, args []string) error {
 		_, err := fmt.Fprintln(w, "The project already has data in this folder and keeps using it.")
 		return err
 	}
-	for _, other := range datadir.MainDataDirs(root)[1:] {
+	dataDirs, err := datadir.MainDataDirs(root)
+	if err != nil {
+		return err
+	}
+	for _, other := range dataDirs[1:] {
 		if datadir.SameDir(other, dir) || datadir.SameDir(other, local) && !datadir.HasLocalStore(root) {
 			continue
 		}

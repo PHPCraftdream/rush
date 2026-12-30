@@ -207,7 +207,7 @@ func TestProjectScopedProvidersAndPinnedNetworkAdmission(t *testing.T) {
 	assembled, err := cfgstore.AssembleCandidate(cfgstore.CandidateSpec{
 		WorkingDir:     p.root,
 		GlobalDataPath: filepath.Join(filepath.Dir(p.root), "global-data"),
-		DataDirectory:  func(string) string { return p.dataDir },
+		DataDirectory:  func(string) (string, error) { return p.dataDir, nil },
 	})
 	require.NoError(t, err)
 	scoped := cfgstore.ProjectScopedProviders(assembled)
