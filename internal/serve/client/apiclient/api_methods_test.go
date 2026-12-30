@@ -15,6 +15,11 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
+	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
+	"github.com/PHPCraftdream/rush/internal/serve/server/apiauth"
+	"github.com/PHPCraftdream/rush/internal/serve/server/rest/api"
 )
 
 const (
@@ -425,27 +430,100 @@ func TestAllMessagesBoundedPages(t *testing.T) {
 	}
 }
 
+// Breaking change: decoding the direct /permissions list as an items envelope hides every pending request.
 func TestPermissionMethods(t *testing.T) {
-	c, _ := apiMethodsClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/v1/permissions":
-			assertAPIRequest(t, r, "GET", "/permissions", "run_id=run-fixed&session_id=session-fixed&state=pending", "")
-			_, _ = io.WriteString(w, `{"items":[`+goldenPermission+`]}`)
-		case "/api/v1/permissions/permission-fixed":
-			assertAPIRequest(t, r, "POST", "/permissions/permission-fixed", "", `{"decision":"allow"}`)
-			w.WriteHeader(http.StatusNoContent)
-		default:
-			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
-		}
-	}))
-	items, err := c.ListPermissions(apiMethodsContext(t), PermissionFilter{SessionID: "session-fixed", RunID: "run-fixed", State: "pending"})
-	if err != nil || len(items) != 1 || items[0].Tool != "shell" || items[0].CreatedAt.IsZero() {
-		t.Fatalf("ListPermissions=%+v,%v", items, err)
-	}
-	if err := c.AnswerPermission(apiMethodsContext(t), "permission-fixed", true); err != nil {
+	service := &apiMethodsPermissionService{events: make(chan pubsub.Event[permission.PermissionRequest], 2)}
+	emitted := make(chan api.APIPermissionEvent, 2)
+	brokerCtx, cancelBroker := context.WithCancel(context.Background())
+	broker := api.NewAPIPermissionBroker(service, "", func(event api.APIPermissionEvent) { emitted <- event })
+	broker.NewTimer = func(time.Duration) api.APIPermissionTimer { return apiMethodsPermissionTimer{} }
+	if err := broker.Start(brokerCtx); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		cancelBroker()
+		broker.Stop()
+	})
+	if err := broker.Register("run-a", "session-a", "test-token"); err != nil {
+		t.Fatal(err)
+	}
+	if err := broker.Register("run-b", "session-b", "test-token"); err != nil {
+		t.Fatal(err)
+	}
+	handler := api.NewAPIHandler(api.APIPermissionRoutes(broker))
+	authenticated := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		principal := apiauth.Principal{TokenID: "test-token", Scopes: []string{"run"}}
+		handler.ServeHTTP(w, r.WithContext(apiauth.WithPrincipal(r.Context(), principal)))
+	})
+	c, _ := apiMethodsClient(t, authenticated)
+	ctx := apiMethodsContext(t)
+	items, err := c.ListPermissions(ctx, PermissionFilter{})
+	if err != nil || items == nil || len(items) != 0 {
+		t.Fatalf("empty ListPermissions=%+v,%v", items, err)
+	}
+	for _, request := range []permission.PermissionRequest{
+		{ID: "permission-a", SessionID: "session-a", ToolName: "shell", Action: "execute", Description: "list files"},
+		{ID: "permission-b", SessionID: "session-b", ToolName: "shell", Action: "execute", Description: "read files"},
+	} {
+		service.events <- pubsub.Event[permission.PermissionRequest]{Payload: request}
+		select {
+		case event := <-emitted:
+			if event.Request.ID != request.ID {
+				t.Fatalf("permission event=%q, want %q", event.Request.ID, request.ID)
+			}
+		case <-ctx.Done():
+			t.Fatal("permission was not published")
+		}
+	}
+	items, err = c.ListPermissions(ctx, PermissionFilter{})
+	if err != nil || len(items) != 2 {
+		t.Fatalf("filled ListPermissions=%+v,%v", items, err)
+	}
+	if items[0].ID == "" || items[0].RunID == "" {
+		t.Fatalf("permission response did not decode: %+v", items)
+	}
+	sessionItems, err := c.ListPermissions(ctx, PermissionFilter{SessionID: "session-a"})
+	if err != nil || len(sessionItems) != 1 || sessionItems[0].ID != "permission-a" {
+		t.Fatalf("session ListPermissions=%+v,%v", sessionItems, err)
+	}
+	runItems, err := c.ListPermissions(ctx, PermissionFilter{RunID: "run-b"})
+	if err != nil || len(runItems) != 1 || runItems[0].ID != "permission-b" {
+		t.Fatalf("run ListPermissions=%+v,%v", runItems, err)
+	}
+	pendingItems, err := c.ListPermissions(ctx, PermissionFilter{State: "pending"})
+	if err != nil || len(pendingItems) != 2 {
+		t.Fatalf("pending ListPermissions=%+v,%v", pendingItems, err)
+	}
+	unsupportedItems, err := c.ListPermissions(ctx, PermissionFilter{State: "approved"})
+	var usageErr *UsageError
+	if !errors.As(err, &usageErr) || unsupportedItems != nil {
+		t.Fatalf("unsupported state=%+v,%v", unsupportedItems, err)
+	}
+	if err := c.AnswerPermission(ctx, "permission-a", true); err != nil {
+		t.Fatal(err)
+	}
+	pending := broker.Pending("test-token", false, "")
+	if len(pending) != 1 || pending[0].ID != "permission-b" {
+		t.Fatalf("pending after answer=%+v, want only permission-b", pending)
+	}
 }
+
+type apiMethodsPermissionService struct {
+	permission.Service
+	events chan pubsub.Event[permission.PermissionRequest]
+}
+
+func (s *apiMethodsPermissionService) Subscribe(context.Context) <-chan pubsub.Event[permission.PermissionRequest] {
+	return s.events
+}
+
+func (*apiMethodsPermissionService) Grant(permission.PermissionRequest) {}
+func (*apiMethodsPermissionService) Deny(permission.PermissionRequest)  {}
+
+type apiMethodsPermissionTimer struct{}
+
+func (apiMethodsPermissionTimer) C() <-chan time.Time { return nil }
+func (apiMethodsPermissionTimer) Stop() bool          { return false }
 
 func TestRawMethodAndPathValidation(t *testing.T) {
 	c, _ := apiMethodsClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -37,11 +37,14 @@ func runRunCommandTool(t *testing.T, tool fantasy.AgentTool, ctx context.Context
 	return resp
 }
 
-func newRunCommandToolForTest(t *testing.T, workingDir string) fantasy.AgentTool {
+func newRunCommandToolForTest(t *testing.T, workingDir string, lockWrapPatterns ...string) fantasy.AgentTool {
 	t.Helper()
 	perms := &recordingPermissionService{
 		Broker: pubsub.NewBroker[permission.PermissionRequest](),
 		allow:  true,
+	}
+	if len(lockWrapPatterns) > 0 {
+		return NewRunCommandToolWithLockWrapPatterns(perms, workingDir, lockWrapPatterns)
 	}
 	return NewRunCommandTool(perms, workingDir)
 }

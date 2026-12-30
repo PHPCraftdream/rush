@@ -15,6 +15,8 @@ import (
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 )
 
+func releaseProcessJob(_ *os.File) error { return nil }
+
 func processAlive(pid int) bool {
 	if pid <= 0 {
 		return false

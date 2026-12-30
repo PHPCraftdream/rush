@@ -76,7 +76,7 @@ func (c *coordinator) runInternal(ctx context.Context, sessionID string, prompt 
 	callResult.BeginCall()
 	callResultRecord := callResult.Capture()
 	executionIdentityRecord := runq.ExecutionAssistantIdentityRecorder(ctx)
-	ctx = withoutCallResultRecorder(ctx)
+	ctx = withoutCallResultRecorder(c.heartbeatOwner.Bind(ctx))
 	ctx = runq.WithoutExecutionAssistantIdentity(ctx)
 
 	model := pinned.smart
@@ -607,9 +607,9 @@ func (c *coordinator) runInternal(ctx context.Context, sessionID string, prompt 
 				"wait_until", deadline.Format("15:04"),
 			)
 			c.notifyRateLimitWaitContext(ctx, sessionID, deadline, rateLimitWaits+1)
-			heartbeat.SetRateLimitedUntilFor(sessionID, deadline)
+			heartbeat.SetRateLimitedUntil(ctx, sessionID, deadline)
 			err := c.waitRateLimit(ctx, sessionID, wait, &rateLimitSpent)
-			heartbeat.SetRateLimitedUntilFor(sessionID, time.Time{})
+			heartbeat.SetRateLimitedUntil(ctx, sessionID, time.Time{})
 			if err != nil {
 				if errors.Is(err, errRateLimitBudgetExhausted) {
 					break

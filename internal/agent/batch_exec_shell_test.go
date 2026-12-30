@@ -31,9 +31,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func batchShellEnv(t *testing.T) batchLeafEnv {
+func batchShellEnv(t *testing.T, lockWrapPatterns ...string) batchLeafEnv {
 	env := testEnv(t)
-	tool := tools.NewBashTool(env.permissions, env.workingDir, &config.Attribution{TrailerStyle: config.TrailerStyleNone}, "test", nil, shellbg.NewBackgroundShellManager())
+	tool := tools.NewBashToolWithLockWrapPatterns(env.permissions, env.workingDir, &config.Attribution{TrailerStyle: config.TrailerStyleNone}, "test", nil, lockWrapPatterns, shellbg.NewBackgroundShellManager())
 	registry := toolwrap.NewPolicyToolBuild([]fantasy.AgentTool{tool}).Leaves
 	return batchLeafEnv{Leaves: func(string) (*toolwrap.PolicyLeafRegistry, error) { return registry, nil }, Ports: leafHostPorts()}
 }
@@ -506,7 +506,7 @@ func TestBatchMachineLockWaitIsNotIdle(t *testing.T) {
 			name: "shell", pattern: "exact:echo lockbatch", command: "echo lockbatch",
 			payload: batchLeafPayload{Tool: "bash", SessionID: "shell-test", ToolCallID: "c", Input: shellInput},
 			start: func(t *testing.T, p batchLeafPayload, l jobbatch.Launch, report func(jobbatch.Result)) (jobbatch.Execution, error) {
-				return (batchShellFamily{}).Start(t.Context(), batchShellEnv(t), l, p, report)
+				return (batchShellFamily{}).Start(t.Context(), batchShellEnv(t, "exact:echo lockbatch"), l, p, report)
 			},
 		},
 		{
@@ -514,7 +514,7 @@ func TestBatchMachineLockWaitIsNotIdle(t *testing.T) {
 			command: tools.RunCommandPermissionsParams{Program: argv.Program, Args: argv.Args}.RunAllowlistCommand(),
 			payload: argvInput,
 			start: func(t *testing.T, p batchLeafPayload, l jobbatch.Launch, report func(jobbatch.Result)) (jobbatch.Execution, error) {
-				return (batchArgvFamily{}).Start(t.Context(), batchArgvEnv(batchArgvTool(t, true)), l, p, report)
+				return (batchArgvFamily{}).Start(t.Context(), batchArgvEnv(batchArgvTool(t, true, "regex:.*batch-argv-helper.*")), l, p, report)
 			},
 		},
 	} {
@@ -526,8 +526,6 @@ func TestBatchMachineLockWaitIsNotIdle(t *testing.T) {
 				t.Setenv("TEMP", dir)
 				wrap, lockName := lockwrap.Decision([]string{tc.pattern}, tc.command, false)
 				require.True(t, wrap)
-				lockwrap.SetLockWrapPatterns([]string{tc.pattern})
-				t.Cleanup(func() { lockwrap.SetLockWrapPatterns(nil) })
 				held, err := machinelock.Acquire(t.Context(), lockName, machinelock.Record{Command: "other"}, time.Minute)
 				require.NoError(t, err)
 				t.Cleanup(func() { _ = held.Release() })

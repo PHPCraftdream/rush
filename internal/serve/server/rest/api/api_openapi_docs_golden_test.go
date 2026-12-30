@@ -1,12 +1,29 @@
 package api
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"flag"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
+
+	"charm.land/catwalk/pkg/catwalk"
+	"charm.land/fantasy/providers/openaicompat"
+	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
+	appPkg "github.com/PHPCraftdream/rush/internal/app"
+	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/kit/sync/csync"
+	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
+	"github.com/PHPCraftdream/rush/internal/serve/server/apiauth"
+	"github.com/PHPCraftdream/rush/internal/store/db"
 )
 
 var updateOpenAPIDocs = flag.Bool("update-openapi-docs", false, "rewrite docs/api/openapi.json from the served document")
@@ -25,8 +42,7 @@ func servedOpenAPIDocument(t *testing.T) any {
 	return normalizeOpenAPIVersion(decoded)
 }
 
-// normalizeOpenAPIVersion replaces info.version, which embeds the build
-// timestamp, so the snapshot is stable across builds.
+// normalizeOpenAPIVersion replaces info.version, which embeds the build timestamp.
 func normalizeOpenAPIVersion(document any) any {
 	if root, ok := document.(map[string]any); ok {
 		if info, ok := root["info"].(map[string]any); ok {
@@ -36,19 +52,19 @@ func normalizeOpenAPIVersion(document any) any {
 	return document
 }
 
-// TestOpenAPIDocsSnapshotMatchesServedDocument pins docs/api/openapi.json to
-// the document the server serves: a route added, removed or changed without
-// regenerating the file (go test ./internal/serve/server/rest/api -run OpenAPIDocsSnapshot
-// -args -update-openapi-docs) fails here.
+// Breaking change: an outdated snapshot hides served API contract changes.
 func TestOpenAPIDocsSnapshotMatchesServedDocument(t *testing.T) {
 	path := filepath.Join("..", "..", "..", "..", "..", "docs", "api", "openapi.json")
 	served := servedOpenAPIDocument(t)
 	if *updateOpenAPIDocs {
-		data, err := json.MarshalIndent(served, "", "  ")
-		if err != nil {
+		var data bytes.Buffer
+		encoder := json.NewEncoder(&data)
+		encoder.SetEscapeHTML(false)
+		encoder.SetIndent("", "  ")
+		if err := encoder.Encode(served); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(path, append(data, '\n'), 0o644); err != nil {
+		if err := os.WriteFile(path, data.Bytes(), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		return
@@ -63,5 +79,256 @@ func TestOpenAPIDocsSnapshotMatchesServedDocument(t *testing.T) {
 	}
 	if !reflect.DeepEqual(normalizeOpenAPIVersion(snapshot), served) {
 		t.Fatalf("%s differs from the served OpenAPI document; regenerate with -args -update-openapi-docs", path)
+	}
+}
+
+// Breaking change: object schemas reject the array payloads returned by list handlers.
+func TestOpenAPIListResponsesMatchPublishedArraySchemas(t *testing.T) {
+	document := publishedOpenAPIDocumentFromHandler(t)
+	application := newOpenAPITestApp(t)
+	if providers := application.Store().Config().EnabledProviders(); len(providers) != 0 {
+		t.Fatalf("test config has %d enabled providers, want none", len(providers))
+	}
+	handler := NewAPIHandler(APIRoutesWithDeps(apiAppReadStore{app: application}))
+	assertPublishedArrayResponse(t, document, "/models", "listModels", nil, serveOpenAPIRequest(t, handler, http.MethodGet, ApiBasePath+"/models", "", "read"))
+	application.Store().Config().Providers.Set("openaicompat", config.ProviderConfig{
+		ID: "openaicompat", Type: openaicompat.Name, BaseURL: "http://127.0.0.1", APIKey: "fixture",
+		Models: []catwalk.Model{{ID: "model-1", Name: "Model One"}},
+	})
+	assertPublishedArrayResponse(t, document, "/models", "listModels", []string{"id", "name", "provider"}, serveOpenAPIRequest(t, handler, http.MethodGet, ApiBasePath+"/models", "", "read"))
+
+	broker := newOpenAPIPermissionBrokerForTest(t)
+	permissionHandler := NewAPIHandler(APIPermissionRoutes(broker))
+	permissionPath := ApiBasePath + "/permissions"
+	assertPublishedArrayResponse(t, document, "/permissions", "listPermissions", nil, serveOpenAPIRequest(t, permissionHandler, http.MethodGet, permissionPath, "", "run"))
+	broker.accept(permission.PermissionRequest{ID: "permission-1", SessionID: "session-1", ToolName: "read", Action: "inspect", Description: "inspect file"})
+	assertPublishedArrayResponse(t, document, "/permissions", "listPermissions", []string{"id", "session_id", "run_id", "tool", "action", "description", "created_at"}, serveOpenAPIRequest(t, permissionHandler, http.MethodGet, permissionPath, "", "run"))
+}
+
+// Breaking change: omitting a real start failure's 503 schema breaks API clients.
+func TestOpenAPIRunStartUnavailableMatchesPublishedProblemSchema(t *testing.T) {
+	document := publishedOpenAPIDocumentFromHandler(t)
+	application := newOpenAPITestApp(t)
+	routes := apiRunRoutes()
+	routes[0].Handler = APIRunCreateHandlerWithSnapshot(APIAppWriteStore{App: application}, NewAPIRunBackendWithPolicy(application, nil, false), NewAPIRunRegistry(nil), func() (*config.Config, error) {
+		return nil, errors.New("fixture snapshot failure")
+	})
+	handler := NewAPIHandler(routes)
+	response := serveOpenAPIRequest(t, handler, http.MethodPost, ApiBasePath+"/sessions/session-1/runs", `{"prompt":"start"}`, "run")
+	if response.Code != http.StatusServiceUnavailable || response.Header().Get("Content-Type") != "application/problem+json" {
+		t.Fatalf("run start = %d %q, want 503 application/problem+json", response.Code, response.Header().Get("Content-Type"))
+	}
+	assertPublishedProblemResponse(t, document, "/sessions/{id}/runs", "createRun", response)
+	assertPublishedProblemSchema(t, document, "/sessions", "post", "createSession")
+	assertPublishedProblemSchema(t, document, "/sessions/{id}/fork", "post", "forkSession")
+	assertPublishedProblemSchema(t, document, "/batches", "post", "createBatch")
+	assertPublishedProblemSchema(t, document, "/batches/{root}", "get", "getBatch")
+}
+
+func newOpenAPIPermissionBrokerForTest(t *testing.T) *APIPermissionBroker {
+	t.Helper()
+	service := &openAPIPermissionService{events: make(chan pubsub.Event[permission.PermissionRequest], 1)}
+	broker := NewAPIPermissionBroker(service, "", nil)
+	broker.NewTimer = func(time.Duration) APIPermissionTimer { return openAPIPermissionTimer{ch: make(chan time.Time)} }
+	if err := broker.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := broker.Register("run-1", "session-1", "token"); err != nil {
+		broker.Stop()
+		t.Fatal(err)
+	}
+	t.Cleanup(broker.Stop)
+	return broker
+}
+
+type openAPIPermissionService struct {
+	permission.Service
+	events chan pubsub.Event[permission.PermissionRequest]
+}
+
+func (s *openAPIPermissionService) Subscribe(context.Context) <-chan pubsub.Event[permission.PermissionRequest] {
+	return s.events
+}
+func (*openAPIPermissionService) Deny(permission.PermissionRequest) {}
+
+type openAPIPermissionTimer struct{ ch <-chan time.Time }
+
+func (t openAPIPermissionTimer) C() <-chan time.Time { return t.ch }
+func (openAPIPermissionTimer) Stop() bool            { return true }
+
+func publishedOpenAPIDocumentFromHandler(t *testing.T) map[string]any {
+	t.Helper()
+	response := serveOpenAPIRequest(t, NewAPIHandler(APIRoutes()), http.MethodGet, ApiBasePath+"/openapi.json", "", "read")
+	if response.Code != http.StatusOK || response.Header().Get("Content-Type") != "application/json" {
+		t.Fatalf("OpenAPI response = %d %q", response.Code, response.Header().Get("Content-Type"))
+	}
+	var document map[string]any
+	if err := json.Unmarshal(response.Body.Bytes(), &document); err != nil {
+		t.Fatal(err)
+	}
+	return document
+}
+
+func newOpenAPITestApp(t *testing.T) *appPkg.App {
+	t.Helper()
+	root := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", root)
+	t.Setenv("RUSH_GLOBAL_DATA", root)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
+	t.Setenv("RUSH_GLOBAL_CONFIG", filepath.Join(root, "config"))
+	t.Setenv("RUSH_PROVIDER_CACHE_ONLY", "1")
+	store := config.NewLibraryStore(&config.Config{
+		Options:   &config.Options{DataDirectory: root},
+		Providers: csync.NewMap[string, config.ProviderConfig](),
+	}, root)
+	conn, err := db.Connect(t.Context(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	application, err := appPkg.New(t.Context(), conn, store, appPkg.SkipAgentSetup())
+	if err != nil {
+		_ = db.Release(root)
+		t.Fatal(err)
+	}
+	t.Cleanup(application.Shutdown)
+	return application
+}
+
+func serveOpenAPIRequest(t *testing.T, handler http.Handler, method, path, body, scope string) *httptest.ResponseRecorder {
+	t.Helper()
+	r := httptest.NewRequestWithContext(t.Context(), method, path, strings.NewReader(body))
+	if method == http.MethodPost {
+		r.Header.Set("Content-Type", "application/json")
+	}
+	r = r.WithContext(apiauth.WithPrincipal(r.Context(), apiauth.Principal{TokenID: "token", Scopes: []string{scope}}))
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, r)
+	return w
+}
+
+func assertPublishedArrayResponse(t *testing.T, document map[string]any, path, operationID string, expectedKeys []string, response *httptest.ResponseRecorder) {
+	t.Helper()
+	if response.Code != http.StatusOK || response.Header().Get("Content-Type") != "application/json" {
+		t.Fatalf("%s response = %d %q", path, response.Code, response.Header().Get("Content-Type"))
+	}
+	op := openAPIOperation(t, document, path, "get")
+	if op["operationId"] != operationID {
+		t.Fatalf("%s operation = %v, want %s", path, op["operationId"], operationID)
+	}
+	responses := op["responses"].(map[string]any)
+	content := responses["200"].(map[string]any)["content"].(map[string]any)
+	schema := content["application/json"].(map[string]any)["schema"].(map[string]any)
+	if schema["type"] != "array" {
+		t.Fatalf("%s schema type = %v, want array", path, schema["type"])
+	}
+	items := schema["items"].(map[string]any)
+	if items["type"] != "object" {
+		t.Fatalf("%s items schema type = %v, want object", path, items["type"])
+	}
+	properties := items["properties"].(map[string]any)
+	var values []json.RawMessage
+	if err := json.Unmarshal(response.Body.Bytes(), &values); err != nil {
+		t.Fatal(err)
+	}
+	if values == nil {
+		t.Fatalf("%s returned null, want a JSON array", path)
+	}
+	wantLength := 1
+	if expectedKeys == nil {
+		wantLength = 0
+	}
+	if len(values) != wantLength {
+		t.Fatalf("%s array length = %d, want %d", path, len(values), wantLength)
+	}
+	if len(values) == 0 {
+		return
+	}
+	var item map[string]any
+	if err := json.Unmarshal(values[0], &item); err != nil || item == nil {
+		t.Fatalf("%s item is not an object: %s (%v)", path, values[0], err)
+	}
+	if len(item) != len(expectedKeys) {
+		t.Fatalf("%s item keys = %v, want %v", path, item, expectedKeys)
+	}
+	for _, name := range expectedKeys {
+		property, ok := properties[name].(map[string]any)
+		if !ok || property["type"] != "string" {
+			t.Fatalf("%s schema property %q = %#v", path, name, properties[name])
+		}
+		if _, ok := item[name].(string); !ok {
+			t.Fatalf("%s item property %q = %#v, want string", path, name, item[name])
+		}
+	}
+}
+
+func assertPublishedProblemResponse(t *testing.T, document map[string]any, path, operationID string, response *httptest.ResponseRecorder) {
+	t.Helper()
+	assertPublishedProblemSchema(t, document, path, "post", operationID)
+	op := openAPIOperation(t, document, path, "post")
+	problem := op["responses"].(map[string]any)["503"].(map[string]any)["content"].(map[string]any)["application/problem+json"].(map[string]any)["schema"].(map[string]any)
+	if problem["$ref"] != "#/components/schemas/Problem" {
+		t.Fatalf("%s 503 schema = %#v", operationID, problem)
+	}
+	components := document["components"].(map[string]any)["schemas"].(map[string]any)
+	properties := components["Problem"].(map[string]any)["properties"].(map[string]any)
+	var value map[string]any
+	if err := json.Unmarshal(response.Body.Bytes(), &value); err != nil {
+		t.Fatal(err)
+	}
+	if value == nil || value["status"] != float64(http.StatusServiceUnavailable) {
+		t.Fatalf("problem response = %#v", value)
+	}
+	for name, item := range value {
+		property, ok := properties[name].(map[string]any)
+		if !ok || !openAPISchemaValueMatches(item, property["type"].(string)) {
+			t.Fatalf("problem property %q = %#v violates published schema", name, item)
+		}
+	}
+}
+
+func assertPublishedProblemSchema(t *testing.T, document map[string]any, path, method, operationID string) {
+	t.Helper()
+	op := openAPIOperation(t, document, path, method)
+	if op["operationId"] != operationID {
+		t.Fatalf("%s operation = %v, want %s", path, op["operationId"], operationID)
+	}
+	response, ok := op["responses"].(map[string]any)["503"].(map[string]any)
+	if !ok {
+		t.Fatalf("%s lacks 503 response", operationID)
+	}
+	content, ok := response["content"].(map[string]any)["application/problem+json"].(map[string]any)
+	if !ok {
+		t.Fatalf("%s 503 response content = %#v", operationID, response["content"])
+	}
+	schema, ok := content["schema"].(map[string]any)
+	if !ok || schema["$ref"] != "#/components/schemas/Problem" {
+		t.Fatalf("%s 503 response schema = %#v", operationID, content["schema"])
+	}
+}
+
+func openAPIOperation(t *testing.T, document map[string]any, path, method string) map[string]any {
+	t.Helper()
+	paths := document["paths"].(map[string]any)
+	pathItem, ok := paths[path].(map[string]any)
+	if !ok {
+		t.Fatalf("published path %q missing", path)
+	}
+	operation, ok := pathItem[method].(map[string]any)
+	if !ok {
+		t.Fatalf("published operation %s %q missing", method, path)
+	}
+	return operation
+}
+
+func openAPISchemaValueMatches(value any, kind string) bool {
+	switch kind {
+	case "string":
+		_, ok := value.(string)
+		return ok
+	case "integer":
+		_, ok := value.(float64)
+		return ok
+	default:
+		return false
 	}
 }

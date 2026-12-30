@@ -411,9 +411,13 @@ func (m *recordingPermissionService) DeletePermission(ctx context.Context, ruleI
 }
 
 func newBashToolForTest(workingDir string) fantasy.AgentTool {
-	permissions := &mockBashPermissionService{Broker: pubsub.NewBroker[permission.PermissionRequest]()}
+	permissions := newTestBashPermissions()
 	attribution := &config.Attribution{TrailerStyle: config.TrailerStyleNone}
 	return NewBashTool(permissions, workingDir, attribution, "test-model", nil, testBackgroundManager)
+}
+
+func newTestBashPermissions() *mockBashPermissionService {
+	return &mockBashPermissionService{Broker: pubsub.NewBroker[permission.PermissionRequest]()}
 }
 
 func newBashToolWithRecordingPerms(workingDir string, allow bool) (fantasy.AgentTool, *recordingPermissionService) {
@@ -597,9 +601,7 @@ func TestBashToolRoutesLockWrapExitCode(t *testing.T) {
 	nameSum := sha256.Sum256([]byte(lockName))
 	expectedName := hex.EncodeToString(nameSum[:])
 
-	lockwrap.SetLockWrapPatterns([]string{pattern})
-	t.Cleanup(func() { lockwrap.SetLockWrapPatterns(nil) })
-	tool := newBashToolForTest(callerDir)
+	tool := NewBashToolWithLockWrapPatterns(newTestBashPermissions(), callerDir, &config.Attribution{TrailerStyle: config.TrailerStyleNone}, "test-model", nil, []string{pattern}, testBackgroundManager)
 	ctx := context.WithValue(context.Background(), SessionIDContextKey, "lock-wrap-routing-test")
 
 	input, err := json.Marshal(BashParams{Command: command, WorkingDir: checkout})
@@ -686,10 +688,8 @@ func TestBashToolLockWrapWritesInRequestedCheckout(t *testing.T) {
 	}
 	perms := &recordingPermissionService{Broker: pubsub.NewBroker[permission.PermissionRequest](), allow: true}
 	manager := shellbg.NewBackgroundShellManager()
-	tool := NewBashTool(perms, callerDir, &config.Attribution{TrailerStyle: config.TrailerStyleNone}, "test-model", nil, manager)
+	tool := NewBashToolWithLockWrapPatterns(perms, callerDir, &config.Attribution{TrailerStyle: config.TrailerStyleNone}, "test-model", nil, []string{pattern}, manager)
 	ctx := context.WithValue(context.Background(), SessionIDContextKey, "lockwrap-checkout-session")
-	lockwrap.SetLockWrapPatterns([]string{pattern})
-	t.Cleanup(func() { lockwrap.SetLockWrapPatterns(nil) })
 
 	runBashTool(t, tool, ctx, BashParams{Command: command, WorkingDir: checkout})
 	require.Equal(t, checkout, perms.capturedPath, "permission request must carry the requested checkout")
@@ -698,8 +698,8 @@ func TestBashToolLockWrapWritesInRequestedCheckout(t *testing.T) {
 	require.NoDirExists(t, filepath.Join(callerDir, "marker"), "locked command must not write in the caller directory")
 	require.DirExists(t, filepath.Join(checkout, "marker"), "locked command must write in the requested checkout")
 
-	lockwrap.SetLockWrapPatterns(nil)
 	require.NoError(t, os.Remove(filepath.Join(checkout, "marker")))
+	tool = NewBashTool(perms, callerDir, &config.Attribution{TrailerStyle: config.TrailerStyleNone}, "test-model", nil, manager)
 	runBashTool(t, tool, ctx, BashParams{Command: command, WorkingDir: checkout})
 	require.NoDirExists(t, filepath.Join(callerDir, "marker"), "unwrapped command must not write in the caller directory")
 	require.DirExists(t, filepath.Join(checkout, "marker"), "unwrapped command must write in the requested checkout")

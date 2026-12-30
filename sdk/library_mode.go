@@ -312,7 +312,7 @@ func openLibrary(ctx context.Context, o Options) (*Client, error) {
 	// Library mode deliberately does not acquire the process-wide MCP owner.
 	// Its MCP map is empty, and closing a library client must not close the
 	// application-mode client's MCP sessions or event broker.
-	mcpOpts := []app.Option{app.SkipMCP()}
+	mcpOpts := []app.Option{app.SkipMCP(), app.OwnHeartbeat(workDir == "")}
 
 	application, err := app.New(ctx, conn, store, mcpOpts...)
 	if err != nil {

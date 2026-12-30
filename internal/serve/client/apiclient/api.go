@@ -284,28 +284,32 @@ func (c *Client) OpenAPI(ctx context.Context) ([]byte, error) {
 	return data, err
 }
 
-// ListPermissions lists pending permissions matching filter.
+// ListPermissions lists pending permissions, filtering by session on the server and run locally.
 func (c *Client) ListPermissions(ctx context.Context, filter PermissionFilter) ([]Permission, error) {
-	var response struct {
-		Items []Permission `json:"items"`
+	if filter.State != "" && filter.State != "pending" {
+		return nil, &UsageError{Err: errors.New("only pending permissions can be listed")}
 	}
+	var permissions []Permission
 	query := make(url.Values)
 	if filter.SessionID != "" {
-		query.Set("session_id", filter.SessionID)
+		query.Set("session", filter.SessionID)
 	}
-	if filter.RunID != "" {
-		query.Set("run_id", filter.RunID)
-	}
-	if filter.State != "" {
-		query.Set("state", filter.State)
-	}
-	if err := c.getJSON(ctx, "/permissions", query, &response); err != nil {
+	if err := c.getJSON(ctx, "/permissions", query, &permissions); err != nil {
 		return nil, err
 	}
-	if response.Items == nil {
-		response.Items = []Permission{}
+	if filter.RunID != "" {
+		filtered := make([]Permission, 0, len(permissions))
+		for _, permission := range permissions {
+			if permission.RunID == filter.RunID {
+				filtered = append(filtered, permission)
+			}
+		}
+		permissions = filtered
 	}
-	return response.Items, nil
+	if permissions == nil {
+		permissions = []Permission{}
+	}
+	return permissions, nil
 }
 
 // AnswerPermission allows or denies a permission request.

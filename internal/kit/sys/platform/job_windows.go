@@ -6,22 +6,37 @@ package platform
 
 import (
 	"fmt"
+	"sync"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
+var isProcessInJob = windows.NewLazySystemDLL("kernel32.dll").NewProc("IsProcessInJob")
+
+var assignedJob = struct {
+	sync.Mutex
+	handle           windows.Handle
+	externalJob      bool
+	externalJobKnown bool
+}{}
+
 // AssignToNewJobObject creates a new Windows Job Object with
 // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, assigns the current process to it,
-// and returns. When the parent process exits (even via TerminateProcess),
-// the OS kills every process still in the job, preventing orphan child
-// processes (bash.exe, go.exe, claude.exe, etc.).
+// and retains the handle so the limit can be cleared when a stuck process
+// tree is explicitly released.
 //
 // On Windows 8+ the current process may already be in a job that allows
 // breakaway — the nested AssignProcessToJobObject call will succeed.
 // On older Windows the call fails with ERROR_ACCESS_DENIED; we log and
 // skip gracefully rather than crashing.
 func AssignToNewJobObject() error {
+	assignedJob.Lock()
+	defer assignedJob.Unlock()
+	if assignedJob.handle != 0 {
+		return nil
+	}
+
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
 		return fmt.Errorf("CreateJobObject: %w", err)
@@ -43,15 +58,41 @@ func AssignToNewJobObject() error {
 	}
 
 	proc := windows.CurrentProcess()
-
+	var inJob int32
+	result, _, _ := isProcessInJob.Call(uintptr(proc), 0, uintptr(unsafe.Pointer(&inJob)))
+	externalJobKnown := result != 0
+	if !externalJobKnown {
+		inJob = 0
+	}
 	if err := windows.AssignProcessToJobObject(job, proc); err != nil {
 		windows.CloseHandle(job)
-		// Nested job assignment fails on older Windows; skip gracefully.
 		return fmt.Errorf("AssignProcessToJobObject (nested job?): %w", err)
 	}
 
-	// Intentionally leak the job handle: it must stay open for the
-	// lifetime of the process so the kill-on-close behaviour triggers
-	// when the process exits. The OS closes it on termination.
+	assignedJob.handle = job
+	assignedJob.externalJobKnown = externalJobKnown
+	assignedJob.externalJob = externalJobKnown && inJob != 0
 	return nil
+}
+
+// ClearKillOnJobClose disables this process's retained job's close action.
+// The bools report whether the process was already in an external job and
+// whether that membership check succeeded.
+func ClearKillOnJobClose() (bool, bool, error) {
+	assignedJob.Lock()
+	defer assignedJob.Unlock()
+	if assignedJob.handle == 0 {
+		return assignedJob.externalJob, assignedJob.externalJobKnown, nil
+	}
+
+	info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
+	if _, err := windows.SetInformationJobObject(
+		assignedJob.handle,
+		windows.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&info)),
+		uint32(unsafe.Sizeof(info)),
+	); err != nil {
+		return assignedJob.externalJob, assignedJob.externalJobKnown, fmt.Errorf("clear JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: %w", err)
+	}
+	return assignedJob.externalJob, assignedJob.externalJobKnown, nil
 }

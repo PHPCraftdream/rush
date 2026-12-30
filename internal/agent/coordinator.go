@@ -32,6 +32,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell/shellbg"
 	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/session/heartbeat"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/filetracker"
 	"github.com/PHPCraftdream/rush/internal/store/history"
@@ -74,16 +75,17 @@ var (
 const maxConsecutiveAutoResumes = drainctl.AutoResumeCap
 
 type coordinator struct {
-	cfg         *config.ConfigStore
-	sessions    coresession.Service
-	messages    message.Service
-	permissions permission.Service
-	history     history.Service
-	filetracker filetracker.Service
-	prompt      *prompt.Prompt
-	notify      pubsub.Publisher[notify.Notification]
-	background  *shellbg.BackgroundShellManager
-	responsesWS *nettransport.ResponsesWSManager
+	cfg            *config.ConfigStore
+	sessions       coresession.Service
+	messages       message.Service
+	permissions    permission.Service
+	history        history.Service
+	filetracker    filetracker.Service
+	prompt         *prompt.Prompt
+	notify         pubsub.Publisher[notify.Notification]
+	background     *shellbg.BackgroundShellManager
+	responsesWS    *nettransport.ResponsesWSManager
+	heartbeatOwner *heartbeat.Owner // of the App, from the constructor context
 	// inlineWindowDisabled is the SetInlineWindowForTest seam: when set, the
 	// bash delivery window is off (the pre-A14 "started" flow).
 	inlineWindowDisabled atomic.Bool
@@ -320,21 +322,22 @@ func NewCoordinator(
 	}
 
 	c := &coordinator{
-		cfg:          cfg,
-		sessions:     sessions,
-		messages:     messages,
-		permissions:  permissions,
-		history:      history,
-		filetracker:  filetracker,
-		prompt:       p,
-		notify:       notify,
-		background:   background,
-		mcpOwner:     mcpOwner,
-		agents:       make(map[string]SessionAgent),
-		allSkills:    allSkills,
-		activeSkills: activeSkills,
-		skillTracker: skillTracker,
-		modelCache:   modelkit.NewBoundedModelPairCache(modelCacheMaxEntries),
+		cfg:            cfg,
+		sessions:       sessions,
+		messages:       messages,
+		permissions:    permissions,
+		history:        history,
+		filetracker:    filetracker,
+		prompt:         p,
+		notify:         notify,
+		background:     background,
+		mcpOwner:       mcpOwner,
+		agents:         make(map[string]SessionAgent),
+		allSkills:      allSkills,
+		activeSkills:   activeSkills,
+		skillTracker:   skillTracker,
+		modelCache:     modelkit.NewBoundedModelPairCache(modelCacheMaxEntries),
+		heartbeatOwner: heartbeat.OwnerFromContext(ctx),
 	}
 	// The hint counter, supervision registry and the shared timeout service
 	// are in-process coordination memory rehomed from the deleted workLedger

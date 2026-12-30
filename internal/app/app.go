@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
-	"github.com/PHPCraftdream/rush/internal/agent/safety/lockwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/notify"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/agent/tools/mcp"
@@ -146,9 +145,9 @@ type App struct {
 	// tests. Those values do not have dbConns and use the compatibility path.
 	dbReleasesNeeded int
 
-	// global context and cleanup functions
-	globalCtx    context.Context
-	cleanupFuncs []func(context.Context) error
+	globalCtx      context.Context
+	cleanupFuncs   []func(context.Context) error
+	heartbeatOwner *heartbeat.Owner
 	// closeTrees closes the tree databases; like the shared one they stay open
 	// on a forced shutdown.
 	closeTrees         func() error
@@ -215,6 +214,7 @@ type newOptions struct {
 	awaitDriver         bool
 	skipQueue           bool
 	consentTicks        <-chan time.Time
+	heartbeatDisabled   *bool
 }
 
 // SkipAgentSetup builds the App without recoverInterruptedTurns,
@@ -361,7 +361,13 @@ func New(ctx context.Context, conn *sql.DB, store *config.ConfigStore, opts ...O
 			slots[slot.String()] = m.Provider + "/" + m.Model
 		}
 	}
-	heartbeat.Init(workingDir, slots)
+	var heartbeatOwner *heartbeat.Owner
+	if o.heartbeatDisabled == nil {
+		heartbeat.Init(workingDir, slots)
+	} else {
+		heartbeatOwner = heartbeat.NewOwner(workingDir, slots, *o.heartbeatDisabled)
+		ctx = heartbeat.WithOwner(ctx, heartbeatOwner)
+	}
 
 	var qRead *db.Queries
 	var readConn *sql.DB
@@ -389,11 +395,6 @@ func New(ctx context.Context, conn *sql.DB, store *config.ConfigStore, opts ...O
 	base := coresession.NewServiceWithWorkspace(q, conn, qRead, readConn, workspaceRoot, workingDir, home, coresession.WithTreeStore(treeStore))
 	sessions, messages := routed.Wrap(base, treeStore), message.Routed(message.NewServiceWithReader(q, qRead), treeStore, conn, readConn)
 	files := history.Routed(history.NewService(q, conn), treeStore, conn, readConn)
-	if cfg.Permissions != nil && cfg.Permissions.Run != nil {
-		lockwrap.SetLockWrapPatterns(cfg.Permissions.Run.LockWrap)
-	} else {
-		lockwrap.SetLockWrapPatterns(nil)
-	}
 	skipPermissionsRequests := store.Overrides().SkipPermissionRequests
 	var allowedTools []string
 	if cfg.Permissions != nil && cfg.Permissions.AllowedTools != nil {
@@ -415,7 +416,8 @@ func New(ctx context.Context, conn *sql.DB, store *config.ConfigStore, opts ...O
 		workspaceRoot: workspaceRoot,
 		home:          home,
 
-		globalCtx: ctx,
+		globalCtx:      ctx,
+		heartbeatOwner: heartbeatOwner,
 
 		config:             store,
 		agentNotifications: pubsub.NewBroker[notify.Notification](),

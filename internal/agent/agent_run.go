@@ -412,6 +412,7 @@ func (a *sessionAgent) refuseForeignSession(ctx context.Context, sessionID strin
 // fields and as InterruptAndSend-style callers expect); runCtx is the
 // cancelable context every turn in the loop derives from.
 func (a *sessionAgent) runOwned(ctx, runCtx context.Context, call SessionAgentCall, epoch uint64, runCancel context.CancelFunc) (*fantasy.AgentResult, error) {
+	ctx, runCtx = a.heartbeatOwner.Bind(ctx), a.heartbeatOwner.Bind(runCtx)
 	mb := a.getMailbox(call.SessionID)
 	defer mb.ClearCurrentCall(epoch)
 	// We now own call.SessionID's reservation, under ownership era `epoch`,

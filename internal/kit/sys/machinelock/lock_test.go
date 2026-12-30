@@ -698,7 +698,8 @@ func TestCancelStopsCommandBeforeReleasingLock(t *testing.T) {
 	case <-time.After(20 * time.Second):
 		t.Fatal("the run did not return after cancellation")
 	}
-	require.False(t, recordAliveFrom(holder), "the lock was released while its command was alive")
+	// The record also names its owner, this live test process: look at the command alone.
+	require.False(t, pidAliveFrom(holder), "the lock was released while its command was alive")
 	h, err := Acquire(context.Background(), name, Record{Command: "next"}, 5*time.Second)
 	require.NoError(t, err)
 	require.NoError(t, h.Release())
