@@ -315,12 +315,30 @@ func BuildOpenAPIDocument(routes []APIRoute) map[string]any {
 			operation["description"] = "Answer the question a node is held on by text only. A server that stores exact questions marks the route with the Deprecation header and a Link to its successor, and answers 428 when the node's question is stored: text names no question, so answer it on the successor. A question held in the running turn (asked by a sub-agent of a task) has no identity and is still delivered by text. 409: no current question, or the question was already answered."
 		}
 		switch route.OperationID {
+		case "listModels":
+			responses := operation["responses"].(map[string]any)
+			responses["200"] = openAPIArrayResponse(route.ResponseDescription, map[string]any{
+				"id": map[string]any{"type": "string"}, "name": map[string]any{"type": "string"},
+				"provider": map[string]any{"type": "string"}, "role": map[string]any{"type": "string"},
+			})
+		case "listPermissions":
+			responses := operation["responses"].(map[string]any)
+			responses["200"] = openAPIArrayResponse(route.ResponseDescription, map[string]any{
+				"id": map[string]any{"type": "string"}, "session_id": map[string]any{"type": "string"},
+				"run_id": map[string]any{"type": "string"}, "tool": map[string]any{"type": "string"},
+				"action": map[string]any{"type": "string"}, "description": map[string]any{"type": "string"},
+				"path": map[string]any{"type": "string"}, "created_at": map[string]any{"type": "string", "format": "date-time"},
+			})
 		case "answerBatchQuestion":
 			operation["deprecated"] = true
-			addOpenAPIResponses(operation, "428")
+			addOpenAPIResponses(operation, "428", "503")
 		case "answerBatchQuestionExact":
 			addOpenAPIResponses(operation, "200", "428", "503")
 		case "listBatchQuestions", "getBatchAnswerExact":
+			addOpenAPIResponses(operation, "503")
+		case "createSession", "forkSession", "createRun":
+			addOpenAPIResponses(operation, "503")
+		case "createBatch", "createTask", "getBatch", "getBatchNode", "addBatchItems", "stopBatch", "stopBatchNode":
 			addOpenAPIResponses(operation, "503")
 		}
 		if route.OperationID == "streamSessionEvents" {
@@ -353,6 +371,15 @@ func BuildOpenAPIDocument(routes []APIRoute) map[string]any {
 			"securitySchemes": map[string]any{"bearerAuth": map[string]any{"type": "http", "scheme": "bearer"}},
 			"schemas":         map[string]any{"Problem": map[string]any{"type": "object", "properties": map[string]any{"type": map[string]any{"type": "string"}, "title": map[string]any{"type": "string"}, "status": map[string]any{"type": "integer"}, "detail": map[string]any{"type": "string"}, "instance": map[string]any{"type": "string"}}}},
 		},
+	}
+}
+
+func openAPIArrayResponse(description string, properties map[string]any) map[string]any {
+	return map[string]any{
+		"description": description,
+		"content": map[string]any{"application/json": map[string]any{"schema": map[string]any{
+			"type": "array", "items": map[string]any{"type": "object", "properties": properties},
+		}}},
 	}
 }
 

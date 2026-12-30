@@ -134,9 +134,9 @@ func (f *fakeRunServer) serve(w http.ResponseWriter, r *http.Request) {
 		f.notef("SSE request context ended: %v", r.Context().Err())
 	case r.Method == http.MethodGet && path == "/permissions":
 		if f.permissions {
-			writeFakeJSON(w, http.StatusOK, `{"items":[{"id":"p1","session_id":"s1","run_id":"r1","tool":"bash","action":"execute","description":"run ls","path":"","created_at":"2026-01-01T00:00:00Z"}]}`)
+			writeFakeJSON(w, http.StatusOK, `[{"id":"p1","session_id":"s1","run_id":"r1","tool":"bash","action":"execute","description":"run ls","path":"","created_at":"2026-01-01T00:00:00Z"}]`)
 		} else {
-			writeFakeJSON(w, http.StatusOK, `{"items":[]}`)
+			writeFakeJSON(w, http.StatusOK, `[]`)
 		}
 	case r.Method == http.MethodPost && path == "/permissions/p1":
 		_ = body
