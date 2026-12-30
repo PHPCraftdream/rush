@@ -458,6 +458,7 @@ func prepareExecuteRun(env RunEnv, ctx context.Context, req RunRequest) (_ conte
 		MaxAgentDepth:            maxAgentDepth,
 		AgentDepthSet:            true,
 		ModelRole:                overrides.ModelRole,
+		ResumePlace:              overrides.ResumePlace,
 		RoleContract:             overrides.RoleContract().Clone(),
 		TimeoutExtendsOnProgress: overrides.TimeoutExtendsOnProgress,
 		TimeoutHardCap:           overrides.TimeoutHardCap,

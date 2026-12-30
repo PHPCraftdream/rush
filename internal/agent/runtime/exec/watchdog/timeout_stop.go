@@ -33,13 +33,13 @@ func (e *RunTimeoutCause) Is(target error) bool {
 
 // RunTimeoutFinishText is the finish message of a turn cut off by the run's
 // deadline; cause is context.Cause of the turn's context.
-func RunTimeoutFinishText(cause error, sessionID string) (title, details string) {
+func RunTimeoutFinishText(cause error, sessionID, place string) (title, details string) {
 	what := "The run's --timeout deadline expired"
 	if errors.Is(cause, ErrRunDefaultCap) {
 		what = "The run's default wall-clock cap expired (no --timeout was set; RUSH_RUN_DEFAULT_HARD_TIMEOUT sets it)"
 	}
 	return "Run timeout exceeded", fmt.Sprintf(
 		"%s while this turn was still in flight (e.g. a long tool call or sub-agent delegation).\n\n%s",
-		what, WatchdogResumeGuidance(sessionID, "--timeout"),
+		what, WatchdogResumeGuidance(sessionID, "--timeout", place),
 	)
 }

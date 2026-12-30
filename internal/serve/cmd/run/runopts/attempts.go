@@ -14,7 +14,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"strings"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/watchdog"
@@ -38,6 +37,7 @@ type PassConfig struct {
 	UseLast   bool
 	// Role is the raw --role value for the timeout resume command.
 	Role        string
+	ResumePlace string // see apprun.RunOverrides
 	MaxAttempts int
 	// MaxCost is --max-cost (0 = no cap); Spent reads the session's
 	// cumulative subtree budget for the pre-attempt refusal.
@@ -233,10 +233,10 @@ func preAttemptExitReason(err error) string {
 // --max-cost.
 func checkBeforeAttempt(ctx context.Context, cfg PassConfig, sessionID string, n int) error {
 	if err := ctx.Err(); err != nil {
-		return preAttemptContextError(ctx, cfg.Role, sessionID)
+		return preAttemptContextError(ctx, cfg.Role, cfg.ResumePlace, sessionID)
 	}
 	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
-		return preAttemptContextError(ctx, cfg.Role, sessionID)
+		return preAttemptContextError(ctx, cfg.Role, cfg.ResumePlace, sessionID)
 	}
 	if n > 1 && cfg.Canceled != nil && cfg.Canceled(ctx, sessionID) {
 		return &app.RunIncompleteError{Reason: "canceled", Detail: fmt.Sprintf("session %s cancelled by user before attempt %d", sessionID, n)}
@@ -258,15 +258,10 @@ func checkBeforeAttempt(ctx context.Context, cfg PassConfig, sessionID string, n
 // preAttemptContextError classifies a dead context before an attempt:
 // an owned --timeout deadline becomes a RunTimeoutError with the resume
 // command; a caller cancel and a bare deadline keep their own errors.
-func preAttemptContextError(ctx context.Context, role, sessionID string) error {
-	roleName := role
-	if roleName == "" {
-		roleName = "smart"
-	}
-	quoted := shellQuoteRunRole(roleName)
+func preAttemptContextError(ctx context.Context, role, place, sessionID string) error {
 	resume := ""
 	if sessionID != "" {
-		resume = fmt.Sprintf("rush run --role %s --session %s", quoted, sessionID)
+		resume = review.ResumeCommand(role, place, sessionID)
 	}
 	var cause *watchdog.RunTimeoutCause
 	if errors.As(context.Cause(ctx), &cause) && cause != nil {
@@ -276,20 +271,4 @@ func preAttemptContextError(ctx context.Context, role, sessionID string) error {
 		return fmt.Errorf("rush run: canceled before the next attempt started: %w", ctx.Err())
 	}
 	return fmt.Errorf("rush run --until-review-pass: total --timeout expired before the next attempt could start: %w", context.DeadlineExceeded)
-}
-
-// shellQuoteRunRole quotes an exact role name for the POSIX resume
-// command, the same rule as app.shellQuoteRunRole.
-func shellQuoteRunRole(role string) string {
-	if role == "" {
-		return "smart"
-	}
-	for _, r := range role {
-		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' ||
-			r == '-' || r == '_' || r == '.' || r == '@' || r == '/' || r == ':' || r == '+' {
-			continue
-		}
-		return "'" + strings.ReplaceAll(role, "'", `'\''`) + "'"
-	}
-	return role
 }

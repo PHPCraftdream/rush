@@ -30,10 +30,10 @@ const AwaitingAnswerStoppedTitle = awaitingAnswerStoppedTitle
 // paragraph for a question-tool stop. Unknown roles intentionally omit the
 // resume command rather than print a command rejected by `rush run`.
 func AwaitingAnswerGuidance(question string, options []string, sessionID string, role string) string {
-	return awaitingAnswerGuidance(question, options, sessionID, role, runtime.GOOS == "windows")
+	return awaitingAnswerGuidance(question, options, sessionID, role, "", runtime.GOOS == "windows")
 }
 
-func awaitingAnswerGuidance(question string, options []string, sessionID string, role string, windowsShell bool) string {
+func awaitingAnswerGuidance(question string, options []string, sessionID, role, place string, windowsShell bool) string {
 	optsLine := ""
 	if len(options) > 0 {
 		optsLine = "\n\nSuggested options: " + strings.Join(options, " | ")
@@ -42,10 +42,10 @@ func awaitingAnswerGuidance(question string, options []string, sessionID string,
 	switch role {
 	case "smart", "fast", "worker", "reviewer":
 		quotedID, ok := quoteResumeSessionID(sessionID, windowsShell)
-		if !ok {
+		if !ok || windowsShell && strings.Contains(place, "'") {
 			resume = fmt.Sprintf("cannot safely render a resume command for session %q in Windows cmd; resume it manually with `rush run --role %s --session <session-id> \"<your answer>\"`", sessionID, role)
 		} else {
-			resume = fmt.Sprintf("resume with:\n\n  rush run --role %s --session %s \"<your answer>\"", role, quotedID)
+			resume = fmt.Sprintf("resume with:\n\n  rush run --role %s%s --session %s \"<your answer>\"", role, place, quotedID)
 		}
 	default:
 		resume = fmt.Sprintf("do not resume with a command: this run's model role %q is unknown and may not be accepted by `rush run`. Choose a supported role (smart, fast, worker, or reviewer) before resuming session %s.", role, sessionID)
@@ -74,7 +74,7 @@ func QuoteResumeSessionID(sessionID string, windowsShell bool) (string, bool) {
 // AwaitingAnswerGuidanceShell is the exported alias of awaitingAnswerGuidance with an explicit
 // windowsShell flag: staying tests call the helper by its moved name.
 func AwaitingAnswerGuidanceShell(question string, options []string, sessionID string, role string, windowsShell bool) string {
-	return awaitingAnswerGuidance(question, options, sessionID, role, windowsShell)
+	return awaitingAnswerGuidance(question, options, sessionID, role, "", windowsShell)
 }
 
 func quoteResumeSessionID(sessionID string, windowsShell bool) (string, bool) {
@@ -191,7 +191,7 @@ func SubAgentQuestionBlockFromFinish(fp *message.Finish) (string, bool) {
 // peak_hours_stop.go: msg is a short, unambiguous headline (never empty —
 // an empty message looks identical to a voluntary finish), details carries
 // the underlying error verbatim plus the full orchestrator guidance.
-func AwaitingAnswerStoppedFinishText(err error, role string) (msg, details string) {
+func AwaitingAnswerStoppedFinishText(err error, role, place string) (msg, details string) {
 	msg = awaitingAnswerStoppedTitle
 	var ae *AwaitingAnswerError
 	question := ""
@@ -202,6 +202,6 @@ func AwaitingAnswerStoppedFinishText(err error, role string) (msg, details strin
 		options = ae.Options
 		sessionID = ae.SessionID
 	}
-	details = fmt.Sprintf("%s\n\n%s", err.Error(), AwaitingAnswerGuidance(question, options, sessionID, role))
+	details = fmt.Sprintf("%s\n\n%s", err.Error(), awaitingAnswerGuidance(question, options, sessionID, role, place, runtime.GOOS == "windows"))
 	return msg, details
 }

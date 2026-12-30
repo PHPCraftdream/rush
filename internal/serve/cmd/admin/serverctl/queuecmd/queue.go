@@ -17,6 +17,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/app/apprun/review"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/writescope"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
@@ -527,7 +528,7 @@ with a due_at backoff and is skipped by later claims until it is due.`,
 						}
 						resume := o.resumeCommand
 						if resume == "" {
-							resume = fmt.Sprintf("rush run --role %s --session %s", roleOrDefault(r.task.Role), o.sessionID)
+							resume = review.ResumeCommand(roleOrDefault(r.task.Role), review.ResumePlace(r.task.Worktree, r.task.WorktreeBranch), o.sessionID)
 						}
 						if quotaUnknownErr == nil {
 							quotaUnknownErr = fmt.Errorf("task %s hit a provider quota with an unknown reset instant; resume with: %s", r.task.ID, resume)

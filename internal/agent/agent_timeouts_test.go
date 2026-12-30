@@ -79,11 +79,11 @@ func TestComposeWatchdogFinishBody_DoesNotMislabelToolTimeoutAsRunTimeout(t *tes
 		idleTimeout     = 3 * time.Minute
 	)
 
-	toolBody := watchdog.ComposeFinishBody("sess-1", watchdog.CauseToolTimeout, toolMaxDuration, hardCap, idleTimeout, 30*time.Minute, "anthropic")
+	toolBody := watchdog.ComposeFinishBody("sess-1", watchdog.CauseToolTimeout, toolMaxDuration, hardCap, idleTimeout, 30*time.Minute, "anthropic", "")
 	assert.Contains(t, toolBody, toolMaxDuration.String())
 	assert.NotContains(t, toolBody, "--timeout")
 
-	hardCapBody := watchdog.ComposeFinishBody("sess-1", watchdog.CauseHardCap, toolMaxDuration, hardCap, idleTimeout, 30*time.Minute, "anthropic")
+	hardCapBody := watchdog.ComposeFinishBody("sess-1", watchdog.CauseHardCap, toolMaxDuration, hardCap, idleTimeout, 30*time.Minute, "anthropic", "")
 	assert.Contains(t, hardCapBody, "--timeout-hard-cap")
 }
 

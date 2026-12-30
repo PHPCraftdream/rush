@@ -803,7 +803,7 @@ func (l *cliLoop) verifyCanceledExit(usageBefore usageMark, entries []apprun.Ver
 		l.recordVerifyRounds(entries)
 	}
 	if errors.Is(ctxErr, context.DeadlineExceeded) {
-		final, timeoutErr := classifyRunTimeout(l.ctx, l.final, ctxErr, l.sessionID, l.resumeRole())
+		final, timeoutErr := classifyRunTimeout(l.ctx, l.final, ctxErr, l.sessionID, resumeCommand(l.overrides, l.sessionID))
 		l.final = final
 		final, exitErr := l.exit(timeoutErr, "timeout")
 		return cliStepResult{ev: evCloseEnded, final: final, err: exitErr}, true
