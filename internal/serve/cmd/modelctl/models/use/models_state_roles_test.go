@@ -1,14 +1,17 @@
 package modeluse
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/admin/reports"
 )
 
 // Task #393 regression coverage: `rush models state` must surface custom
@@ -47,6 +50,7 @@ func rolesBlock(t *testing.T, doc map[string]json.RawMessage) map[string]map[str
 	return roles
 }
 
+// Breaking edit: removing `payload["roles"] = rolesPayload` would drop the roles object from JSON.
 func TestModelsState_CustomRoles_None(t *testing.T) {
 	ktavGateOn(t)
 	setupOwnerCommands(t)
@@ -62,6 +66,7 @@ func TestModelsState_CustomRoles_None(t *testing.T) {
 	}
 }
 
+// Breaking edit: removing `appendEffectiveCustomRoleRows(tw, effectiveRoleViews)` would drop cr_g's EFFECTIVE row.
 func TestModelsState_CustomRoles_GlobalOnly(t *testing.T) {
 	ktavGateOn(t)
 	globalPath := setupOwnerCommands(t)
@@ -81,10 +86,10 @@ func TestModelsState_CustomRoles_GlobalOnly(t *testing.T) {
 	assert.Equal(t, "glm4_6-on", cells[6], "ATOM resolves like the built-in slots")
 	assert.Equal(t, "unrestricted", cells[7])
 
-	assert.Contains(t, text, "rush roles set cr_g glm4_6-on", "RESTORE must include the custom role")
+	assert.Contains(t, strings.Join(strings.Fields(text), " "), "rush roles set cr_g glm4_6-on --inherit-tools", "RESTORE must remove an inherited tools restriction")
 	commands := []string{}
 	require.NoError(t, json.Unmarshal(doc["restore_commands"], &commands))
-	assert.Contains(t, commands, "rush roles set cr_g glm4_6-on")
+	assert.Contains(t, commands, "rush roles set cr_g glm4_6-on --inherit-tools")
 
 	roles := rolesBlock(t, doc)
 	eff := roles["effective"]["cr_g"].(map[string]any)
@@ -95,10 +100,7 @@ func TestModelsState_CustomRoles_GlobalOnly(t *testing.T) {
 	assert.Empty(t, roles["local"], "no local definitions in this fixture")
 }
 
-// TestCustomRoleRestoreCommands_Unit is the disk-free counterpart (same
-// style as the restoreCommands unit tests): global before local, --local
-// pinned, restrictions preserved via --tools with shell quoting, and no
-// --tools flag for an unrestricted definition.
+// Breaking edit: delete `c += " --inherit-tools"`.
 func TestCustomRoleRestoreCommands_Unit(t *testing.T) {
 	global := map[string]config.CustomRole{
 		"cr_r": {SelectedModel: config.SelectedModel{Provider: "zai", Model: "glm-4.6"}, Tools: ptrTools([]string{"web*", "shell?"})},
@@ -109,21 +111,152 @@ func TestCustomRoleRestoreCommands_Unit(t *testing.T) {
 	}
 	got := customRoleRestoreCommands(global, local)
 	assert.Equal(t, []string{
-		"rush roles set cr_a glm4_6-on",
+		"rush roles set cr_a glm4_6-on --inherit-tools",
 		"rush roles set cr_r glm4_6 --tools '[\"web*\",\"shell?\"]'",
-		"rush roles set cr_r glm4_7_flash --local",
+		"rush roles set cr_r glm4_7_flash --local --inherit-tools",
 	}, got, "global before local, name-sorted, restrictions preserved")
 
 	assert.Empty(t, customRoleRestoreCommands(nil, nil))
 }
 
+func runRealRolesCLI(t *testing.T, workspace, cwd string, args ...string) (string, error) {
+	t.Helper()
+	command := reports.NewRolesCmd()
+	command.PersistentFlags().String("data-dir", workspace, "")
+	command.PersistentFlags().String("cwd", cwd, "")
+	command.SetContext(t.Context())
+	var output bytes.Buffer
+	command.SetOut(&output)
+	command.SetErr(&output)
+	command.SetArgs(args)
+	err := command.Execute()
+	return output.String(), err
+}
+
+func replayRoleRestoreCommand(t *testing.T, workspace, cwd, restore string) {
+	t.Helper()
+	fields := strings.Fields(restore)
+	require.GreaterOrEqual(t, len(fields), 5, "invalid restore command: %q", restore)
+	require.Equal(t, []string{"rush", "roles", "set"}, fields[:3])
+	args := []string{"set", strings.Trim(fields[3], "'"), strings.Trim(fields[4], "'")}
+	for i := 5; i < len(fields); i++ {
+		if fields[i] == "--tools" {
+			require.Less(t, i+1, len(fields), "--tools has no value: %q", restore)
+			args = append(args, fields[i], strings.Trim(fields[i+1], "'"))
+			i++
+		} else {
+			args = append(args, fields[i])
+		}
+	}
+	output, err := runRealRolesCLI(t, workspace, cwd, args...)
+	require.NoError(t, err, "replaying %q: %s", restore, output)
+}
+
+// Breaking edit: delete `c += " --inherit-tools"`.
+func TestModelsState_CustomRolesRestoreReplayWithRealRolesCLI(t *testing.T) {
+	ktavGateOn(t)
+	workspace := separateOwnerScopes(t, setupOwnerCommands(t))
+	cwd, err := os.Getwd()
+	require.NoError(t, err)
+
+	type roleCase struct {
+		name  string
+		local bool
+		tools *[]string
+	}
+	cases := []roleCase{
+		{name: "cr_g_nil"},
+		{name: "cr_g_empty", tools: ptrTools([]string{})},
+		{name: "cr_g_list", tools: ptrTools([]string{"web*", "shell?"})},
+		{name: "cr_l_nil", local: true},
+		{name: "cr_l_empty", local: true, tools: ptrTools([]string{})},
+		{name: "cr_l_list", local: true, tools: ptrTools([]string{"local*"})},
+	}
+	for _, role := range cases {
+		args := []string{"set", role.name, "zai/glm-4.6"}
+		if role.local {
+			args = append(args, "--local")
+		}
+		if role.tools != nil {
+			encoded, err := json.Marshal(*role.tools)
+			require.NoError(t, err)
+			args = append(args, "--tools", string(encoded))
+		}
+		output, err := runRealRolesCLI(t, workspace, cwd, args...)
+		require.NoError(t, err, "%s", output)
+	}
+	// A same-named global role keeps its own restriction when the local one is restored.
+	output, err := runRealRolesCLI(t, workspace, cwd, "set", "cr_l_nil", "zai/glm-4.6", "--tools", `["inherited*"]`)
+	require.NoError(t, err, "%s", output)
+	output, err = runRealRolesCLI(t, workspace, cwd, "set", "cr_l_nil", "zai/glm-4.6", "--local", "--inherit-tools")
+	require.NoError(t, err, "%s", output)
+
+	_, stateJSON := stateTextAndJSON(t)
+	var restore []string
+	require.NoError(t, json.Unmarshal(stateJSON["restore_commands"], &restore))
+	for _, expected := range []string{
+		`rush roles set cr_g_nil glm4_6 --inherit-tools`,
+		`rush roles set cr_g_empty glm4_6 --tools '[]'`,
+		`rush roles set cr_g_list glm4_6 --tools '["web*","shell?"]'`,
+		`rush roles set cr_l_nil glm4_6 --local --inherit-tools`,
+		`rush roles set cr_l_empty glm4_6 --local --tools '[]'`,
+		`rush roles set cr_l_list glm4_6 --local --tools '["local*"]'`,
+	} {
+		assert.Contains(t, restore, expected)
+	}
+
+	for _, role := range cases {
+		args := []string{"set", role.name, "zai/glm-4.6", "--tools", `["changed"]`}
+		if role.local {
+			args = append(args, "--local")
+		}
+		output, err := runRealRolesCLI(t, workspace, cwd, args...)
+		require.NoError(t, err, "%s", output)
+	}
+	for _, command := range restore {
+		replayRoleRestoreCommand(t, workspace, cwd, command)
+	}
+
+	for _, scope := range []string{"global", "local"} {
+		output, err = runRealRolesCLI(t, workspace, cwd, "list", "--scope", scope, "--json")
+		require.NoError(t, err, "%s", output)
+		var views []reports.CustomRoleView
+		require.NoError(t, json.Unmarshal([]byte(output), &views))
+		got := make(map[string]*[]string, len(views))
+		for _, view := range views {
+			got[view.Name] = view.Role.Tools
+		}
+		for _, role := range cases {
+			if (scope == "local") != role.local {
+				continue
+			}
+			assert.Contains(t, got, role.name, "%s scope must list role %s", scope, role.name)
+			assert.Equal(t, role.tools, got[role.name], "%s scope role %s after replay", scope, role.name)
+		}
+	}
+	output, err = runRealRolesCLI(t, workspace, cwd, "list", "--scope", "global", "--json")
+	require.NoError(t, err, "%s", output)
+	var globalViews []reports.CustomRoleView
+	require.NoError(t, json.Unmarshal([]byte(output), &globalViews))
+	var globalTools *[]string
+	for _, view := range globalViews {
+		if view.Name == "cr_l_nil" {
+			globalTools = view.Role.Tools
+		}
+	}
+	assert.Equal(t, []string{"inherited*"}, derefTools(globalTools), "restoring the local role must not touch the global one")
+}
+
+func derefTools(tools *[]string) []string {
+	if tools == nil {
+		return nil
+	}
+	return *tools
+}
+
 func ptrTools(patterns []string) *[]string { return &patterns }
 
-// TestAppendScopeCustomRoleRows_Statuses covers the SCOPES status logic for
-// custom rows without disk: every name defined at either scope gets BOTH a
-// global and a local row; a global definition shadowed by the same name at
-// local is "overridden by local", a local-only one is "effective", and the
-// scope without the definition gets a "not set" row (built-in slot style).
+// Breaking edit: delete `status = "overridden by local"`.
 func TestAppendScopeCustomRoleRows_Statuses(t *testing.T) {
 	global := map[string]config.CustomRole{
 		"cr_r": {SelectedModel: config.SelectedModel{Provider: "zai", Model: "glm-4.6"}},
@@ -143,8 +276,7 @@ func TestAppendScopeCustomRoleRows_Statuses(t *testing.T) {
 	assert.Equal(t, []string{"local", "cr_r", "zai", "glm-4.7-flash", "—", "—", "effective", "unrestricted; unset -> thinking on, high"}, rows[3])
 }
 
-// TestAppendScopeCustomRoleRows_OneSided pins the global-only and local-only
-// cases: the defining scope shows "effective", the other shows "not set".
+// Breaking edit: delete the not-set `tw.row` call for `!has`.
 func TestAppendScopeCustomRoleRows_OneSided(t *testing.T) {
 	globalOnly := map[string]config.CustomRole{
 		"cr_g": {SelectedModel: config.SelectedModel{Provider: "zai", Model: "glm-4.6"}},

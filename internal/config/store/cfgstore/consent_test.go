@@ -13,6 +13,95 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// TestPreferredModelScopeSurvivesGlobalWriteAndReload checks that global writes and recent-history persistence preserve workspace authority.
+// Revert-check: returning false after successful reload makes the post-reload fallback overwrite the workspace model.
+func TestPreferredModelScopeSurvivesGlobalWriteAndReload(t *testing.T) {
+	p := newConsentProject(t)
+	globalPath := filepath.Join(filepath.Dir(p.root), "global-data", "rush.json")
+	historyModel := config.SelectedModel{Provider: "custom", Model: "history-model"}
+	writeConsentJSON(t, globalPath, map[string]any{
+		"options": map[string]any{"disable_default_providers": true},
+		"providers": map[string]any{"custom": map[string]any{
+			"api_key": "key", "base_url": "https://example.invalid/v1",
+			"models": []any{
+				map[string]any{"id": "global-model"},
+				map[string]any{"id": "workspace-model"},
+				map[string]any{"id": "history-model"},
+			},
+		}},
+		"models": map[string]any{"smart": map[string]any{"provider": "custom", "model": "history-model"}},
+		"recent_models": map[string]any{"smart": []any{
+			map[string]any{"provider": historyModel.Provider, "model": historyModel.Model},
+		}},
+	})
+	// The workspace slot is seeded on disk: UpdatePreferredModel would also record
+	// recent history at its scope.
+	writeConsentJSON(t, filepath.Join(p.dataDir, "rush.json"), map[string]any{
+		"options": map[string]any{"disable_default_providers": true},
+		"models":  map[string]any{"smart": map[string]any{"provider": "custom", "model": "workspace-model"}},
+	})
+	store := p.load(t)
+	workspaceModel := config.SelectedModel{Provider: "custom", Model: "workspace-model"}
+	globalModel := config.SelectedModel{Provider: "custom", Model: "global-model"}
+	assertModel := func(got, want config.SelectedModel) {
+		t.Helper()
+		require.Equal(t, want.Provider, got.Provider)
+		require.Equal(t, want.Model, got.Model)
+	}
+	assertHistory := func(got []config.SelectedModel, want ...config.SelectedModel) {
+		t.Helper()
+		require.Len(t, got, len(want))
+		for i := range want {
+			assertModel(got[i], want[i])
+		}
+	}
+	assertWorkspace := func() {
+		t.Helper()
+		assertModel(store.Config().Models[config.SelectedModelTypeSmart], workspaceModel)
+		own, err := store.ReadAllModelsAtScope(config.ScopeWorkspace)
+		require.NoError(t, err)
+		require.NotNil(t, own[config.SelectedModelTypeSmart], "the workspace scope has its own model")
+		assertModel(*own[config.SelectedModelTypeSmart], workspaceModel)
+	}
+	readGlobalDisk := func() (config.SelectedModel, []config.SelectedModel) {
+		t.Helper()
+		data, err := os.ReadFile(globalPath)
+		require.NoError(t, err)
+		var doc struct {
+			Models       map[config.SelectedModelType]config.SelectedModel   `json:"models"`
+			RecentModels map[config.SelectedModelType][]config.SelectedModel `json:"recent_models"`
+		}
+		require.NoError(t, json.Unmarshal(data, &doc))
+		return doc.Models[config.SelectedModelTypeSmart], doc.RecentModels[config.SelectedModelTypeSmart]
+	}
+
+	assertWorkspace()
+	assertHistory(store.Config().RecentModels[config.SelectedModelTypeSmart], historyModel)
+	// First global write changes global history; it must not change the effective workspace selection.
+	require.NoError(t, store.UpdatePreferredModel(config.ScopeGlobal, config.SelectedModelTypeSmart, globalModel))
+	assertWorkspace()
+	globalHistory := []config.SelectedModel{globalModel, historyModel}
+	assertHistory(store.Config().RecentModels[config.SelectedModelTypeSmart], globalHistory...)
+	diskModel, diskHistory := readGlobalDisk()
+	assertModel(diskModel, globalModel)
+	assertHistory(diskHistory, globalHistory...)
+
+	require.NoError(t, store.ReloadFromDisk(t.Context()))
+	assertWorkspace()
+	assertHistory(store.Config().RecentModels[config.SelectedModelTypeSmart], globalHistory...)
+	// Repeating the write leaves global recent history unchanged and preserves workspace authority.
+	require.NoError(t, store.UpdatePreferredModel(config.ScopeGlobal, config.SelectedModelTypeSmart, globalModel))
+	assertWorkspace()
+	assertHistory(store.Config().RecentModels[config.SelectedModelTypeSmart], globalHistory...)
+	diskModel, diskHistory = readGlobalDisk()
+	assertModel(diskModel, globalModel)
+	assertHistory(diskHistory, globalHistory...)
+
+	require.NoError(t, store.ReloadFromDisk(t.Context()))
+	assertWorkspace()
+	assertHistory(store.Config().RecentModels[config.SelectedModelTypeSmart], globalHistory...)
+}
+
 // consentProject is a project whose config files ask for every command kind.
 type consentProject struct {
 	root, dataDir, marker string
