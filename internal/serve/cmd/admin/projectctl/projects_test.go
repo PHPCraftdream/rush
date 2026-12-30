@@ -1,6 +1,7 @@
 package projectctl
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -10,9 +11,13 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/app/projects"
+	"github.com/PHPCraftdream/rush/internal/config/domains/datadir"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/filelock"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sesskit"
+	"github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/stretchr/testify/require"
 )
@@ -262,6 +267,229 @@ func TestProjectsPrunePreviewAndYes(t *testing.T) {
 		keptPaths = append(keptPaths, row.Path)
 	}
 	require.ElementsMatch(t, []string{kept, keptMissingData}, keptPaths)
+}
+
+// TestProjectsPruneRemovesCentralStore breaks if preview stops showing central store evidence.
+func TestProjectsPruneRemovesCentralStore(t *testing.T) {
+	newStore := func(t *testing.T) (string, string) {
+		t.Helper()
+		projectEnv(t)
+		restore := datadir.SetUserStoreDefaultForTest(true)
+		t.Cleanup(restore)
+		t.Setenv("RUSH_PROJECT_STORE", "1")
+		base := t.TempDir()
+		t.Setenv("RUSH_PROJECT_DATA_DIR", filepath.Join(base, "project-data"))
+		root := filepath.Join(base, "project")
+		require.NoError(t, os.Mkdir(root, 0o700))
+		store, source, err := datadir.ResolveDataDirectory(root, "", "")
+		require.NoError(t, err)
+		require.Equal(t, datadir.DataDirSourceUserProject, source)
+		conn, err := db.Connect(t.Context(), store)
+		require.NoError(t, err)
+		require.NoError(t, db.ReleaseConn(conn))
+		require.NoError(t, os.WriteFile(filepath.Join(store, "payload"), []byte("project data"), 0o600))
+		require.NoError(t, projects.Register(root, store))
+		require.NoError(t, os.RemoveAll(root))
+		return root, store
+	}
+	run := func(t *testing.T, args ...string) (string, error) {
+		t.Helper()
+		var out bytes.Buffer
+		cmd := NewProjectsCmd()
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs(args)
+		err := cmd.Execute()
+		return strings.Join(strings.Fields(out.String()), " "), err
+	}
+	bytesIn := func(t *testing.T, store string) int64 {
+		t.Helper()
+		var total int64
+		err := filepath.WalkDir(store, func(path string, entry os.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if entry.IsDir() {
+				return nil
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			total += info.Size()
+			return nil
+		})
+		require.NoError(t, err)
+		return total
+	}
+
+	// Breaks if default resolution or preview output omits store size or access time.
+	t.Run("default resolution and flags", func(t *testing.T) {
+		root, store := newStore(t)
+		rows, err := projects.List()
+		require.NoError(t, err)
+		require.Len(t, rows, 1)
+		lastAccessed := rows[0].LastAccessed.Format("2006-01-02T15:04:05Z07:00")
+		size := bytesIn(t, store)
+		for _, args := range [][]string{{"prune"}, {"prune", "--data"}} {
+			out, err := run(t, args...)
+			require.NoError(t, err)
+			require.Contains(t, out, root)
+			require.Contains(t, out, store)
+			require.Contains(t, out, fmt.Sprintf("%d bytes", size))
+			require.Contains(t, out, lastAccessed)
+			require.Contains(t, out, "rush projects relink <old> <new>")
+			require.DirExists(t, store)
+		}
+		out, err := run(t, "prune", "--yes")
+		require.NoError(t, err)
+		require.Contains(t, out, fmt.Sprintf("retained %d bytes of central project data", size))
+		require.Contains(t, out, "use --yes --data")
+		require.DirExists(t, store)
+		rows, err = projects.List()
+		require.NoError(t, err)
+		require.Len(t, rows, 1)
+		out, err = run(t, "prune", "--yes", "--data")
+		require.NoError(t, err)
+		require.Contains(t, out, root)
+		require.Contains(t, out, store)
+		require.Contains(t, out, lastAccessed)
+		require.NoDirExists(t, store)
+		rows, err = projects.List()
+		require.NoError(t, err)
+		require.Empty(t, rows)
+	})
+
+	for _, tc := range []struct {
+		name   string
+		reason string
+		hold   func(*testing.T, string)
+	}{
+		// Breaks if a held host OS lock is treated as dead.
+		{name: "held host lock", reason: "live or unknown host lock", hold: func(t *testing.T, store string) {
+			require.NoError(t, os.MkdirAll(filepath.Join(store, "hosts"), 0o700))
+			lock, err := filelock.TryAcquireFileLock(filepath.Join(store, "hosts", "busy.lock"))
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, lock.Release()) })
+		}},
+		// Breaks if a host lock directory is accepted as a file lock.
+		{name: "host directory", reason: "unrecognized host entry", hold: func(t *testing.T, store string) {
+			require.NoError(t, os.MkdirAll(filepath.Join(store, "hosts", "busy.lock"), 0o700))
+		}},
+		// Breaks if a held session OS lock is treated as stale.
+		{name: "held session lock", reason: "live or unreadable session lock", hold: func(t *testing.T, store string) {
+			lock, err := sessionlock.TryAcquireSessionLock(store, "busy-session")
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, lock.Release()) })
+		}},
+		// Breaks if an actively held root lock is ignored.
+		{name: "held root lock", reason: "held root lock", hold: func(t *testing.T, store string) {
+			lock, err := filelock.TryAcquireFileLock(filepath.Join(store, "store.lock"))
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, lock.Release()) })
+		}},
+		// Breaks if an actively held tree lock is ignored.
+		{name: "held tree lock", reason: "held tree lock", hold: func(t *testing.T, store string) {
+			require.NoError(t, os.MkdirAll(filepath.Join(store, "trees", "TreeA"), 0o700))
+			lock, err := filelock.TryAcquireFileLock(filepath.Join(store, "trees", "TreeA", "tree.lock"))
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, lock.Release()) })
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, store := newStore(t)
+			tc.hold(t, store)
+			out, err := run(t, "prune", "--yes", "--data")
+			require.NoError(t, err)
+			if tc.name == "held root lock" {
+				require.True(t, strings.Contains(out, "held root lock") || strings.Contains(out, "unknown root lock"), out)
+			} else {
+				require.Contains(t, out, tc.reason)
+			}
+			require.DirExists(t, store)
+			rows, err := projects.List()
+			require.NoError(t, err)
+			require.Len(t, rows, 1)
+			require.Equal(t, root, rows[0].Path)
+		})
+	}
+
+	// Breaks if one-line change restores metadata-based lock liveness.
+	t.Run("session lock kernel state", func(t *testing.T) {
+		t.Run("stale metadata with held lock", func(t *testing.T) {
+			if runtime.GOOS == "windows" {
+				t.Skip("Windows mandatory lock prevents metadata rewrite")
+			}
+			_, store := newStore(t)
+			lock, err := sessionlock.TryAcquireSessionLock(store, "held-stale")
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, lock.Release()) })
+			path := sessionlock.SessionLockPath(store, "held-stale")
+			require.NoError(t, os.WriteFile(path, []byte("0\n"), 0o600))
+			require.NoError(t, os.WriteFile(path+".pid", []byte("0\n"), 0o600))
+			old := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+			require.NoError(t, os.Chtimes(path, old, old))
+			require.NoError(t, os.Chtimes(path+".pid", old, old))
+			out, err := run(t, "prune", "--yes", "--data")
+			require.NoError(t, err)
+			require.Contains(t, out, "live or unreadable session lock")
+			require.DirExists(t, store)
+		})
+
+		t.Run("fresh unlocked file", func(t *testing.T) {
+			_, store := newStore(t)
+			path := sessionlock.SessionLockPath(store, "fresh-free")
+			require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+			require.NoError(t, os.WriteFile(path, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o600))
+			out, err := run(t, "prune", "--yes", "--data")
+			require.NoError(t, err)
+			require.Contains(t, out, "removed 1 of 1 registrations")
+			require.NoDirExists(t, store)
+		})
+	})
+
+	// Breaks if released locks or closed SQLite sidecars block deletion.
+	t.Run("free locks and sqlite sidecars", func(t *testing.T) {
+		_, store := newStore(t)
+		for _, name := range []string{"rush_store_v1.db-wal", "rush_store_v1.db-shm"} {
+			require.NoError(t, os.WriteFile(filepath.Join(store, name), []byte("closed sidecar"), 0o600))
+		}
+		for _, path := range []string{
+			filepath.Join(store, "hosts", "free.lock"),
+			filepath.Join(store, "store.lock"),
+			filepath.Join(store, "trees", "TreeA", "tree.lock"),
+		} {
+			require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+			lock, err := filelock.TryAcquireFileLock(path)
+			require.NoError(t, err)
+			require.NoError(t, lock.Release())
+		}
+		lock, err := sessionlock.TryAcquireSessionLock(store, "free-session")
+		require.NoError(t, err)
+		require.NoError(t, lock.Release())
+		out, err := run(t, "prune", "--yes", "--data")
+		require.NoError(t, err)
+		require.Contains(t, out, "removed 1 of 1 registrations")
+		require.NoDirExists(t, store)
+	})
+
+	// Breaks if Windows rename failure loses the registration.
+	t.Run("Windows open file blocks rename", func(t *testing.T) {
+		if runtime.GOOS != "windows" {
+			t.Skip("Windows rename sharing semantics")
+		}
+		root, store := newStore(t)
+		file, err := os.Open(filepath.Join(store, "project.json"))
+		require.NoError(t, err)
+		defer func() { require.NoError(t, file.Close()) }()
+		_, err = run(t, "prune", "--yes", "--data")
+		require.Error(t, err)
+		require.DirExists(t, store)
+		rows, listErr := projects.List()
+		require.NoError(t, listErr)
+		require.Len(t, rows, 1)
+		require.Equal(t, root, rows[0].Path)
+	})
 }
 
 // TestProjectsPruneUnknownIdentityKeepsRegistration breaks if an empty Unix ID is changed to return true.
