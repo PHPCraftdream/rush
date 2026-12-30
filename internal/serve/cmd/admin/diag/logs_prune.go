@@ -17,7 +17,7 @@ import (
 
 const (
 	defaultAuditRetentionDays     = 30
-	defaultHeartbeatRetentionDays = 7
+	defaultHeartbeatRetentionDays = heartbeat.DefaultRetentionDays
 )
 
 // pruneAuditFiles points the audit resolver at the global data directory
@@ -130,8 +130,10 @@ only files older than N days (default 30).
 It also prunes old heartbeat snapshots from the heartbeat/ directory
 next to the global settings file; --heartbeat-days 0 disables that,
 otherwise only snapshots whose process is gone and whose last beat is
-older than N days are removed (default 7). Live processes are never
-touched, and nothing outside the heartbeat directory is deleted.
+older than N days are removed (default 7). Live and unknown processes are
+never touched, and nothing outside the heartbeat directory is deleted.
+Processes of rush that call a model also remove such snapshots by
+themselves, in the background, with the same default of 7 days.
 
 Goroutine dumps next to rush.log (goroutines-*, stall-*, pumpstall-*.txt)
 older than 7 days are deleted too.`,

@@ -229,6 +229,7 @@ var (
 var workerCtrl struct {
 	mu         sync.Mutex
 	stop, done chan struct{}
+	cleaned    <-chan struct{}
 }
 
 // ensureProcessMeta caches pid/ppid/parent/start token exactly once.
@@ -512,6 +513,7 @@ func ensureWorker() {
 		workerCtrl.mu.Lock()
 		workerCtrl.stop, workerCtrl.done = make(chan struct{}), make(chan struct{})
 		stop, done := workerCtrl.stop, workerCtrl.done
+		workerCtrl.cleaned = startCleanup(resolveDir(), stop)
 		workerCtrl.mu.Unlock()
 		go worker(stop, done)
 		go func() {
@@ -541,11 +543,12 @@ func ResetForTest() {
 // directory (macOS "directory not empty" on cleanup).
 func QuiesceForTest() {
 	workerCtrl.mu.Lock()
-	stop, done := workerCtrl.stop, workerCtrl.done
+	stop, done, cleaned := workerCtrl.stop, workerCtrl.done, workerCtrl.cleaned
 	workerCtrl.mu.Unlock()
 	if stop != nil {
 		close(stop)
 		<-done
+		<-cleaned
 	}
 	flushMu.Lock()
 	ResetForTest()
@@ -553,7 +556,7 @@ func QuiesceForTest() {
 	workerOnce = sync.Once{}
 	workerStarts.Store(0)
 	workerCtrl.mu.Lock()
-	workerCtrl.stop, workerCtrl.done = nil, nil
+	workerCtrl.stop, workerCtrl.done, workerCtrl.cleaned = nil, nil, nil
 	workerCtrl.mu.Unlock()
 }
 
