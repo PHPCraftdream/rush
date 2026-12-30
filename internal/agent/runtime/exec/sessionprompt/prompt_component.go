@@ -89,26 +89,12 @@ func (p PromptComponent) PreparePrompt(msgs []message.Message, todos []core.Todo
 	// A user message created while a tool ran must not split tool_use from
 	// its tool_result (#1066).
 	msgs = DeferUserMessagesPastToolRound(msgs)
-	// Collect all tool call IDs present in assistant messages and all tool
-	// result IDs present in tool messages. This lets us detect both orphaned
-	// tool results (result without a call) and orphaned tool calls (call
-	// without a result).
-	knownToolCallIDs := make(map[string]struct{})
-	knownToolResultIDs := make(map[string]struct{})
-	for _, m := range msgs {
-		switch m.Role {
-		case message.Assistant:
-			for _, tc := range m.ToolCalls() {
-				knownToolCallIDs[tc.ID] = struct{}{}
-			}
-		case message.Tool:
-			for _, tr := range m.ToolResults() {
-				knownToolResultIDs[tr.ToolCallID] = struct{}{}
-			}
-		}
-	}
+	var activeToolCalls map[string]struct{}
 
-	for _, m := range msgs {
+	for i, m := range msgs {
+		if m.Role != message.Tool {
+			activeToolCalls = nil
+		}
 		if len(m.Parts) == 0 {
 			continue
 		}
@@ -117,7 +103,7 @@ func (p PromptComponent) PreparePrompt(msgs []message.Message, todos []core.Todo
 			continue
 		}
 		if m.Role == message.Tool {
-			if msg, ok := FilterOrphanedToolResults(m, knownToolCallIDs); ok {
+			if msg, ok := FilterOrphanedToolResults(m, activeToolCalls); ok {
 				history = append(history, msg)
 			}
 			continue
@@ -133,7 +119,19 @@ func (p PromptComponent) PreparePrompt(msgs []message.Message, todos []core.Todo
 		history = append(history, aiMsgs...)
 
 		if m.Role == message.Assistant {
-			if msg, ok := SyntheticToolResultsForOrphanedCalls(m, knownToolResultIDs); ok {
+			activeToolCalls = make(map[string]struct{})
+			for _, tc := range m.ToolCalls() {
+				activeToolCalls[tc.ID] = struct{}{}
+			}
+			results := make(map[string]struct{})
+			for j := i + 1; j < len(msgs) && msgs[j].Role == message.Tool; j++ {
+				for _, tr := range msgs[j].ToolResults() {
+					if _, called := activeToolCalls[tr.ToolCallID]; called {
+						results[tr.ToolCallID] = struct{}{}
+					}
+				}
+			}
+			if msg, ok := SyntheticToolResultsForOrphanedCalls(m, results); ok {
 				history = append(history, msg)
 			}
 		}
@@ -404,9 +402,15 @@ func (PromptComponent) WorkaroundProviderMediaLimitations(messages []fantasy.Mes
 	supportsImages := smartModel.CatwalkCfg.SupportsImages
 
 	convertedMessages := make([]fantasy.Message, 0, len(messages))
+	var pendingMediaUsers []fantasy.Message
+	flushMediaUsers := func() {
+		convertedMessages = append(convertedMessages, pendingMediaUsers...)
+		pendingMediaUsers = nil
+	}
 
 	for _, msg := range messages {
 		if msg.Role != fantasy.MessageRoleTool {
+			flushMediaUsers()
 			convertedMessages = append(convertedMessages, msg)
 			continue
 		}
@@ -468,12 +472,13 @@ func (PromptComponent) WorkaroundProviderMediaLimitations(messages []fantasy.Mes
 		})
 
 		if len(mediaFiles) > 0 {
-			convertedMessages = append(convertedMessages, fantasy.NewUserMessage(
+			pendingMediaUsers = append(pendingMediaUsers, fantasy.NewUserMessage(
 				"Here is the media content from the tool result:",
 				mediaFiles...,
 			))
 		}
 	}
 
+	flushMediaUsers()
 	return convertedMessages
 }

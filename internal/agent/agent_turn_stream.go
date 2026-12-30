@@ -252,11 +252,9 @@ type turnStream struct {
 	mu               sync.Mutex
 	currentAssistant *message.Message
 	// retryStale arms the lazy truncation of the cut attempt's streamed
-	// content after a provider retry: onRetry sets it, the retried
-	// attempt's first content callback consumes it, and the per-step
-	// reset (beginAssistantStep) clears it so it can never leak into a
-	// later step. Kept under mu alongside the currentAssistant it acts
-	// on, though the callbacks themselves are sequential.
+	// content and tool calls after a provider retry: the retried attempt's
+	// first content callback consumes it, and beginAssistantStep clears it.
+	// Kept under mu alongside the currentAssistant it acts on.
 	retryStale bool
 	// toolInput stops a degenerate stream of tool-call arguments.
 	toolInput *retrycls.ToolInputGuard
@@ -611,6 +609,7 @@ func (ts *turnStream) onToolInputStart(id string, toolName string) error {
 		Finished:         false,
 	}
 	ts.mu.Lock()
+	ts.truncateStaleRetryContentLocked()
 	ts.toolInput.Start(id, toolName)
 	ts.currentAssistant.AddToolCall(toolCall)
 	snap := ts.currentAssistant.Clone()
@@ -675,18 +674,21 @@ func (ts *turnStream) discardCutToolCalls(hit *retrycls.RunawayToolInputError) {
 }
 
 // truncateStaleRetryContentLocked drops the cut attempt's streamed
-// text/reasoning on the first content callback of a retried attempt. Lazy
-// by design: if no delta ever follows the retry, the partial stays in the
-// message for the coordinator's continuation. Tool-call parts are kept —
-// orphaned ones are filtered later by preparePrompt's orphaned-tool-call
-// filters. Returns a snapshot of the truncated state to persist, or nil
-// when nothing was armed or nothing was removed. Call with ts.mu held.
+// text/reasoning and incomplete tool calls on the first content callback of
+// a retried attempt. Lazy by design: if no content follows, the partial stays
+// for the coordinator's continuation. Returns a snapshot if anything was
+// removed, or nil when nothing was armed or removed. Call with ts.mu held.
 func (ts *turnStream) truncateStaleRetryContentLocked() *message.Message {
 	if !ts.retryStale || ts.currentAssistant == nil {
 		return nil
 	}
 	ts.retryStale = false
-	if !ts.currentAssistant.TruncateStreamedContent() {
+	removed := ts.currentAssistant.TruncateStreamedContent()
+	if len(ts.currentAssistant.ToolCalls()) > 0 {
+		ts.currentAssistant.SetToolCalls(nil)
+		removed = true
+	}
+	if !removed {
 		return nil
 	}
 	snap := ts.currentAssistant.Clone()
@@ -737,6 +739,7 @@ func (ts *turnStream) onToolCall(tc fantasy.ToolCallContent) error {
 		IssuedAt:         time.Now().Unix(),
 	}
 	ts.mu.Lock()
+	ts.truncateStaleRetryContentLocked()
 	ts.currentAssistant.AddToolCall(toolCall)
 	// CHILD RA2a: exact Parts index of this tool call, keyed by id, feeds the park ask's CallPosition.
 	position := -1

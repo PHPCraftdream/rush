@@ -118,3 +118,76 @@ func TestRunInternal_QueuedAdmissionEarlyCallbackNotRetried(t *testing.T) {
 		}
 	}
 }
+
+func TestRunInternal_CancelDuringBackoffPreservesIncompleteAttempt(t *testing.T) {
+	// Move DiscardIncompleteAttempt before the wait to break this test.
+	fake := &incompleteStreamModel{steps: [][]fantasy.StreamPart{
+		{{Type: fantasy.StreamPartTypeTextStart, ID: "t1"}, {Type: fantasy.StreamPartTypeTextDelta, ID: "t1", Delta: "partial stream"}, {Type: fantasy.StreamPartTypeTextEnd, ID: "t1"}},
+		incompleteTextParts("recovered", fantasy.FinishReasonStop),
+	}}
+	f, pinned := newIncompleteStreamFixture(t, fake)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var contentAtWait string
+	f.coord.retryBackoffTimer = func(time.Duration) <-chan time.Time {
+		rows := incompleteStreamAssistantRows(t, f)
+		if len(rows) > 0 {
+			contentAtWait = rows[len(rows)-1].FullText()
+		}
+		cancel()
+		ready := make(chan time.Time, 1)
+		ready <- time.Time{}
+		return ready
+	}
+	_, err := f.coord.runInternal(ctx, f.sessID, "retry", pinned)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, 1, fake.count(), "canceling backoff must not issue another provider request")
+	assert.Equal(t, "partial stream", contentAtWait, "content must still be stored when backoff begins")
+	rows := incompleteStreamAssistantRows(t, f)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "partial stream", rows[0].FullText(), "cancellation must leave incomplete streamed content intact")
+}
+
+func TestRunInternal_RetryDiscardsIncompleteAttemptAfterBackoff(t *testing.T) {
+	// Move DiscardIncompleteAttempt before the wait to break this test.
+	fake := &incompleteStreamModel{steps: [][]fantasy.StreamPart{
+		{{Type: fantasy.StreamPartTypeTextStart, ID: "t1"}, {Type: fantasy.StreamPartTypeTextDelta, ID: "t1", Delta: "partial stream"}, {Type: fantasy.StreamPartTypeTextEnd, ID: "t1"}},
+		incompleteTextParts("recovered", fantasy.FinishReasonStop),
+	}}
+	f, pinned := newIncompleteStreamFixture(t, fake)
+	var contentAtWait string
+	ready := make(chan time.Time, 1)
+	ready <- time.Time{}
+	f.coord.retryBackoffTimer = func(time.Duration) <-chan time.Time {
+		rows := incompleteStreamAssistantRows(t, f)
+		if len(rows) > 0 {
+			contentAtWait = rows[len(rows)-1].FullText()
+		}
+		return ready
+	}
+	result, err := f.coord.runInternal(t.Context(), f.sessID, "retry", pinned)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Equal(t, 2, fake.count(), "provider must be called once for the incomplete stream and once for its retry")
+	assert.Equal(t, "partial stream", contentAtWait, "incomplete content must remain stored until backoff is released")
+	fake.mu.Lock()
+	prompts := append([]fantasy.Prompt(nil), fake.prompts...)
+	fake.mu.Unlock()
+	require.Len(t, prompts, 2)
+	assert.Equal(t, []string{"retry"}, userTexts(prompts[0]))
+	assert.Equal(t, []string{"retry"}, userTexts(prompts[1]), "blind retry must reuse the original prompt without adding partial output")
+	for _, msg := range prompts[1] {
+		if msg.Role != fantasy.MessageRoleAssistant {
+			continue
+		}
+		for _, part := range msg.Content {
+			if text, ok := fantasy.AsMessagePart[fantasy.TextPart](part); ok {
+				assert.NotContains(t, text.Text, "partial stream", "assistant role in retry prompt must not repeat incomplete text")
+			}
+		}
+	}
+	rows := incompleteStreamAssistantRows(t, f)
+	require.Len(t, rows, 2)
+	assert.Empty(t, rows[0].FullText(), "successful backoff must discard the incomplete assistant text")
+	assert.Equal(t, "recovered", rows[1].FullText(), "the stored answer must come from the successful retry")
+}
