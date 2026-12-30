@@ -757,6 +757,8 @@ func (l *cliLoop) finish(err error) (*RunResult, error) {
 	review.AttachLastText(reportCtx, l.final, l.env.Messages(), l.sessionID, l.started)
 	l.clearHonouredCancel(l.final, err)
 	l.persistEndedReason(l.final, err)
+	// Mark the final envelope before encoding.
+	apprun.ApplyReviewerOutputResult(&l.final, l.overrides.ReviewerDecision)
 	if flushErr := flushLoopExit(l.output, l.mode, l.final, l.lastBuffered); flushErr != nil {
 		return l.final, errors.Join(err, flushErr)
 	}

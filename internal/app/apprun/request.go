@@ -67,6 +67,12 @@ type RunOverrides struct {
 	// (markdown fence + prose preamble removal); the unstripped
 	// original is preserved in RunResult.AssistantNotes.
 	DisableSubAgents bool
+	// ReviewerDecision carries the CLI's one-time output-limit admission.
+	// Library callers may leave it nil for App admission to decide normally.
+	ReviewerDecision *ReviewerDecision
+	// ReviewerAllowReducedOutput opts this invocation into a lower reviewer
+	// output-token limit when models.reviewer.max_tokens exceeds the model cap.
+	ReviewerAllowReducedOutput bool
 	// AutomaticReviewerPass marks the review turn rush starts by itself,
 	// which must not ask the operator anything.
 	AutomaticReviewerPass bool

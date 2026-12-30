@@ -17,7 +17,7 @@ const runLongHelp = `Run a single prompt in non-interactive mode and exit.
   not ask either: it approves every tool call of its sessions.
 
 == Roles and models ==
-Flags: --role, --model, --fast-model, --effort
+Flags: --role, --model, --fast-model, --effort, --reviewer-allow-reduced-output
 
 --role is REQUIRED: every invocation must declare which model slot it
 wants. This avoids silently burning premium tokens on a one-liner.
@@ -78,8 +78,17 @@ configured (--role <exact name>):
                       the executor's answer and its exit code are kept. Runs
                       that failed, were canceled, timed out, or queued are
                       returned unchanged, and an explicit --role reviewer
-                      invocation is never extended. Unconfigure the reviewer
-                      to disable the pass.
+                      invocation is never extended. If reviewer max_tokens exceeds
+                      its known catalog cap, --role reviewer and smart runs with
+                      auto-review refuse after app configuration but before
+                      session resolution or provider calls. Use
+                      --reviewer-allow-reduced-output or
+                      options.reviewer_allow_reduced_output to accept reduction;
+                      accepted CLI runs warn once and set
+                      reviewer_output_reduced=true. App/SDK calls use the same
+                      admission check; REST admission applies only to explicit
+                      reviewer requests.
+                      Unconfigure the reviewer to disable the pass.
 worker/reviewer are configured with "rush models use <smart> <fast>
 --worker <model> --reviewer <model>" (or the web UI / rush.ktav's
 models.worker / models.reviewer directly). The actual model id behind
@@ -249,7 +258,7 @@ Sub-agent aggregation (only matters when --agents permits fan-out):
                             character count.
 
 == Output and results ==
-Flags: --json, --stream, --format, --quiet, --verbose, RUSH_FORBID_WRITES; also "rush result" and --fail-on-review
+Flags: --json, --stream, --format, --quiet, --verbose, RUSH_FORBID_WRITES; also "rush result", --fail-on-review, --reviewer-allow-reduced-output
 
 Output modes (mutually exclusive --stream / --json):
   - default (terse): tool-call names on stderr as "▶ <toolName>"; only
@@ -259,7 +268,7 @@ Output modes (mutually exclusive --stream / --json):
                      {session_id, exit_reason, final_text, review,
                      review_verdict, assistant_notes, tool_calls, usage,
                      duration_ms, error, warnings, stripped_bytes,
-                     retry_after_seconds}. Warnings are non-fatal and may
+                     retry_after_seconds, reviewer_output_reduced}. Warnings are non-fatal and may
                      include a loop-detector warning; task may be unfinished.
                      stripped_bytes counts bytes removed from final_text by
                      JSON post-processing. "review" carries the auto
@@ -270,12 +279,17 @@ Output modes (mutually exclusive --stream / --json):
                      code stays the executor's unless --fail-on-review maps
                      a "fail" verdict to code 3. Tool-call
                      heartbeat still goes to stderr so wrappers can show
-                     progress.
-                     With --until-review-pass the envelope also carries
-                     attempts: [{attempt, exit_reason, review_verdict,
-                     duration_ms, cost_usd}]; the top-level fields
-                     describe the LAST attempt, except that exit_reason
-                     names what ended the loop before the next one.
+                     progress. With --until-review-pass the envelope also
+                     carries attempts: [{attempt, exit_reason, review_verdict,
+                     duration_ms, cost_usd}]; top-level fields describe the
+                     last attempt, except exit_reason names what ended the
+                     loop before another attempt.
+                     Use --reviewer-allow-reduced-output or
+                     options.reviewer_allow_reduced_output to accept reduced reviewer output. Refusal sets
+                     exit_reason=reviewer_output_limit. Accepted reductions
+                     warn once and set reviewer_output_reduced=true. App/SDK
+                     calls use the same admission check; REST admission applies
+                     only to explicit reviewer requests.
 
 Shaping the model's output:
   --format <preset|string>  Appends an in-prompt hint that asks the model

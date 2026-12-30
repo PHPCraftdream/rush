@@ -31,6 +31,23 @@ import (
 
 func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
 
+func TestRunHelp_ReviewerOutputAdmissionContract(t *testing.T) {
+	// Dropping refusal, opt-in, envelope, or shared-admission wording breaks the operator contract.
+	long := oneLine(NewRunCmd().Long)
+	for _, text := range []string{
+		"reviewer_output_limit",
+		"reviewer_output_reduced=true",
+		"--reviewer-allow-reduced-output",
+		"options.reviewer_allow_reduced_output",
+		"after app configuration",
+		"before session resolution",
+		"App/SDK calls use the same admission check",
+		"REST admission applies only to explicit reviewer requests",
+	} {
+		require.Contains(t, long, text)
+	}
+}
+
 func TestRunHelp_DocumentsReviewerVerdictAndReadOnly(t *testing.T) {
 	long := oneLine(NewRunCmd().Long)
 	require.Contains(t, long, "review_verdict")

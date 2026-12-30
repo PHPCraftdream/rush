@@ -452,6 +452,7 @@ run|--out||string|
 run|--prompt-file||stringArray|[]
 run|--quiet|q|bool|false
 run|--report-retry||int|1
+run|--reviewer-allow-reduced-output||bool|false
 run|--role||string|
 run|--scope-revert||bool|false
 run|--session|s|string|

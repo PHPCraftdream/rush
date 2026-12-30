@@ -34,11 +34,20 @@ const cleanupTimeout = 2 * time.Second
 // req.Stderr; nil falls back to io.Discard. For RunModeJSON the caller is
 // responsible for encoding the returned *RunResult.
 func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunResult, runErr error) {
+	controls := req.LoopControls()
+	decision, decisionErr := apprun.ResolveReviewerOutputDecision(env.Config.Config(), req)
+	if !controls.LoopTurn && !controls.DrainTurn && !controls.ReviewerTurn && !controls.ReviewerConfig &&
+		!controls.NudgeTurn && !controls.ReportTurn && !controls.DeferReviewer {
+		defer func() { apprun.ApplyReviewerOutputResult(&result, decision) }()
+	}
 	runCtx := ctx
 	sessionID := req.ContinueSessionID
 	defer func() {
 		result, runErr = classifyRunTimeout(runCtx, result, runErr, sessionID, runRoleName(req.Overrides))
 	}()
+	if decisionErr != nil {
+		return nil, decisionErr
+	}
 	mode := req.Mode
 	continueSessionID := req.ContinueSessionID
 	useLast := req.UseLast
@@ -63,11 +72,6 @@ func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunRes
 	}()
 	stdout := setup.stdout
 	stderr := setup.stderr
-	// RUSH-GUARD-REVIEW defect 2 (i): fail visibly at run start, not only
-	// when the reviewer pass errors out at run end.
-	if warning := apprun.ReviewerOutputLimitWarning(env.Config.Config()); warning != "" {
-		fmt.Fprintln(stderr, warning)
-	}
 	credsRunner := setup.credsRunner
 	smartOverride := setup.smartOverride
 	fastOverride := setup.fastOverride
@@ -96,7 +100,6 @@ func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunRes
 	setup.callOpts.MaxAgentDepth = depth
 	setup.callOpts.AgentDepthSet = true
 	ctx = agent.WithCallOptions(ctx, setup.callOpts)
-	controls := req.LoopControls()
 	if controls.OnSessionResolved != nil {
 		if err := controls.OnSessionResolved(sess.ID); err != nil {
 			return nil, err

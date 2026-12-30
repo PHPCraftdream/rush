@@ -52,6 +52,45 @@ func normalizeOpenAPIVersion(document any) any {
 	return document
 }
 
+// Breaking change: explicit reviewer requests over the output cap are rejected before run creation.
+func TestAPIRunReviewerOutputLimitAdmission(t *testing.T) {
+	application := newOpenAPITestApp(t)
+	const reviewerModel = "reviewer-cap-fixture"
+	application.Store().Config().Providers.Set("openaicompat", config.ProviderConfig{
+		ID: "openaicompat", Type: openaicompat.Name, BaseURL: "http://127.0.0.1", APIKey: "fixture",
+		Models: []catwalk.Model{{ID: reviewerModel, Name: "Reviewer", DefaultMaxTokens: 1024}},
+	})
+	cfg := application.Store().Config()
+	if cfg.Models == nil {
+		cfg.Models = make(map[config.SelectedModelType]config.SelectedModel)
+	}
+	cfg.Models[config.SelectedModelTypeReviewer] = config.SelectedModel{Provider: "openaicompat", Model: reviewerModel, MaxTokens: 2048}
+	registry := NewAPIRunRegistry(nil)
+	backend := NewAPIRunBackendWithPolicy(application, nil, false)
+	routes := apiRunWriteRoutesWithRegistry(APIAppWriteStore{App: application}, backend, registry)
+	handler := NewAPIHandler(routes)
+	path := ApiBasePath + "/sessions/missing-session/runs"
+
+	response := serveOpenAPIRequest(t, handler, http.MethodPost, path, `{"prompt":"review","role":"reviewer"}`, "run")
+	if response.Code != http.StatusBadRequest || response.Header().Get("Content-Type") != "application/problem+json" || !strings.Contains(response.Body.String(), "reviewer_output_limit") {
+		t.Fatalf("explicit reviewer create = %d %q %s, want 400 reviewer_output_limit problem", response.Code, response.Header().Get("Content-Type"), response.Body.String())
+	}
+	if len(registry.Runs) != 0 {
+		t.Fatalf("rejected reviewer request created %d registry entries", len(registry.Runs))
+	}
+
+	response = serveOpenAPIRequest(t, handler, http.MethodPost, path, `{"prompt":"review"}`, "run")
+	if response.Code != http.StatusNotFound {
+		t.Fatalf("smart create = %d, want 404 for missing session", response.Code)
+	}
+
+	cfg.Options.ReviewerAllowReducedOutput = true
+	response = serveOpenAPIRequest(t, handler, http.MethodPost, path, `{"prompt":"review","role":"reviewer"}`, "run")
+	if response.Code != http.StatusNotFound {
+		t.Fatalf("opted-in reviewer create = %d, want 404 for missing session", response.Code)
+	}
+}
+
 // Breaking change: an outdated snapshot hides served API contract changes.
 func TestOpenAPIDocsSnapshotMatchesServedDocument(t *testing.T) {
 	path := filepath.Join("..", "..", "..", "..", "..", "docs", "api", "openapi.json")

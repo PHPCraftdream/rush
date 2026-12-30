@@ -278,12 +278,13 @@ type e2eVerifyRound struct {
 
 // e2eEnvelope is the subset of the run envelope these tests assert on.
 type e2eEnvelope struct {
-	SessionID     string           `json:"session_id"`
-	ExitReason    string           `json:"exit_reason"`
-	FinalText     string           `json:"final_text"`
-	ReviewVerdict string           `json:"review_verdict"`
-	Attempts      []e2eAttempt     `json:"attempts"`
-	Verify        []e2eVerifyRound `json:"verify"`
+	SessionID             string           `json:"session_id"`
+	ExitReason            string           `json:"exit_reason"`
+	FinalText             string           `json:"final_text"`
+	ReviewVerdict         string           `json:"review_verdict"`
+	Attempts              []e2eAttempt     `json:"attempts"`
+	Verify                []e2eVerifyRound `json:"verify"`
+	ReviewerOutputReduced bool             `json:"reviewer_output_reduced"`
 }
 
 // parseE2EEnvelope asserts the stdout is exactly one JSON object and decodes it.
@@ -429,25 +430,49 @@ func TestE2EUntilReviewPassFailOnReviewExhausted(t *testing.T) {
 	workspace, dataDir := setupRunFixture(t, fx.server.URL, true)
 	require.NoError(t, os.WriteFile(filepath.Join(workspace, "task.md"), []byte("design notes"), 0o644))
 
+	// Raise the configured reviewer budget above the fixture catalog cap.
+	configPath := filepath.Join(dataDir, "rush.json")
+	configBytes, readErr := os.ReadFile(configPath)
+	require.NoError(t, readErr)
+	const reviewerModel = `"reviewer":{"provider":"local","model":"r"}`
+	require.Contains(t, string(configBytes), reviewerModel)
+	configBytes = []byte(strings.Replace(string(configBytes), reviewerModel, `"reviewer":{"provider":"local","model":"r","max_tokens":256}`, 1))
+	require.NoError(t, os.WriteFile(configPath, configBytes, 0o600))
+
+	stderrFile, stderrErr := os.CreateTemp(t.TempDir(), "run-stderr-*")
+	require.NoError(t, stderrErr)
+	oldStderr := os.Stderr
+	os.Stderr = stderrFile
 	stdout, err := runOne(t, workspace, dataDir, map[string][]string{
-		"role":              {"smart"},
-		"until-review-pass": {"true"},
-		"max-attempts":      {"2"},
-		"fail-on-review":    {"true"},
+		"role":                          {"smart"},
+		"until-review-pass":             {"true"},
+		"max-attempts":                  {"3"},
+		"fail-on-review":                {"true"},
+		"reviewer-allow-reduced-output": {"true"},
 	}, []string{"do the task"})
+	os.Stderr = oldStderr
+	require.NoError(t, stderrFile.Close())
+	stderrBytes, readErr := os.ReadFile(stderrFile.Name())
+	require.NoError(t, readErr)
+	collapsedStderr := strings.Join(strings.Fields(string(stderrBytes)), " ")
+	warning := "rush run: reviewer output limit reduced from 256 to 128 for local/r"
+	// Whitespace collapse checks that the warning survives its one-line break.
+	require.Equal(t, 1, strings.Count(collapsedStderr, warning))
+
 	var reviewErr *runfinish.ReviewFailError
 	require.ErrorAs(t, err, &reviewErr)
 	require.Equal(t, 3, reviewErr.ExitCode())
 
 	env := parseE2EEnvelope(t, stdout)
-	require.Equal(t, "answer-2", env.FinalText)
+	require.Equal(t, "answer-3", env.FinalText)
 	require.Equal(t, "fail", env.ReviewVerdict)
-	require.Len(t, env.Attempts, 2)
+	require.Len(t, env.Attempts, 3)
+	require.True(t, env.ReviewerOutputReduced)
 	for _, att := range env.Attempts {
 		require.Equal(t, "fail", att.ReviewVerdict)
 	}
-	// Exactly two executor turns: no third attempt after the budget.
-	require.Equal(t, 2, fx.count("m"))
+	// Exactly three executor turns: no fourth attempt after the budget.
+	require.Equal(t, 3, fx.count("m"))
 }
 
 // ---- Regression: --continue cost admission pins the session first ----

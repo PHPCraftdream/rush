@@ -83,15 +83,19 @@ func (rh *reviewerHarness) reviewerBodies() []string {
 //
 // Revert-check: restoring the old flow leaves the reviewer without the final
 // reaction text, while skipping the pass omits its verdict.
+// Breaking-change guard: reviewer runs only after owed Drain completion.
 func TestRunNonInteractive_ReviewerRunsOnceAfterDrainOnFinalText(t *testing.T) {
 	rh := newReviewerHarness(t, true)
 
-	res, out, err := rh.run(loopCtx(t), RunOverrides{ModelRole: config.SelectedModelTypeSmart})
+	r4Models(t, rh.app, 1)
+	rh.app.config.SetSelectedModelRuntime(config.SelectedModelTypeReviewer, config.SelectedModel{Provider: "openaicompat", Model: r4ReviewerModel, MaxTokens: 2000})
+	res, out, err := rh.run(loopCtx(t), RunOverrides{ModelRole: config.SelectedModelTypeSmart, ReviewerAllowReducedOutput: true})
 
 	require.NoError(t, err)
 	require.NotNil(t, res)
 	bodies := rh.reviewerBodies()
 	require.Len(t, bodies, 1, "the reviewer pass runs exactly once")
+	// Regression: the reviewer must see the finished Drain's reaction text.
 	require.Contains(t, bodies[0], r3ReactionText, "the reviewer reviews the FINAL text, reaction included")
 	require.Equal(t, r3ReactionText, res.FinalText, "A10: final_text stays the executor's answer")
 	require.Equal(t, r3ReviewVerdict, res.Review, "the verdict is the additive review field")
@@ -99,6 +103,9 @@ func TestRunNonInteractive_ReviewerRunsOnceAfterDrainOnFinalText(t *testing.T) {
 	require.Contains(t, out, r3ReactionText, "the executor's answer is in the envelope")
 	require.Equal(t, "end_turn", res.ExitReason)
 	require.EqualValues(t, 105, res.Usage.DeltaTokens, "the totals include the first turn, Drain, reviewer read and verdict steps")
+	require.True(t, res.ReviewerOutputReduced, "accepted model-facts reduction is marked on the final envelope")
+	// Removing ApplyReviewerOutputResult in finish loses the marker after Drain.
+	require.Contains(t, out, `"reviewer_output_reduced":true`)
 	require.False(t, rh.debtOpen())
 	require.EqualValues(t, 3, rh.requests.Load(), "first turn, one Drain and one reviewer pass (read plus verdict step)")
 }

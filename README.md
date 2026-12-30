@@ -290,13 +290,21 @@ For a non-terminal pipe that remains open without producing any bytes for 3 seco
   tool_calls, usage, duration_ms, error, warnings}` plus additive fields
   when applicable: `review`, `review_verdict`, `review_error`,
   `changed_files`, `deleted_files`, `quota_reset_at`, `resume_command`,
-  `last_text`, `verify`, `retry_after_seconds`, `slot_wait_ms`. See the
+  `last_text`, `verify`, `retry_after_seconds`, `slot_wait_ms`,
+  `reviewer_output_reduced`. See the
   [envelope-fields bullets below](#envelope-fields-worth-knowing). An
   `exit_reason` is a model finish (`stop`, `end_turn`, `tool_use`,
   `max_tokens`), `error`, `canceled`, `timeout`, `stalled`,
   `invalid_json`, `awaiting_answer`, `provider_limit`, `peak_hours`,
   `verify_failed`, `rate_limited`, `incomplete_stream`,
-  `slot_wait_timeout`, `scope_violation`, `queued` or `stopped`.
+  `slot_wait_timeout`, `scope_violation`, `reviewer_output_limit`, `queued` or `stopped`.
+- **`--reviewer-allow-reduced-output`** — allows reviewer output to be
+  reduced to the model's catalog maximum when `models.reviewer.max_tokens`
+  exceeds it. Otherwise `rush run` refuses after app configuration but before
+  session resolution or provider requests. Accepted reductions warn once on
+  stderr and add `reviewer_output_reduced: true` to the envelope. The decision
+  is shared by App/SDK calls; REST admission applies only to explicit
+  reviewer requests.
 - **`--format json | json-schema:<f> | @<f> | <any text>`** — appends a
   per-turn output-shape hint to the prompt AND post-validates `final_text`.
   With `json` or `json-schema:`, the envelope is also post-processed:
@@ -942,7 +950,7 @@ worker-context-sized chunks instead of implementing inline — one file
 or logical change per delegation, with enough standalone context since
 the worker doesn't see the parent conversation.
 
-**Reviewer auto-pass:** when a `reviewer` model is configured and a `--role smart` run finishes cleanly, Rush runs one read-only reviewer pass in an isolated child session by default. The executor's answer remains `final_text`; the reviewer's conclusion is added in the `review` field and its parsed first line in `review_verdict`. The verdict is advisory and does not change the run's exit code. Runs that failed, were canceled, timed out, or queued are returned unchanged; an explicit `--role reviewer` invocation is never extended. Set `options.reviewer_session_mode` to `legacy` to restore in-session review. When the configured reviewer `max_tokens` exceeds the model's catalog maximum output, Rush clamps it to that maximum and prints one stderr warning at run start (`rush run: reviewer output limit reduced from <configured> to <limit> (the <provider>/<model> catalog maximum output)`). A failed reviewer turn keeps the executor's answer and exit code and sets `review_verdict: "error"` (not a verdict), `review_error` and a warning.
+**Reviewer auto-pass:** when a `reviewer` model is configured and a `--role smart` run finishes cleanly, Rush runs one read-only reviewer pass in an isolated child session by default. The executor's answer remains `final_text`; the reviewer's conclusion is added in the `review` field and its parsed first line in `review_verdict`. The verdict is advisory and does not change the run's exit code. Runs that failed, were canceled, timed out, or queued are returned unchanged; an explicit `--role reviewer` invocation is never extended. Set `options.reviewer_session_mode` to `legacy` to restore in-session review. When configured reviewer `max_tokens` exceeds its model catalog maximum, `rush run` refuses after app configuration but before session resolution or provider requests, with JSON `exit_reason="reviewer_output_limit"`. Explicitly accept reduction with `--reviewer-allow-reduced-output` or `options.reviewer_allow_reduced_output`; accepted CLI runs warn once and set `reviewer_output_reduced: true`. This reviewer output-limit check is also used by App/SDK calls; REST admission applies only to explicit reviewer requests. A failed reviewer turn keeps the executor's answer and exit code and sets `review_verdict: "error"` (not a verdict), `review_error` and a warning.
 
 A worker sub-agent can itself call `ask_question` and pause. That does
 **not** end the orchestrator's turn — it surfaces as a normal,

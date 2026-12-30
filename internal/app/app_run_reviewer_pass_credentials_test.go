@@ -75,6 +75,7 @@ func (s *countingStub) requestedModels() []string {
 	return append([]string(nil), s.models...)
 }
 
+// Breaking-change guard: a credentialed run never sends its transcript to the global reviewer.
 func TestExecuteRunReviewerPassSkippedForCredentialedRun(t *testing.T) {
 	isolationTmp := t.TempDir()
 	t.Setenv("XDG_DATA_HOME", isolationTmp)
@@ -117,7 +118,8 @@ func TestExecuteRunReviewerPassSkippedForCredentialedRun(t *testing.T) {
 	require.NoError(t, err)
 	store.SetSelectedModelRuntime(config.SelectedModelTypeSmart, config.SelectedModel{Provider: "global", Model: "smart-default"})
 	store.SetSelectedModelRuntime(config.SelectedModelTypeFast, config.SelectedModel{Provider: "global", Model: "fast-default"})
-	store.SetSelectedModelRuntime(config.SelectedModelTypeReviewer, config.SelectedModel{Provider: "global", Model: credGlobalModel})
+	// Even an over-cap global reviewer must not reject or receive this tenant run.
+	store.SetSelectedModelRuntime(config.SelectedModelTypeReviewer, config.SelectedModel{Provider: "global", Model: credGlobalModel, MaxTokens: 2000})
 	store.SetupAgents()
 
 	conn, err := db.Connect(context.Background(), dataDir)
