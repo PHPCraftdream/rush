@@ -54,6 +54,7 @@ func centralPruneFixture(t *testing.T, parent, dataRoot, name string, metadata [
 func runPruneTestCommand(t *testing.T, out io.Writer, args ...string) error {
 	t.Helper()
 	cmd := NewProjectsCmd()
+	cmd.SilenceUsage = true // as the root command does
 	cmd.SetOut(out)
 	cmd.SetErr(io.Discard)
 	cmd.SetArgs(args)
