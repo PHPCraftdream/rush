@@ -99,9 +99,10 @@ POLLING CONTRACT
   Conditional requests send the previous ETag as If-None-Match; a
   304 Not Modified reuses the cached state and is not charged to the rate
   limit. Extra requests are made only when needed: overflow pages if more
-  than 100 check runs exist, one job-detail plus one annotation read per
-  distinct cancelled check run after terminal (cached per check run), and
-  one "gh run rerun" per detected not-acquired run under
+  than 100 check runs exist; once every check run is completed, one
+  job-detail and one annotation read per cancelled check run, and one
+  annotation read per annotated check run of the same workflow run; one
+  "gh run rerun" per detected not-acquired run under
   --rerun-unacquired (a rerun resets the poll timer), and one read of the
   head's workflow runs whenever every check run is completed. An API or
   transport error aborts with exit code 1 on the first poll; later it is a
@@ -121,18 +122,22 @@ OUTCOMES AND RESULT
                 a failing check listed with --allow-fail <name>
                 (repeatable, exact name); it is reported, never hidden,
                 but does not fail the result.
-  not_acquired  a cancelled check run no runner ever picked up (the job
-                has no runner and no started step, or the annotation text
-                says the job was not acquired by Runner). It is never a
-                code failure, and never a pass either: its tests did not
-                run, so the result is not_acquired unless --allow-fail
-                names the check.
+  not_acquired  a cancelled check run for which GitHub itself says "The job was
+                not acquired by Runner ...". It is never a code failure, and
+                never a pass either: its tests did not run, so the result is
+                not_acquired unless --allow-fail names the check.
+  cancelled     a cancelled check run of a run that a person cancelled ("The
+                run was canceled by @login." on any job of that run); fails
+                the result like failed.
+  unknown       a cancelled check run without either text, or with annotations
+                that could not be read; fails the result like failed.
   pending       check run not yet completed (only in the timeout result).
 
-  --rerun-unacquired N reruns runs containing not-acquired jobs with
+  --rerun-unacquired N reruns runs containing not_acquired jobs with
   "gh run rerun <run-id> --failed" (plus --repo if given) at most N times
-  in total (default 0 = never). Every rerun is reported on stderr and the
-  wait continues afterwards.
+  in total (default 0 = never). A run with a cancelled or unknown job is
+  never rerun; stderr says why, once per run. Every rerun is reported on
+  stderr and the wait continues afterwards.
 
   Result values: pass, fail, not_acquired, timeout. A failure outranks
   not_acquired.
@@ -174,7 +179,7 @@ EXIT CODES
 	cmd.Flags().StringArrayVar(&opts.allowFail, "allow-fail", nil,
 		"Check-run name whose failure is reported as allowed_failure instead of failing the result (repeatable, exact match)")
 	cmd.Flags().IntVar(&opts.rerunUnacquired, "rerun-unacquired", 0,
-		"Once checks are terminal, rerun runs containing not-acquired cancelled jobs with `gh run rerun <id> --failed`, at most this many times in total (0 = never rerun)")
+		"Once checks are terminal, rerun runs whose jobs no runner took with `gh run rerun <id> --failed`, at most this many times in total; a run that a person cancelled, or that was cancelled for an unknown reason, is never rerun (0 = never rerun)")
 	cmd.Flags().StringVar(&opts.repo, "repo", "",
 		"Repository as owner/name (default: the current repository resolved by gh)")
 	cmd.Flags().BoolVar(&opts.jsonOut, "json", false,
@@ -366,6 +371,7 @@ func runWait(ctx context.Context, stdout, stderr io.Writer, opts waitOptions, rt
 		allowFail:      allowFail,
 		jobCache:       make(map[int64]jobClassification),
 		rerunAttempted: make(map[int64]bool),
+		skipReported:   make(map[string]bool),
 	}
 	head, err := w.resolveHead(ctx)
 	if err != nil {

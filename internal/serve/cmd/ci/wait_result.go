@@ -17,6 +17,8 @@ const (
 	outcomeFailed         = "failed"
 	outcomeAllowedFailure = "allowed_failure"
 	outcomeNotAcquired    = "not_acquired"
+	outcomeCancelled      = "cancelled"
+	outcomeUnknown        = "unknown"
 	outcomePending        = "pending"
 
 	exitCodeFail = 1
@@ -27,12 +29,13 @@ const (
 
 // resultCheck is one check run in the final result.
 type resultCheck struct {
-	Name       string `json:"name"`
-	Status     string `json:"status,omitempty"`
-	Conclusion string `json:"conclusion"`
-	Outcome    string `json:"outcome"`
-	URL        string `json:"url,omitempty"`
-	RunID      int64  `json:"run_id,omitempty"`
+	Name        string `json:"name"`
+	Status      string `json:"status,omitempty"`
+	Conclusion  string `json:"conclusion"`
+	Outcome     string `json:"outcome"`
+	URL         string `json:"url,omitempty"`
+	RunID       int64  `json:"run_id,omitempty"`
+	CancelledBy string `json:"cancelled_by,omitempty"`
 }
 
 // rerunRecord reports one gh run rerun attempt.
@@ -68,6 +71,14 @@ func (e *waitExitError) Error() string { return e.msg }
 
 func (e *waitExitError) ExitCode() int { return e.code }
 
+// resultURL returns the link with a leading space, or "".
+func resultURL(url string) string {
+	if url == "" {
+		return ""
+	}
+	return " " + url
+}
+
 // writeResult prints the final result as JSON or stable human lines.
 func writeResult(w io.Writer, r waitResult, asJSON bool) error {
 	if asJSON {
@@ -95,7 +106,7 @@ func writeResult(w io.Writer, r waitResult, asJSON bool) error {
 		switch c.Outcome {
 		case outcomeOK:
 			ok++
-		case outcomeFailed:
+		case outcomeFailed, outcomeCancelled, outcomeUnknown:
 			failed++
 		case outcomeAllowedFailure:
 			allowed++
@@ -111,10 +122,13 @@ func writeResult(w io.Writer, r waitResult, asJSON bool) error {
 	if len(r.Failed) > 0 {
 		line("failed:")
 		for _, c := range r.Failed {
-			if c.URL != "" {
-				line("  - %s (%s) %s", c.Name, c.Conclusion, c.URL)
-			} else {
-				line("  - %s (%s)", c.Name, c.Conclusion)
+			switch {
+			case c.CancelledBy != "":
+				line("  - %s (cancelled by %s)%s", c.Name, c.CancelledBy, resultURL(c.URL))
+			case c.Outcome == outcomeUnknown:
+				line("  - %s (cancelled, reason unknown)%s", c.Name, resultURL(c.URL))
+			default:
+				line("  - %s (%s)%s", c.Name, c.Conclusion, resultURL(c.URL))
 			}
 		}
 	}
