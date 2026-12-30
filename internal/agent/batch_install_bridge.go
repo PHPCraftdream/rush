@@ -376,11 +376,11 @@ func (a *sessionAgent) dataDirCfg() string                       { return a.data
 func (a *sessionAgent) lockOptionsCfg() []sessionlock.LockOption { return a.lockOptions }
 
 func (a *sessionAgent) Summarize(ctx context.Context, sessionID string, snapshot *SummarizeSnapshot) error {
-	return a.summarizeRequested(a, a, ctx, sessionID, snapshot)
+	return a.summarizeRequested(a, a, a.heartbeatOwner.Bind(ctx), sessionID, snapshot)
 }
 
 func (a *sessionAgent) SummarizeNow(ctx context.Context, sessionID string, snapshot *SummarizeSnapshot) error {
-	return a.summarizeNow(a, a, ctx, sessionID, snapshot)
+	return a.summarizeNow(a, a, a.heartbeatOwner.Bind(ctx), sessionID, snapshot)
 }
 
 func (a *sessionAgent) summarize(ctx context.Context, sessionID string, snapshot *SummarizeSnapshot, queueWhenBusy bool) error {

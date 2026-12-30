@@ -13,15 +13,19 @@ package sdk_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	internalmcp "github.com/PHPCraftdream/rush/internal/agent/tools/mcp"
+	"github.com/PHPCraftdream/rush/internal/session/heartbeat"
 	"github.com/PHPCraftdream/rush/sdk"
 	modelmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/require"
@@ -233,4 +237,336 @@ func TestTwoApplicationClientsBatchQuestionIsolation(t *testing.T) {
 		RootID: a.RootID, NodeID: a.NodeID, Token: a.Token, Sequence: a.Sequence, RouteRevision: a.RouteRevision,
 	}, "DIFFERENT")
 	require.ErrorIs(t, err, sdk.ErrBatchQuestionConflict)
+}
+
+// Regression coverage for heartbeat ownership through the public SDK Open/Run/Close path.
+type heartbeatSnapshot struct {
+	Workspace string            `json:"workspace"`
+	Session   string            `json:"session"`
+	State     string            `json:"state"`
+	Slots     map[string]string `json:"slots_at_start"`
+}
+
+func heartbeatSnapshots(t *testing.T, dir string) map[string]heartbeatSnapshot {
+	t.Helper()
+	heartbeat.FlushForTest()
+	files, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	out := make(map[string]heartbeatSnapshot, len(files))
+	for _, file := range files {
+		if file.IsDir() || filepath.Ext(file.Name()) != ".json" {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir, file.Name()))
+		require.NoError(t, err)
+		var snapshot heartbeatSnapshot
+		require.NoError(t, json.Unmarshal(data, &snapshot))
+		out[snapshot.Session] = snapshot
+	}
+	return out
+}
+
+func writeHeartbeatProbeConfig(t *testing.T, workDir, baseURL, model string) {
+	t.Helper()
+	config := fmt.Sprintf(`{
+  "disable_default_providers": true,
+  "providers": {"probe": {
+    "id": "probe", "name": "probe", "type": "openai-compat",
+    "base_url": %q, "api_key": "probe", "discover_models": false,
+    "models": [
+      {"id": "probe-a", "name": "probe-a", "context_window": 200000, "default_max_tokens": 1000},
+      {"id": "probe-b", "name": "probe-b", "context_window": 200000, "default_max_tokens": 1000}
+    ]
+  }},
+  "models": {
+    "smart": {"provider": "probe", "model": %q},
+    "fast": {"provider": "probe", "model": %q}
+  }
+}`, baseURL, model, model)
+	require.NoError(t, os.WriteFile(filepath.Join(workDir, "rush.json"), []byte(config), 0o600))
+}
+
+func gatedHeartbeatProvider(t *testing.T, started, release chan struct{}) *httptest.Server {
+	t.Helper()
+	var once sync.Once
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		once.Do(func() { close(started) })
+		<-release
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		fmt.Fprint(w, `data: {"id":"heartbeat","object":"chat.completion.chunk","created":1,"model":"probe","choices":[{"index":0,"delta":{"role":"assistant","content":"HEARTBEAT_OK"},"finish_reason":null}]}`+"\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+		fmt.Fprint(w, `data: {"id":"heartbeat","object":"chat.completion.chunk","created":1,"model":"probe","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":17,"completion_tokens":5,"total_tokens":22}}`+"\n\ndata: [DONE]\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+type heartbeatRun struct {
+	result *sdk.RunResult
+	err    error
+}
+
+func runHeartbeatClient(client *sdk.Client, sessionID string) <-chan heartbeatRun {
+	done := make(chan heartbeatRun, 1)
+	go func() {
+		result, err := client.Run(context.Background(), sdk.RunRequest{
+			Prompt:            "reply with the marker",
+			Mode:              sdk.RunModeJSON,
+			ContinueSessionID: sessionID,
+			Stdout:            io.Discard,
+			HideSpinner:       true,
+		})
+		done <- heartbeatRun{result: result, err: err}
+	}()
+	return done
+}
+
+// Regression: app.OwnHeartbeat(false) instead of ephemeral true would publish this library session snapshot.
+func TestSDKHeartbeatEphemeralLibraryDoesNotPublishBesideApplicationClient(t *testing.T) {
+	isolateGlobalConfigForWorkdirTest(t)
+	heartbeatDir := t.TempDir()
+	t.Setenv("RUSH_HEARTBEAT_DIR", heartbeatDir)
+
+	started, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+	libraryProvider := gatedHeartbeatProvider(t, started, release)
+	library, err := sdk.Open(context.Background(), sdk.Options{
+		Mode:          sdk.ModeLibrary,
+		LibraryConfig: libraryConfigFor(libraryProvider.URL, "sk-library-secret"),
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = library.Close() })
+
+	startedApp, releaseApp := make(chan struct{}), make(chan struct{})
+	var releaseAppOnce sync.Once
+	unblockApp := func() { releaseAppOnce.Do(func() { close(releaseApp) }) }
+	defer unblockApp()
+	provider := gatedHeartbeatProvider(t, startedApp, releaseApp)
+	workDir := t.TempDir()
+	dataDir := filepath.Join(workDir, ".rush")
+	writeHeartbeatProbeConfig(t, workDir, provider.URL, "probe-a")
+	seedTenantSession(t, workDir, "heartbeat-normal-sibling")
+	application, err := sdk.Open(context.Background(), sdk.Options{WorkingDir: workDir, DataDir: dataDir})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = application.Close() })
+
+	const librarySession = "heartbeat-ephemeral-library"
+	libraryRun := runHeartbeatClient(library, librarySession)
+	select {
+	case <-started:
+	case <-time.After(30 * time.Second):
+		t.Fatal("ephemeral library run did not reach the HTTP fixture")
+	}
+	appRun := runHeartbeatClient(application, "heartbeat-normal-sibling")
+	select {
+	case <-startedApp:
+	case <-time.After(30 * time.Second):
+		t.Fatal("application run did not reach the HTTP fixture")
+	}
+
+	rows := heartbeatSnapshots(t, heartbeatDir)
+	require.NotContains(t, rows, librarySession, "ephemeral library runs must not write snapshots")
+	require.Equal(t, "running", rows["heartbeat-normal-sibling"].State)
+
+	unblock()
+	select {
+	case done := <-libraryRun:
+		require.NoError(t, done.err)
+		require.Equal(t, "HEARTBEAT_OK", done.result.FinalText)
+	case <-time.After(30 * time.Second):
+		t.Fatal("library run did not finish after releasing the HTTP fixture")
+	}
+	unblockApp()
+	select {
+	case done := <-appRun:
+		require.NoError(t, done.err)
+		require.Equal(t, "HEARTBEAT_OK", done.result.FinalText)
+	case <-time.After(30 * time.Second):
+		t.Fatal("application run did not finish after releasing the HTTP fixture")
+	}
+	rows = heartbeatSnapshots(t, heartbeatDir)
+	require.NotContains(t, rows, librarySession)
+	require.Equal(t, "running", rows["heartbeat-normal-sibling"].State)
+
+	require.False(t, library.Close().Forced)
+	rows = heartbeatSnapshots(t, heartbeatDir)
+	require.NotContains(t, rows, librarySession, "ephemeral heartbeat row must remain absent after library Close")
+	require.Equal(t, "running", rows["heartbeat-normal-sibling"].State, "closing ephemeral library client must not stop its normal sibling")
+	require.False(t, application.Close().Forced)
+	require.Equal(t, "stopped", heartbeatSnapshots(t, heartbeatDir)["heartbeat-normal-sibling"].State)
+}
+
+// Regression: removing shutdownOwner's ownerID filter must not stop the other live SDK owner's row.
+func TestSDKHeartbeatApplicationOwnersShutdownIndependently(t *testing.T) {
+	for _, firstClose := range []string{"a", "b"} {
+		t.Run("close-"+firstClose+"-first", func(t *testing.T) {
+			isolateGlobalConfigForWorkdirTest(t)
+			heartbeatDir := t.TempDir()
+			t.Setenv("RUSH_HEARTBEAT_DIR", heartbeatDir)
+
+			startedA, releaseA := make(chan struct{}), make(chan struct{})
+			startedB, releaseB := make(chan struct{}), make(chan struct{})
+			var releaseAOnce, releaseBOnce sync.Once
+			unblockA := func() { releaseAOnce.Do(func() { close(releaseA) }) }
+			unblockB := func() { releaseBOnce.Do(func() { close(releaseB) }) }
+			defer unblockA()
+			defer unblockB()
+			providerA := gatedHeartbeatProvider(t, startedA, releaseA)
+			providerB := gatedHeartbeatProvider(t, startedB, releaseB)
+			workA, workB := t.TempDir(), t.TempDir()
+			writeHeartbeatProbeConfig(t, workA, providerA.URL, "probe-a")
+			writeHeartbeatProbeConfig(t, workB, providerB.URL, "probe-b")
+			const sessionA, sessionB = "heartbeat-owner-a", "heartbeat-owner-b"
+			seedTenantSession(t, workA, sessionA)
+			seedTenantSession(t, workB, sessionB)
+			clientA, err := sdk.Open(context.Background(), sdk.Options{WorkingDir: workA, DataDir: filepath.Join(workA, ".rush")})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = clientA.Close() })
+
+			runA := runHeartbeatClient(clientA, sessionA)
+			select {
+			case <-startedA:
+			case <-time.After(30 * time.Second):
+				t.Fatal("client A run did not reach the HTTP fixture")
+			}
+			rows := heartbeatSnapshots(t, heartbeatDir)
+			require.Equal(t, "running", rows[sessionA].State)
+			require.Equal(t, workA, rows[sessionA].Workspace)
+			require.Equal(t, "probe/probe-a", rows[sessionA].Slots["smart"])
+
+			// Opening client B now exercises App.Init after A already published its row.
+			clientB, err := sdk.Open(context.Background(), sdk.Options{WorkingDir: workB, DataDir: filepath.Join(workB, ".rush")})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = clientB.Close() })
+			runB := runHeartbeatClient(clientB, sessionB)
+			select {
+			case <-startedB:
+			case <-time.After(30 * time.Second):
+				t.Fatal("client B run did not reach the HTTP fixture")
+			}
+			rows = heartbeatSnapshots(t, heartbeatDir)
+			require.Equal(t, "running", rows[sessionA].State)
+			require.Equal(t, "running", rows[sessionB].State)
+			require.Equal(t, workA, rows[sessionA].Workspace)
+			require.Equal(t, workB, rows[sessionB].Workspace)
+			require.Equal(t, "probe/probe-a", rows[sessionA].Slots["smart"])
+			require.Equal(t, "probe/probe-b", rows[sessionB].Slots["smart"])
+
+			unblockA()
+			unblockB()
+			for _, done := range []<-chan heartbeatRun{runA, runB} {
+				select {
+				case outcome := <-done:
+					require.NoError(t, outcome.err)
+					require.Equal(t, "HEARTBEAT_OK", outcome.result.FinalText)
+				case <-time.After(30 * time.Second):
+					t.Fatal("SDK run did not finish after releasing its HTTP fixture")
+				}
+			}
+			rows = heartbeatSnapshots(t, heartbeatDir)
+			require.Equal(t, "running", rows[sessionA].State)
+			require.Equal(t, "running", rows[sessionB].State)
+
+			first, second := clientA, clientB
+			firstSession, secondSession := sessionA, sessionB
+			if firstClose == "b" {
+				first, second = clientB, clientA
+				firstSession, secondSession = sessionB, sessionA
+			}
+			require.False(t, first.Close().Forced)
+			rows = heartbeatSnapshots(t, heartbeatDir)
+			require.Equal(t, "stopped", rows[firstSession].State)
+			require.Equal(t, "running", rows[secondSession].State, "closing one SDK owner must leave its sibling running")
+			require.Equal(t, workA, rows[sessionA].Workspace)
+			require.Equal(t, workB, rows[sessionB].Workspace)
+			require.Equal(t, "probe/probe-a", rows[sessionA].Slots["smart"])
+			require.Equal(t, "probe/probe-b", rows[sessionB].Slots["smart"])
+			require.False(t, second.Close().Forced)
+			rows = heartbeatSnapshots(t, heartbeatDir)
+			require.Equal(t, "stopped", rows[sessionA].State)
+			require.Equal(t, "stopped", rows[sessionB].State)
+			require.Equal(t, workA, rows[sessionA].Workspace)
+			require.Equal(t, workB, rows[sessionB].Workspace)
+			require.Equal(t, "probe/probe-a", rows[sessionA].Slots["smart"])
+			require.Equal(t, "probe/probe-b", rows[sessionB].Slots["smart"])
+		})
+	}
+}
+
+// Regression: drop HeartbeatOwner in BuildSessionAgent. The sub-agent and the turn that wakes the
+// parent run on detached contexts: their rows then have no folder and stay running after Close.
+func TestSDKHeartbeatDelegatedCallBelongsToItsClient(t *testing.T) {
+	isolateGlobalConfigForWorkdirTest(t)
+	heartbeatDir := t.TempDir()
+	t.Setenv("RUSH_HEARTBEAT_DIR", heartbeatDir)
+
+	childSeen, parentAnswered, parentWoken := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var parentCalls atomic.Int32
+	var child sync.Once
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		names := r14ToolNamesFromBody(body)
+		if containsName(names, "agent") {
+			switch parentCalls.Add(1) {
+			case 1:
+				sseChunks(t, w, []map[string]any{
+					toolCallChunkNamed("probe-a", "call_delegate", "agent", map[string]any{"prompt": "reply with the marker"}),
+					finishChunk("probe-a", "tool_calls"),
+				})
+				return
+			case 2:
+				defer close(parentAnswered)
+			case 3:
+				defer close(parentWoken)
+			}
+		} else if len(names) > 0 {
+			child.Do(func() { close(childSeen) })
+			// The sub-agent ends after the parent's turn, so its result wakes the parent.
+			select {
+			case <-parentAnswered:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		sseChunks(t, w, []map[string]any{textChunk("probe-a", "HEARTBEAT_OK"), finishChunk("probe-a", "stop")})
+	}))
+	t.Cleanup(server.Close)
+
+	workDir := t.TempDir()
+	writeHeartbeatProbeConfig(t, workDir, server.URL, "probe-a")
+	const sessionID = "heartbeat-delegating"
+	seedTenantSession(t, workDir, sessionID)
+	client, err := sdk.Open(context.Background(), sdk.Options{WorkingDir: workDir, DataDir: filepath.Join(workDir, ".rush")})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+
+	select {
+	case done := <-runHeartbeatClient(client, sessionID):
+		require.NoError(t, done.err)
+	case <-time.After(2 * time.Minute):
+		t.Fatal("delegating run did not finish")
+	}
+	for name, seen := range map[string]chan struct{}{"sub-agent": childSeen, "woken parent": parentWoken} {
+		select {
+		case <-seen:
+		case <-time.After(time.Minute):
+			t.Fatalf("the %s never called the provider", name)
+		}
+	}
+	require.False(t, client.Close().Forced)
+	rows := heartbeatSnapshots(t, heartbeatDir)
+	require.Contains(t, rows, sessionID)
+	for session, row := range rows {
+		require.Equal(t, workDir, row.Workspace, "row %s", session)
+		require.Equal(t, "stopped", row.State, "row %s", session)
+	}
 }

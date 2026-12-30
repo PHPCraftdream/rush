@@ -239,11 +239,17 @@ func ownTempName(n string) bool {
 }
 
 // EndSession marks a root stopped, flushes it, then drops the in-memory row.
-func EndSession(rootSessionID string) {
+func EndSession(rootSessionID string) { endSession("", rootSessionID) }
+
+func endSession(ownerID, rootSessionID string) {
 	id := rootID(Context{RootSessionID: rootSessionID})
+	key := id
+	if ownerID != "" {
+		key = ownerID + "\x00" + id
+	}
 	registry.Lock()
-	r := registry.rows[id]
-	if r == nil {
+	r := registry.rows[key]
+	if r == nil || r.ownerID != ownerID {
 		registry.Unlock()
 		return
 	}
@@ -264,8 +270,8 @@ func EndSession(rootSessionID string) {
 	case <-time.After(time.Second):
 	}
 	registry.Lock()
-	if registry.rows[id] == r {
-		delete(registry.rows, id)
+	if registry.rows[key] == r {
+		delete(registry.rows, key)
 	}
 	registry.Unlock()
 }
@@ -430,6 +436,9 @@ func flush(force bool) {
 		registry.Lock()
 		if current := registry.rows[r.identity]; current != nil && current.generation == r.generation {
 			current.dirty = false
+			if current.owner != nil && current.owner.closed.Load() && current.State == "stopped" {
+				delete(registry.rows, r.identity)
+			}
 		}
 		registry.Unlock()
 	}
@@ -437,14 +446,29 @@ func flush(force bool) {
 
 const snapshotBudget = 16 * 1024
 
+// Bind puts ctx under o; a nil owner leaves ctx as it is.
+func (o *Owner) Bind(ctx context.Context) context.Context {
+	if o == nil {
+		return ctx
+	}
+	return WithOwner(ctx, o)
+}
+
 // Shutdown marks rows stopped and publishes final state within timeout.
 // Every caller runs its own bounded wait; flush is serialised by flushMu.
 func Shutdown(timeout time.Duration) {
+	shutdownOwner("", timeout)
+}
+
+func shutdownOwner(ownerID string, timeout time.Duration) {
 	if timeout < 0 {
 		timeout = 0
 	}
 	registry.Lock()
 	for _, r := range registry.rows {
+		if r.ownerID != ownerID {
+			continue
+		}
 		r.State = "stopped"
 		r.dirty = true
 		r.generation++

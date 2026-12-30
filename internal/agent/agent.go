@@ -34,6 +34,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/csync"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
+	"github.com/PHPCraftdream/rush/internal/session/heartbeat"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	runq "github.com/PHPCraftdream/rush/internal/session/run/sessionrun"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
@@ -242,8 +243,9 @@ type sessionAgent struct {
 	// facts, reaction store and notice pull all route through it. The
 	// deleted workLedger's remaining retained state (hint counter, external
 	// driver mirror, supervision) lives on the coordinator too.
-	coord  agentcall.CoordinatorPort
-	config *config.ConfigStore
+	coord          agentcall.CoordinatorPort
+	config         *config.ConfigStore
+	heartbeatOwner *heartbeat.Owner
 
 	// wsHomeOverride is the WS-1 test seam (#1142 step C): when non-nil it
 	// replaces the ConfigStore's WorkspaceHome in processWorkspace, so a test
@@ -512,6 +514,7 @@ func NewSessionAgent(
 		disableAutoSummarize:       opts.DisableAutoSummarize,
 		tools:                      csync.NewSliceFrom(toolwrap.DecorateSessionTools(opts.Tools, opts.RestrictedRuns)),
 		coord:                      opts.Coord,
+		heartbeatOwner:             opts.HeartbeatOwner,
 		onSessionIdle:              opts.OnSessionIdle,
 		isYolo:                     opts.IsYolo,
 		notify:                     opts.Notify,

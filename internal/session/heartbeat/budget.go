@@ -154,14 +154,21 @@ func RecordFailure(ctx context.Context, provider, modelName string, err error) {
 		return
 	}
 	c := FromContext(ctx)
+	owner := OwnerFromContext(ctx)
+	if owner != nil && !owner.recordable() {
+		return
+	}
 	ensureProcessMeta()
 	registry.Lock()
 	defer registry.Unlock()
+	if owner != nil && !owner.recordable() {
+		return
+	}
 	ensureWorker()
-	k := keyFor(c)
+	k := ownerKey(owner, c)
 	r := registry.rows[k]
 	if r == nil {
-		r = fresh(c)
+		r = freshFor(c, owner)
 		registry.rows[k] = r
 	}
 	r.State = "running"

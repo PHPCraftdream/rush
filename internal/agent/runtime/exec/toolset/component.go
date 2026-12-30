@@ -589,9 +589,13 @@ func (p *Component) BuildPolicyTools(ctx context.Context, cfg *config.Config, ag
 		}
 	}
 
+	var lockWrapPatterns []string
+	if cfg != nil && cfg.Permissions != nil && cfg.Permissions.Run != nil {
+		lockWrapPatterns = append([]string(nil), cfg.Permissions.Run.LockWrap...)
+	}
 	bashWall, bashIdle := resolveBackgroundJobLimits(ctx, cfg)
 	bashTool := backgroundJobLimitsTool{
-		AgentTool: tools.NewBashTool(p.host.Permissions(), p.host.ConfigStore().WorkingDir(), attribution, modelID, onBgDone, backgroundManager),
+		AgentTool: tools.NewBashToolWithLockWrapPatterns(p.host.Permissions(), p.host.ConfigStore().WorkingDir(), attribution, modelID, onBgDone, lockWrapPatterns, backgroundManager),
 		cfg:       cfg, wall: bashWall, idle: bashIdle,
 	}
 	allTools = append(
@@ -617,7 +621,7 @@ func (p *Component) BuildPolicyTools(ctx context.Context, cfg *config.Config, ag
 		tools.NewGrepTool(p.host.ConfigStore().WorkingDir(), cfg.Tools.Grep, p.host.Permissions()),
 		tools.NewLsTool(p.host.Permissions(), p.host.ConfigStore().WorkingDir(), cfg.Tools.Ls),
 		tools.NewReadDelegationTranscriptTool(p.host.Sessions(), p.host.Messages()),
-		tools.NewRunCommandTool(p.host.Permissions(), p.host.ConfigStore().WorkingDir()),
+		tools.NewRunCommandToolWithLockWrapPatterns(p.host.Permissions(), p.host.ConfigStore().WorkingDir(), lockWrapPatterns),
 		tools.NewSourcegraphTool(fetchClient(30*time.Second)),
 		tools.NewTodosTool(p.host.Sessions()),
 		tools.NewViewTool(p.host.Permissions(), p.host.Filetracker(), p.host.Skills().Tracker, p.host.ConfigStore().WorkingDir(), skillsPaths...),

@@ -21,6 +21,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/session/heartbeat"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	runq "github.com/PHPCraftdream/rush/internal/session/run/sessionrun"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
@@ -37,6 +38,11 @@ import (
 // the event-broker subscription helpers, and the agent-notification
 // broker. Kept out of app.go so the type and constructor stand alone
 // there.
+
+// OwnHeartbeat opts the App into an isolated heartbeat owner.
+func OwnHeartbeat(disabled bool) Option {
+	return func(o *newOptions) { o.heartbeatDisabled = &disabled }
+}
 
 // Config returns the pure-data configuration.
 func (app *App) Config() *config.Config {
@@ -171,19 +177,13 @@ func (app *App) runEnv() RunEnv {
 	}
 }
 
-// ExecuteRun computes a single agent turn and returns the result envelope
-// without rendering it (see RunMode for the output shapes that shape the
-// streaming behaviour). Streaming output goes to req.Stdout, diagnostics to
-// req.Stderr; nil falls back to io.Discard. For RunModeJSON the caller is
-// responsible for encoding the returned *RunResult.
+// ExecuteRun computes one agent turn and returns its result envelope.
 func (app *App) ExecuteRun(ctx context.Context, req RunRequest) (result *RunResult, runErr error) {
+	ctx = heartbeat.WithOwner(ctx, app.heartbeatOwner)
 	return executeRun(app.runEnv(), ctx, req)
 }
 
-// RunNonInteractive runs a single agent turn and writes its result to
-// `output`. See RunMode for the available output shapes. It is a thin
-// wrapper over ExecuteRun: it supplies the process streams as defaults
-// and renders the JSON envelope for RunModeJSON.
+// RunNonInteractive runs one turn and renders its result when requested.
 func (app *App) RunNonInteractive(ctx context.Context, output io.Writer, prompt string, overrides RunOverrides, hideSpinner bool, mode RunMode, continueSessionID string, useLast bool) error {
 	_, err := runNonInteractiveWithAsyncResults(app.runEnv(), ctx, output, prompt, overrides, hideSpinner, mode, continueSessionID, useLast)
 	return err
@@ -195,12 +195,7 @@ func (app *App) RunNonInteractiveWithResult(ctx context.Context, output io.Write
 	return runNonInteractiveWithAsyncResults(app.runEnv(), ctx, output, prompt, overrides, hideSpinner, mode, continueSessionID, useLast)
 }
 
-// ProcessHome reports whether this process owns its own data directory
-// (WS-1, #1142 step C) -- the flag that decides whether legacy unbound (”)
-// rows are drivable here. It is app.New's copy of its store's
-// ConfigStore.WorkspaceHome (false only for a linked worktree on the shared data directory, SD-D #1143), NOT a derivation from the
-// workspace root: a git checkout has a non-empty root and is still a home
-// process today. A nil App (test literals) reads as home, the pre-WS-1 world.
+// ProcessHome reports whether this App owns its data directory.
 func (app *App) ProcessHome() bool {
 	if app == nil {
 		return true
@@ -208,8 +203,7 @@ func (app *App) ProcessHome() bool {
 	return app.home
 }
 
-// Permanent batch-CLI accessors: thin same-signature wrappers over the Sh5
-// batch free functions (chunk 4 of lane 0b-a).
+// Batch CLI accessors wrap the appbatch functions.
 func (app *App) BatchCLIStore() (*appbatch.BatchCLIStore, error) {
 	return appbatch.NewBatchCLIStore(app.batchCLIParams())
 }
