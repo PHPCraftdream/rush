@@ -109,6 +109,114 @@ func (q *Queries) CancelWebQueueInterruptIntent(ctx context.Context, arg CancelW
 	return result.RowsAffected()
 }
 
+const cancelWebQueueStoppedIntentRefs = `-- name: CancelWebQueueStoppedIntentRefs :execrows
+UPDATE web_queue_items
+SET state = 'canceled', execution_id = NULL, attempt_fence = NULL,
+    last_error = 'session_stopped', revision = revision + 1, updated_at = ?
+WHERE web_queue_items.session_id = ? AND web_queue_items.state = 'leased' AND web_queue_items.attempt_fence = 0
+  AND EXISTS (
+      SELECT 1 FROM web_queue_items intent
+      WHERE intent.session_id = web_queue_items.session_id
+        AND intent.id = web_queue_items.execution_id
+        AND intent.state = 'leased' AND intent.execution_id IS NULL
+        AND intent.attempt_fence IS NULL
+        AND (json_extract(intent.payload_json, '$.webQueueInject') IS NOT NULL
+          OR json_extract(intent.payload_json, '$.webQueueInterrupt') IS NOT NULL)
+  )
+`
+
+type CancelWebQueueStoppedIntentRefsParams struct {
+	UpdatedAt int64  `json:"updated_at"`
+	SessionID string `json:"session_id"`
+}
+
+// An unconsumed inject and an unconfirmed interrupt never ran; canceled, neither
+// can be confirmed or released to pending by a sender that settles it later.
+// Their held refs go first, while the intent still names them.
+func (q *Queries) CancelWebQueueStoppedIntentRefs(ctx context.Context, arg CancelWebQueueStoppedIntentRefsParams) (int64, error) {
+	result, err := q.exec(ctx, q.cancelWebQueueStoppedIntentRefsStmt, cancelWebQueueStoppedIntentRefs, arg.UpdatedAt, arg.SessionID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const cancelWebQueueStoppedIntents = `-- name: CancelWebQueueStoppedIntents :execrows
+UPDATE web_queue_items
+SET state = 'canceled', last_error = 'session_stopped',
+    revision = revision + 1, updated_at = ?
+WHERE web_queue_items.session_id = ? AND web_queue_items.state = 'leased'
+  AND web_queue_items.execution_id IS NULL AND web_queue_items.attempt_fence IS NULL
+  AND (json_extract(payload_json, '$.webQueueInject') IS NOT NULL
+    OR json_extract(payload_json, '$.webQueueInterrupt') IS NOT NULL)
+`
+
+type CancelWebQueueStoppedIntentsParams struct {
+	UpdatedAt int64  `json:"updated_at"`
+	SessionID string `json:"session_id"`
+}
+
+func (q *Queries) CancelWebQueueStoppedIntents(ctx context.Context, arg CancelWebQueueStoppedIntentsParams) (int64, error) {
+	result, err := q.exec(ctx, q.cancelWebQueueStoppedIntentsStmt, cancelWebQueueStoppedIntents, arg.UpdatedAt, arg.SessionID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const cancelWebQueueStoppedLeasedItems = `-- name: CancelWebQueueStoppedLeasedItems :execrows
+UPDATE web_queue_items
+SET state = 'canceled', last_error = 'session_stopped',
+    revision = revision + 1, updated_at = ?
+WHERE web_queue_items.session_id = ? AND web_queue_items.state = 'leased'
+  AND (web_queue_items.attempt_fence IS NULL OR web_queue_items.attempt_fence != 0)
+  AND json_extract(payload_json, '$.webQueueInterrupt') IS NULL
+  AND json_extract(payload_json, '$.webQueueInject') IS NULL
+  AND NOT (
+      execution_id IS NOT NULL AND attempt_fence IS NOT NULL
+      AND EXISTS (
+          SELECT 1 FROM session_run_queue r
+          WHERE r.session_id = web_queue_items.session_id
+            AND r.id = web_queue_items.execution_id
+      )
+  )
+`
+
+type CancelWebQueueStoppedLeasedItemsParams struct {
+	UpdatedAt int64  `json:"updated_at"`
+	SessionID string `json:"session_id"`
+}
+
+// Any other lease without a matching pump row never started.
+func (q *Queries) CancelWebQueueStoppedLeasedItems(ctx context.Context, arg CancelWebQueueStoppedLeasedItemsParams) (int64, error) {
+	result, err := q.exec(ctx, q.cancelWebQueueStoppedLeasedItemsStmt, cancelWebQueueStoppedLeasedItems, arg.UpdatedAt, arg.SessionID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const cancelWebQueueStoppedPendingItems = `-- name: CancelWebQueueStoppedPendingItems :execrows
+UPDATE web_queue_items
+SET state = 'canceled', last_error = 'session_stopped',
+    revision = revision + 1, updated_at = ?
+WHERE web_queue_items.session_id = ? AND web_queue_items.state = 'pending'
+`
+
+type CancelWebQueueStoppedPendingItemsParams struct {
+	UpdatedAt int64  `json:"updated_at"`
+	SessionID string `json:"session_id"`
+}
+
+// Pending work (including confirmed priority interrupts) never ran.
+func (q *Queries) CancelWebQueueStoppedPendingItems(ctx context.Context, arg CancelWebQueueStoppedPendingItemsParams) (int64, error) {
+	result, err := q.exec(ctx, q.cancelWebQueueStoppedPendingItemsStmt, cancelWebQueueStoppedPendingItems, arg.UpdatedAt, arg.SessionID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const checkWebQueueSession = `-- name: CheckWebQueueSession :one
 SELECT 1 FROM sessions
 WHERE id = ?
@@ -1049,6 +1157,34 @@ func (q *Queries) ListWebQueueStateCounts(ctx context.Context, sessionID string)
 	return items, nil
 }
 
+const markWebQueueStoppedExecutions = `-- name: MarkWebQueueStoppedExecutions :execrows
+UPDATE web_queue_items
+SET state = 'executing',
+    revision = revision + 1, updated_at = ?
+WHERE web_queue_items.session_id = ? AND web_queue_items.state = 'leased'
+  AND web_queue_items.execution_id IS NOT NULL AND web_queue_items.attempt_fence IS NOT NULL AND web_queue_items.attempt_fence != 0
+  AND EXISTS (
+      SELECT 1 FROM session_run_queue r
+      WHERE r.session_id = web_queue_items.session_id
+        AND r.id = web_queue_items.execution_id
+  )
+`
+
+type MarkWebQueueStoppedExecutionsParams struct {
+	UpdatedAt int64  `json:"updated_at"`
+	SessionID string `json:"session_id"`
+}
+
+// The pump row will be deleted with the other stop signals; preserve any
+// ordinary lease identity as the possibly-started marker.
+func (q *Queries) MarkWebQueueStoppedExecutions(ctx context.Context, arg MarkWebQueueStoppedExecutionsParams) (int64, error) {
+	result, err := q.exec(ctx, q.markWebQueueStoppedExecutionsStmt, markWebQueueStoppedExecutions, arg.UpdatedAt, arg.SessionID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const nextWebQueueItemSeq = `-- name: NextWebQueueItemSeq :one
 SELECT CAST(COALESCE(MAX(seq), 0) + 1 AS INTEGER)
 FROM web_queue_items
@@ -1184,6 +1320,31 @@ func (q *Queries) SetWebQueueOpsOutcomeForItem(ctx context.Context, arg SetWebQu
 		arg.SessionID,
 		arg.ItemID,
 	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const setWebQueueStoppedReceipts = `-- name: SetWebQueueStoppedReceipts :execrows
+UPDATE web_queue_ops
+SET outcome = 'canceled', settled_at = ?
+WHERE web_queue_ops.session_id = ? AND web_queue_ops.outcome = 'accepted'
+  AND EXISTS (
+      SELECT 1 FROM web_queue_items i
+      WHERE i.session_id = web_queue_ops.session_id
+        AND i.id = web_queue_ops.item_id
+        AND i.state = 'canceled' AND i.last_error = 'session_stopped'
+  )
+`
+
+type SetWebQueueStoppedReceiptsParams struct {
+	SettledAt int64  `json:"settled_at"`
+	SessionID string `json:"session_id"`
+}
+
+func (q *Queries) SetWebQueueStoppedReceipts(ctx context.Context, arg SetWebQueueStoppedReceiptsParams) (int64, error) {
+	result, err := q.exec(ctx, q.setWebQueueStoppedReceiptsStmt, setWebQueueStoppedReceipts, arg.SettledAt, arg.SessionID)
 	if err != nil {
 		return 0, err
 	}

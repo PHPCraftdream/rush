@@ -7,24 +7,26 @@ package sesslive
 // session the operator had just stopped. These tests pin the purge wiring in
 // the three stop commands (kill, reset --force, cancel).
 //
-// Revert-check: dropping the purgeQueuedWorkAfterStop call from
-// sessionsKillCmdRun reddens nothing here (kill needs a real live holder to
-// reach it), but dropping it from sessionsResetCmd's RunE reddens
-// TestSessionsReset_ForcePurgesQueuedWork, and from sessionsCancelCmd reddens
-// TestSessionsCancel_PurgesQueuedWork. The helper itself is covered directly
+// Revert-check: dropping the purgeQueuedWorkAfterStop call from any stop
+// command leaves its legacy queued work behind; the helper is covered directly
 // by TestPurgeQueuedWorkAfterStop_RemovesQueuedWork.
 
 import (
 	"context"
+	"database/sql"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/app/queuewire"
+	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
 	sessclean "github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/cleanup"
 
 	"github.com/PHPCraftdream/rush/internal/app"
+	"github.com/PHPCraftdream/rush/internal/session/run/queueplan"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -49,6 +51,10 @@ func stopPurgeCmdContext(t *testing.T, cmd *cobra.Command) {
 // isolateConfigEnvForTests mandates) with a configured --data-dir, so the
 // command under test resolves the very directory the seed app wrote to.
 func stopPurgeEnv(t *testing.T) (a *app.App, dataDir string, cmd *cobra.Command) {
+	return stopPurgeEnvLayout(t, "")
+}
+
+func stopPurgeEnvLayout(t *testing.T, layout string) (a *app.App, dataDir string, cmd *cobra.Command) {
 	t.Helper()
 	tmp := cmdtest.IsolateConfigEnvForTests(t)
 
@@ -59,6 +65,15 @@ func stopPurgeEnv(t *testing.T) (a *app.App, dataDir string, cmd *cobra.Command)
 	orig, err := os.Getwd()
 	require.NoError(t, err)
 	require.NoError(t, os.Chdir(workDir))
+	setup := cmdkit.SetupApp
+	if layout != "" {
+		// A configured agent: only then does an ordinary start run the queue pump.
+		seed := `{"options":{"store":{"layout":"` + layout + `"}},"providers":{"local":{"name":"Local","type":"openai-compat",` +
+			`"base_url":"http://127.0.0.1:1","api_key":"k","discover_models":false,"models":[{"id":"m","name":"M"}]}},` +
+			`"models":{"smart":{"provider":"local","model":"m"},"fast":{"provider":"local","model":"m"}}}`
+		require.NoError(t, os.WriteFile(config.GlobalConfigData(), []byte(seed), 0o600))
+		setup = cmdkit.SetupAppForStop
+	}
 
 	cmd = NewSessionsCancelCmd()
 
@@ -69,10 +84,19 @@ func stopPurgeEnv(t *testing.T) (a *app.App, dataDir string, cmd *cobra.Command)
 	ensureResetRootFlags(cmd, dataDir)
 	stopPurgeCmdContext(t, cmd)
 
-	built, err := cmdkit.SetupApp(cmd)
+	built, err := setup(cmd)
 	require.NoError(t, err)
+	if layout != "" {
+		require.True(t, built.Config().IsConfigured())
+		require.Nil(t, built.RunQueuePump)
+	}
 	require.Equal(t, dataDir, built.Config().Options.DataDirectory,
 		"test setup assumption: the command must resolve the configured data dir")
+	wantLayout := layout
+	if wantLayout == "" {
+		wantLayout = "per_tree"
+	}
+	require.Equal(t, wantLayout, built.Config().Options.Store.EffectiveLayout())
 
 	t.Cleanup(func() {
 		builtDataDir := built.Config().Options.DataDirectory
@@ -217,4 +241,107 @@ func TestSessionsCancel_PurgesQueuedWork(t *testing.T) {
 	cancelled, err := verify.Sessions.IsCancelRequested(ctx, sess.ID)
 	require.NoError(t, err)
 	require.True(t, cancelled, "cancel must still set the cancel flag it is documented to set")
+}
+
+// Opening reset or cancel with SetupApp lets its pump start the request first; deleting any stop
+// path's purgeQueuedWorkAfterStop call leaves this web item pending for owner promotion.
+func TestSessionsStopPurgesWebQueueBeforeOwnerScan(t *testing.T) {
+	for _, layout := range []string{"single", "per_tree"} {
+		for _, stopPath := range []string{"kill", "reset-force", "cancel"} {
+			t.Run(layout+"/"+stopPath, func(t *testing.T) {
+				a, dataDir, cancelCmd := stopPurgeEnvLayout(t, layout)
+				ctx := context.Background()
+				stopped, err := a.Sessions.CreateWithID(ctx, "stopped-"+stopPath, "stopped web queue")
+				require.NoError(t, err)
+				neighbor, err := a.Sessions.CreateWithID(ctx, "neighbor-"+stopPath, "neighbor web queue")
+				require.NoError(t, err)
+
+				webStore := queueplan.NewStore(queueplan.DefaultQuota())
+				admit := func(sessionID, opID, content string) {
+					t.Helper()
+					err := a.QueueWithWork(ctx, sessionID, func() error {
+						writer, release, err := a.BatchOwnerDB(ctx, sessionID, false)
+						if err != nil {
+							return err
+						}
+						defer release()
+						_, err = webStore.Admit(ctx, writer, queueplan.Admit{SessionID: sessionID, ClientOpID: opID, Content: content})
+						return err
+					})
+					require.NoError(t, err)
+				}
+				admit(stopped.ID, "stop-op", "stop this")
+				admit(neighbor.ID, "neighbor-op", "neighbor work")
+
+				var stopCmd *cobra.Command
+				if stopPath == "kill" {
+					// A current live holder lets kill prove death and reach its purge callback.
+					holder := spawnKillTestLockHolder(t, dataDir, stopped.ID, true)
+					t.Cleanup(func() { holder.stop(t) })
+				}
+				switch stopPath {
+				case "kill":
+					stopCmd = newResetTestKillCmd(t, dataDir, "")
+				case "reset-force":
+					stopCmd = NewSessionsResetCmd()
+					require.NoError(t, stopCmd.Flags().Set("force", "true"))
+					ensureResetRootFlags(stopCmd, dataDir)
+					stopPurgeCmdContext(t, stopCmd)
+				case "cancel":
+					stopCmd = cancelCmd
+				}
+				a.Shutdown()
+				stderr := cmdtest.CaptureStderr(t, func() {
+					require.NoError(t, stopCmd.RunE(stopCmd, []string{stopped.ID}))
+				})
+				compactStderr := strings.Join(strings.Fields(stderr), " ")
+				require.Contains(t, compactStderr, "purged queued work")
+				require.Contains(t, compactStderr, "web_queue_items=1 (canceled)")
+
+				stopPurgeCmdContext(t, stopCmd)
+				lite, err := cmdkit.SetupAppLite(stopCmd)
+				require.NoError(t, err)
+				t.Cleanup(lite.Shutdown)
+				owner, err := lite.Sessions.Get(ctx, neighbor.ID)
+				require.NoError(t, err)
+				newWire := func() *queuewire.Wired {
+					return queuewire.Wire(queuewire.Params{
+						Sessions:      lite.Sessions,
+						WorkspaceRoot: owner.WorkspaceRoot,
+						Home:          true,
+						Handles: func(ctx context.Context, sessionID string) (*sql.DB, func(), error) {
+							return lite.BatchOwnerDB(ctx, sessionID, false)
+						},
+					})
+				}
+				wired := newWire()
+				wired.ScanHook(ctx)
+				hasStopped, err := lite.Sessions.HasOutstandingRunQueueEntriesForSession(ctx, stopped.ID)
+				require.NoError(t, err)
+				require.False(t, hasStopped)
+				wired = newWire()
+				wired.ScanHook(ctx)
+				hasStopped, err = lite.Sessions.HasOutstandingRunQueueEntriesForSession(ctx, stopped.ID)
+				require.NoError(t, err)
+				require.False(t, hasStopped)
+
+				stoppedDB, releaseStopped, err := lite.BatchOwnerDB(ctx, stopped.ID, false)
+				require.NoError(t, err)
+				t.Cleanup(releaseStopped)
+				var stoppedCount int
+				require.NoError(t, stoppedDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM web_queue_items WHERE session_id=? AND state='canceled' AND last_error='session_stopped'`, stopped.ID).Scan(&stoppedCount))
+				require.Equal(t, 1, stoppedCount)
+
+				neighborDB, releaseNeighbor, err := lite.BatchOwnerDB(ctx, neighbor.ID, false)
+				require.NoError(t, err)
+				t.Cleanup(releaseNeighbor)
+				var neighborQueueRows int
+				require.NoError(t, neighborDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM web_queue_items WHERE session_id=? AND state IN ('pending','leased')`, neighbor.ID).Scan(&neighborQueueRows))
+				require.Equal(t, 1, neighborQueueRows)
+				var neighborRuns int
+				require.NoError(t, neighborDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM session_run_queue WHERE session_id=? AND status IN ('pending','leased')`, neighbor.ID).Scan(&neighborRuns))
+				require.Equal(t, 1, neighborRuns)
+			})
+		}
+	}
 }

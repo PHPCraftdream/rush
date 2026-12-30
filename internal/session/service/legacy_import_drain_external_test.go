@@ -20,12 +20,15 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/PHPCraftdream/rush/internal/session/run/queueplan"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/db/dbtest"
 	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
 	"github.com/PHPCraftdream/rush/internal/store/db/storepath"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/pressly/goose/v3"
 	"github.com/stretchr/testify/require"
 	_ "modernc.org/sqlite"
@@ -106,4 +109,130 @@ func TestLegacyImportNormalizedProcessingOutboxIsDrainedEndToEnd(t *testing.T) {
 	drainedAgain, err := svc.DrainOrphanOutboxEntry(ctx, "o-claim")
 	require.NoError(t, err)
 	require.False(t, drainedAgain, "a second drain of the same id must report nothing to do")
+}
+
+// Removing MarkWebQueueStoppedExecutions lets reconciliation requeue the lease.
+func TestPurgePreservesAmbiguousOrdinaryLeaseForReconciliation(t *testing.T) {
+	ctx := t.Context()
+	conn := openSQLite(t, filepath.Join(t.TempDir(), "ambiguous-lease.db"))
+	require.NoError(t, migrater.Migrate(ctx, conn))
+	svc := session.NewService(db.New(conn), conn)
+	sess, err := svc.Create(ctx, "ambiguous ordinary lease")
+	require.NoError(t, err)
+
+	store := queueplan.NewStore(queueplan.DefaultQuota())
+	handles := func(context.Context, string) (*sql.DB, func(), error) {
+		return conn, func() {}, nil
+	}
+	ordinary, err := store.Admit(ctx, conn, queueplan.Admit{
+		SessionID: sess.ID, ClientOpID: "ordinary", Content: "possibly already running",
+	})
+	require.NoError(t, err)
+	dispatch := queueplan.NewDispatcher(store, handles, nil, nil)
+	promotion, promoted, err := dispatch.Promote(ctx, sess.ID)
+	require.NoError(t, err)
+	require.True(t, promoted)
+	require.Equal(t, []string{ordinary.Item.ID}, promotion.ItemIDs)
+
+	// The real service lease makes the durable pump row ambiguous: the provider may have started.
+	leased, err := svc.LeaseRunQueueEntry(ctx, sess.ID, "pump-owner", time.Minute)
+	require.NoError(t, err)
+	require.NotNil(t, leased)
+	require.Equal(t, promotion.ExecutionID, leased.ID)
+
+	ref, err := store.Admit(ctx, conn, queueplan.Admit{
+		SessionID: sess.ID, ClientOpID: "interrupt-ref", Content: "interrupt reference",
+	})
+	require.NoError(t, err)
+	interrupted, err := store.Interrupt(ctx, conn, queueplan.Send{
+		SessionID: sess.ID, ClientOpID: "interrupt-op", Mode: "interrupt", TargetToken: "issued-token",
+		Refs:  []queueplan.ItemRef{{ItemID: ref.Item.ID, ExpectRevision: ref.Item.Revision}},
+		Draft: queueplan.Draft{Content: "priority interrupt"},
+	})
+	require.NoError(t, err)
+	confirmed, err := store.ConfirmInterrupt(ctx, conn, sess.ID, "interrupt-op")
+	require.NoError(t, err)
+	require.Equal(t, queueplan.OutcomeDispatched, confirmed.Receipt.Outcome)
+	require.True(t, confirmed.Item.Payload.Priority)
+	require.Equal(t, interrupted.Item.ID, confirmed.Item.ID)
+
+	injectRef, err := store.Admit(ctx, conn, queueplan.Admit{
+		SessionID: sess.ID, ClientOpID: "inject-ref", Content: "inject reference",
+	})
+	require.NoError(t, err)
+	injected, err := store.Inject(ctx, conn, queueplan.Send{
+		SessionID: sess.ID, ClientOpID: "inject-op", Mode: "inject", TargetToken: "issued-token",
+		Refs:  []queueplan.ItemRef{{ItemID: injectRef.Item.ID, ExpectRevision: injectRef.Item.Revision}},
+		Draft: queueplan.Draft{Content: "inject draft"},
+	})
+	require.NoError(t, err)
+
+	liveInterruptRef, err := store.Admit(ctx, conn, queueplan.Admit{
+		SessionID: sess.ID, ClientOpID: "live-interrupt-ref", Content: "live interrupt reference",
+	})
+	require.NoError(t, err)
+	liveInterrupt, err := store.Interrupt(ctx, conn, queueplan.Send{
+		SessionID: sess.ID, ClientOpID: "live-interrupt-op", Mode: "interrupt", TargetToken: "live-token",
+		Refs:  []queueplan.ItemRef{{ItemID: liveInterruptRef.Item.ID, ExpectRevision: liveInterruptRef.Item.Revision}},
+		Draft: queueplan.Draft{Content: "unconfirmed interrupt"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, queueplan.StateLeased, liveInterrupt.Item.State)
+	require.False(t, liveInterrupt.Item.Payload.Priority)
+
+	purged, err := svc.PurgeQueuedWorkForSession(ctx, sess.ID)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), purged.RunQueue)
+	require.Equal(t, int64(5), purged.WebQueueItems)
+	var state, outcome string
+	require.NoError(t, conn.QueryRowContext(ctx,
+		`SELECT state FROM web_queue_items WHERE id = ?`, ordinary.Item.ID).Scan(&state))
+	require.Equal(t, queueplan.StateExecuting, state, "purge must preserve the ambiguous ordinary lease as possibly started")
+
+	exec := queueplan.NewExecutor(store, handles, message.NewService(db.New(conn)), nil)
+	injectReconciled, err := exec.ReconcileInjects(ctx, sess.ID, func(token string) bool {
+		return token == "live-token"
+	})
+	require.NoError(t, err)
+	require.Zero(t, injectReconciled, "canceled intents cannot be released by reconciliation")
+	var injectState, injectError, injectRefState, injectRefError string
+	require.NoError(t, conn.QueryRowContext(ctx,
+		`SELECT state, last_error FROM web_queue_items WHERE id = ?`, injected.Item.ID).Scan(&injectState, &injectError))
+	require.NoError(t, conn.QueryRowContext(ctx,
+		`SELECT state, last_error FROM web_queue_items WHERE id = ?`, injectRef.Item.ID).Scan(&injectRefState, &injectRefError))
+	require.Equal(t, queueplan.StateCanceled, injectState)
+	require.Equal(t, "session_stopped", injectError)
+	require.Equal(t, queueplan.StateCanceled, injectRefState)
+	require.Equal(t, "session_stopped", injectRefError)
+
+	// A sender that settles its interrupt after the stop brings nothing back.
+	late, err := store.ConfirmInterrupt(ctx, conn, sess.ID, "live-interrupt-op")
+	require.NoError(t, err)
+	require.EqualValues(t, "canceled", late.Receipt.Outcome)
+	for _, id := range []string{liveInterrupt.Item.ID, liveInterruptRef.Item.ID} {
+		var liveState, liveError string
+		require.NoError(t, conn.QueryRowContext(ctx,
+			`SELECT state, last_error FROM web_queue_items WHERE id = ?`, id).Scan(&liveState, &liveError))
+		require.Equal(t, queueplan.StateCanceled, liveState)
+		require.Equal(t, "session_stopped", liveError)
+	}
+
+	first, err := exec.Reconcile(ctx, sess.ID)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), first.Uncertain)
+	second, err := exec.Reconcile(ctx, sess.ID)
+	require.NoError(t, err)
+	require.Zero(t, second.Uncertain, "a second reconciliation must not settle the same execution again")
+	require.NoError(t, conn.QueryRowContext(ctx,
+		`SELECT state, execution_outcome FROM web_queue_items WHERE id = ?`, ordinary.Item.ID).Scan(&state, &outcome))
+	require.Equal(t, queueplan.StateUncertain, state)
+	require.Equal(t, queueplan.StateUncertain, outcome)
+
+	var refState, priorityState string
+	require.NoError(t, conn.QueryRowContext(ctx,
+		`SELECT state FROM web_queue_items WHERE id = ?`, ref.Item.ID).Scan(&refState))
+	require.NoError(t, conn.QueryRowContext(ctx,
+		`SELECT state FROM web_queue_items WHERE id = ?`, interrupted.Item.ID).Scan(&priorityState))
+	require.Equal(t, queueplan.StateCanceled, refState)
+	require.Equal(t, queueplan.StateCanceled, priorityState)
 }

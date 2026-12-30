@@ -408,3 +408,80 @@ WHERE session_id = ? AND id = ?
 UPDATE web_queue_ops
 SET outcome = ?, settled_at = ?
 WHERE session_id = ? AND item_id = ? AND outcome = 'accepted';
+
+-- The pump row will be deleted with the other stop signals; preserve any
+-- ordinary lease identity as the possibly-started marker.
+-- name: MarkWebQueueStoppedExecutions :execrows
+UPDATE web_queue_items
+SET state = 'executing',
+    revision = revision + 1, updated_at = ?
+WHERE web_queue_items.session_id = ? AND web_queue_items.state = 'leased'
+  AND web_queue_items.execution_id IS NOT NULL AND web_queue_items.attempt_fence IS NOT NULL AND web_queue_items.attempt_fence != 0
+  AND EXISTS (
+      SELECT 1 FROM session_run_queue r
+      WHERE r.session_id = web_queue_items.session_id
+        AND r.id = web_queue_items.execution_id
+  );
+
+-- An unconsumed inject and an unconfirmed interrupt never ran; canceled, neither
+-- can be confirmed or released to pending by a sender that settles it later.
+-- Their held refs go first, while the intent still names them.
+-- name: CancelWebQueueStoppedIntentRefs :execrows
+UPDATE web_queue_items
+SET state = 'canceled', execution_id = NULL, attempt_fence = NULL,
+    last_error = 'session_stopped', revision = revision + 1, updated_at = ?
+WHERE web_queue_items.session_id = ? AND web_queue_items.state = 'leased' AND web_queue_items.attempt_fence = 0
+  AND EXISTS (
+      SELECT 1 FROM web_queue_items intent
+      WHERE intent.session_id = web_queue_items.session_id
+        AND intent.id = web_queue_items.execution_id
+        AND intent.state = 'leased' AND intent.execution_id IS NULL
+        AND intent.attempt_fence IS NULL
+        AND (json_extract(intent.payload_json, '$.webQueueInject') IS NOT NULL
+          OR json_extract(intent.payload_json, '$.webQueueInterrupt') IS NOT NULL)
+  );
+
+-- name: CancelWebQueueStoppedIntents :execrows
+UPDATE web_queue_items
+SET state = 'canceled', last_error = 'session_stopped',
+    revision = revision + 1, updated_at = ?
+WHERE web_queue_items.session_id = ? AND web_queue_items.state = 'leased'
+  AND web_queue_items.execution_id IS NULL AND web_queue_items.attempt_fence IS NULL
+  AND (json_extract(payload_json, '$.webQueueInject') IS NOT NULL
+    OR json_extract(payload_json, '$.webQueueInterrupt') IS NOT NULL);
+
+-- Pending work (including confirmed priority interrupts) never ran.
+-- name: CancelWebQueueStoppedPendingItems :execrows
+UPDATE web_queue_items
+SET state = 'canceled', last_error = 'session_stopped',
+    revision = revision + 1, updated_at = ?
+WHERE web_queue_items.session_id = ? AND web_queue_items.state = 'pending';
+
+-- Any other lease without a matching pump row never started.
+-- name: CancelWebQueueStoppedLeasedItems :execrows
+UPDATE web_queue_items
+SET state = 'canceled', last_error = 'session_stopped',
+    revision = revision + 1, updated_at = ?
+WHERE web_queue_items.session_id = ? AND web_queue_items.state = 'leased'
+  AND (web_queue_items.attempt_fence IS NULL OR web_queue_items.attempt_fence != 0)
+  AND json_extract(payload_json, '$.webQueueInterrupt') IS NULL
+  AND json_extract(payload_json, '$.webQueueInject') IS NULL
+  AND NOT (
+      execution_id IS NOT NULL AND attempt_fence IS NOT NULL
+      AND EXISTS (
+          SELECT 1 FROM session_run_queue r
+          WHERE r.session_id = web_queue_items.session_id
+            AND r.id = web_queue_items.execution_id
+      )
+  );
+
+-- name: SetWebQueueStoppedReceipts :execrows
+UPDATE web_queue_ops
+SET outcome = 'canceled', settled_at = ?
+WHERE web_queue_ops.session_id = ? AND web_queue_ops.outcome = 'accepted'
+  AND EXISTS (
+      SELECT 1 FROM web_queue_items i
+      WHERE i.session_id = web_queue_ops.session_id
+        AND i.id = web_queue_ops.item_id
+        AND i.state = 'canceled' AND i.last_error = 'session_stopped'
+  );

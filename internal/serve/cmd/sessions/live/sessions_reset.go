@@ -65,7 +65,7 @@ rush sessions reset pr-42 --force
 	RunE: func(cmd *cobra.Command, args []string) error {
 		force, _ := cmd.Flags().GetBool("force")
 
-		a, err := cmdkit.SetupApp(cmd)
+		a, err := cmdkit.SetupAppForStop(cmd)
 		if err != nil {
 			return err
 		}

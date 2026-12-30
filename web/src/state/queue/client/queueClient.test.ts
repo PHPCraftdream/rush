@@ -744,6 +744,32 @@ test("canceled rows are filtered from the head page and every continuation page"
   );
 });
 
+// Breaking change: losing the filtered session-stop count hides the cancellation status.
+test("session-stopped cancellations remain visible as status while canceled rows stay filtered", () => {
+  const h = harness();
+  owned(h);
+  h.client.refresh("s1"); // head (frames[0])
+  reply(h, h.frames[0], "queue_state", statePayload({
+    items: [
+      { ...item("wq_stopped_1", "canceled", 5), lastError: "session_stopped" },
+      item("wq_removed", "canceled", 6),
+      item("wq_1", "pending", 7),
+    ],
+    hasMore: true,
+    pageToken: "p1",
+    queueRevision: 4,
+    snapshotEpoch: 2,
+  }));
+  reply(h, h.frames[1], "queue_state", statePayload({
+    items: [{ ...item("wq_stopped_2", "canceled", 8), lastError: "session_stopped" }],
+    queueRevision: 4,
+    snapshotEpoch: 2,
+  }));
+  const view = h.client.view("s1");
+  assert.deepEqual(view.items.map(itemID), ["wq_1"], "canceled rows remain absent from actionable queue view");
+  assert.equal(view.sessionStoppedCount, 2, "the real snapshot path retains session-stop status across pages");
+});
+
 /** Owns s1 with a served active target and one pending row. */
 const armed = (h: Harness): void => {
   owned(h);

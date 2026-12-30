@@ -65,6 +65,7 @@ interface SessionState {
   /** A valid probe arrived while the legacy gate blocked: confirmed waiting. */
   confirmedWaiting: boolean;
   items: QueueItem[];
+  sessionStoppedCount: number;
   revision: number;
   epoch: number;
   activeTarget?: string;
@@ -322,6 +323,7 @@ export class QueueClient {
       owned: this.owns(sessionID),
       blocked: this.blockedFn(sessionID) && state?.confirmedWaiting === true,
       items: state ? [...state.items] : [],
+      sessionStoppedCount: state?.sessionStoppedCount ?? 0,
       error: state?.error,
       refusal: state?.refusal,
       activeTarget: state?.activeTarget,
@@ -680,6 +682,7 @@ export class QueueClient {
   private runPageAction(sessionID: string, state: SessionState, action: PageAction): void {
     if (action.kind === "settled") {
       state.items = action.items;
+      state.sessionStoppedCount = action.sessionStoppedCount;
       state.revision = action.revision;
       state.epoch = action.epoch;
       // The active token exists only where the server exercises active control.
@@ -815,6 +818,7 @@ export class QueueClient {
         probeUnsupported: false,
         confirmedWaiting: false,
         items: [],
+        sessionStoppedCount: 0,
         revision: 0,
         epoch: 0,
         rejected: [],

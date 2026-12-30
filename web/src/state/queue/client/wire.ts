@@ -95,6 +95,8 @@ export interface QueueView {
   owned: boolean;
   blocked: boolean;
   items: QueueItem[];
+  /** Count of filtered rows canceled specifically by a session stop. */
+  sessionStoppedCount: number;
   error?: string;
   refusal?: QueueRefusal;
   activeTarget?: string;

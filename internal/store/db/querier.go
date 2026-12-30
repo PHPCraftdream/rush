@@ -171,6 +171,15 @@ type Querier interface {
 	// Expired / reconciled intent: it never auto-runs (plan 2.3b step 3), so
 	// it leaves the hold as canceled history carrying the typed reason.
 	CancelWebQueueInterruptIntent(ctx context.Context, arg CancelWebQueueInterruptIntentParams) (int64, error)
+	// An unconsumed inject and an unconfirmed interrupt never ran; canceled, neither
+	// can be confirmed or released to pending by a sender that settles it later.
+	// Their held refs go first, while the intent still names them.
+	CancelWebQueueStoppedIntentRefs(ctx context.Context, arg CancelWebQueueStoppedIntentRefsParams) (int64, error)
+	CancelWebQueueStoppedIntents(ctx context.Context, arg CancelWebQueueStoppedIntentsParams) (int64, error)
+	// Any other lease without a matching pump row never started.
+	CancelWebQueueStoppedLeasedItems(ctx context.Context, arg CancelWebQueueStoppedLeasedItemsParams) (int64, error)
+	// Pending work (including confirmed priority interrupts) never ran.
+	CancelWebQueueStoppedPendingItems(ctx context.Context, arg CancelWebQueueStoppedPendingItemsParams) (int64, error)
 	// Session existence for the typed not-found answer (plan 4.5): after the
 	// delete cascade every queue read or mutation is refused not_found instead
 	// of reading as an empty queue.
@@ -897,6 +906,9 @@ type Querier interface {
 	// leased -> executing guarded on the attempt fence. 0 rows means the lease
 	// was superseded (execution must not start; plan 3.1 fresh identity rule).
 	MarkWebQueueExecutionStarted(ctx context.Context, arg MarkWebQueueExecutionStartedParams) (int64, error)
+	// The pump row will be deleted with the other stop signals; preserve any
+	// ordinary lease identity as the possibly-started marker.
+	MarkWebQueueStoppedExecutions(ctx context.Context, arg MarkWebQueueStoppedExecutionsParams) (int64, error)
 	// Returns the row id of an enabled "always allow" rule that matches the
 	// given (sessionID, toolName, action, path) tuple, or sql.ErrNoRows.
 	// session_id is empty for global rules; we accept either empty or the
@@ -1023,6 +1035,7 @@ type Querier interface {
 	// outcome. Only accepted receipts move -- a settled receipt is never
 	// rewritten.
 	SetWebQueueOpsOutcomeForItem(ctx context.Context, arg SetWebQueueOpsOutcomeForItemParams) (int64, error)
+	SetWebQueueStoppedReceipts(ctx context.Context, arg SetWebQueueStoppedReceiptsParams) (int64, error)
 	// Notices half of SettleAsyncJobReactedFailedForSnapshotRow (doc sec.3.4,
 	// R2A-5): closes debt on ONE snapshot row after K=3 failed passes, under the
 	// same still-the-row-the-snapshot-saw guard. reacted_failed distinguishes this

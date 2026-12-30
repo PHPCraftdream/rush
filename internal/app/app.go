@@ -213,6 +213,7 @@ type newOptions struct {
 	batchExactQuestions bool
 	batchParkResume     appbatch.ParkResumeInstall
 	awaitDriver         bool
+	skipQueue           bool
 	consentTicks        <-chan time.Time
 }
 
@@ -222,6 +223,12 @@ type newOptions struct {
 // dereferencing them may be reached (setupAppLite says which commands qualify).
 func SkipAgentSetup() Option {
 	return func(o *newOptions) { o.skipAgentSetup = true }
+}
+
+// SkipRunQueue leaves RunQueuePump nil, so the App starts no queued run: for
+// commands that stop a session.
+func SkipRunQueue() Option {
+	return func(o *newOptions) { o.skipQueue = true }
 }
 
 // WithWakesAfterDriverClaim holds wake launches until the run loop claims its
@@ -635,7 +642,7 @@ func New(ctx context.Context, conn *sql.DB, store *config.ConfigStore, opts ...O
 	// the config disk-sync poller under the same App-owned lifecycle.
 	app.startConfigDiskSync()
 
-	if dataDir != "" {
+	if dataDir != "" && !o.skipQueue {
 		app.wireQueueExecution(dataDir)
 	}
 	app.startConsentWatcher(store, o.consentTicks)

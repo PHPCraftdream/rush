@@ -776,6 +776,27 @@ func (s *service) DrainOrphanOutboxEntry(ctx context.Context, id string) (bool, 
 	return rowsDeleted > 0, nil
 }
 
+func (s *service) PurgeQueuedWorkForSession(ctx context.Context, sessionID string) (PurgedQueuedWork, error) {
+	var purged PurgedQueuedWork
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return purged, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	purged.WebQueueItems, err = purgeStoppedWebQueue(ctx, db.New(tx), sessionID, time.Now().Unix())
+	if err != nil {
+		return purged, err
+	}
+	if err := purgeLegacyQueuedWork(ctx, tx, sessionID, &purged); err != nil {
+		return purged, err
+	}
+	if err := tx.Commit(); err != nil {
+		return purged, err
+	}
+	return purged, nil
+}
+
 // OrphanOutboxFailureOutcome reports what one failed drain attempt did to an
 // entry's retry budget.
 type OrphanOutboxFailureOutcome struct {
@@ -791,6 +812,36 @@ type OrphanOutboxFailureOutcome struct {
 	// all -- someone else quarantined or drained it first. Nothing was
 	// counted; there is nothing for the caller to do.
 	AlreadyTerminal bool
+}
+
+func purgeStoppedWebQueue(ctx context.Context, q *db.Queries, sessionID string, now int64) (int64, error) {
+	args := db.CancelWebQueueStoppedPendingItemsParams{UpdatedAt: now, SessionID: sessionID}
+	var total int64
+	if _, err := q.MarkWebQueueStoppedExecutions(ctx, db.MarkWebQueueStoppedExecutionsParams(args)); err != nil {
+		return 0, err
+	}
+	for _, cancel := range []func() (int64, error){
+		func() (int64, error) {
+			return q.CancelWebQueueStoppedIntentRefs(ctx, db.CancelWebQueueStoppedIntentRefsParams(args))
+		},
+		func() (int64, error) {
+			return q.CancelWebQueueStoppedIntents(ctx, db.CancelWebQueueStoppedIntentsParams(args))
+		},
+		func() (int64, error) {
+			return q.CancelWebQueueStoppedLeasedItems(ctx, db.CancelWebQueueStoppedLeasedItemsParams(args))
+		},
+		func() (int64, error) { return q.CancelWebQueueStoppedPendingItems(ctx, args) },
+	} {
+		n, err := cancel()
+		if err != nil {
+			return total, err
+		}
+		total += n
+	}
+	if _, err := q.SetWebQueueStoppedReceipts(ctx, db.SetWebQueueStoppedReceiptsParams{SettledAt: now, SessionID: sessionID}); err != nil {
+		return total, err
+	}
+	return total, nil
 }
 
 // RecordOrphanOutboxFailure counts one failed drain attempt against an entry
