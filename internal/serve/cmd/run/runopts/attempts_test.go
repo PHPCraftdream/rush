@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/watchdog"
+	"github.com/PHPCraftdream/rush/internal/agent/timeoutsummary"
 	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/app/apprun/review"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
@@ -78,6 +79,37 @@ type runCall struct {
 	sessionID string
 	useLast   bool
 	mode      app.RunMode
+}
+
+// Breaking edit: remove the one-shot claim from StepNotice.
+func TestRunUntilPassClaimsTimeoutSummaryOnlyOnceAcrossAttempts(t *testing.T) {
+	t.Parallel()
+
+	at := time.Date(2026, time.December, 30, 12, 0, 0, 0, time.UTC)
+	ctx := timeoutsummary.WithTrigger(context.Background(), at)
+	ctx = timeoutsummary.WithClock(ctx, func() time.Time { return at })
+	var notices []bool
+	res, err := RunUntilPass(ctx, PassConfig{
+		Output:      &bytes.Buffer{},
+		Mode:        app.RunModeJSON,
+		Prompt:      "p",
+		MaxAttempts: 2,
+		Run: func(ctx context.Context, _ io.Writer, _, _ string, _ bool, _ app.RunMode) (*app.RunResult, error) {
+			ctx = timeoutsummary.WithRoot(ctx, "s-1", timeoutsummary.Source{}) // as every attempt does
+			_, due := timeoutsummary.StepNotice(ctx, "s-1")
+			notices = append(notices, due)
+			verdict := "pass"
+			if len(notices) == 1 {
+				verdict = "fail"
+			}
+			return fakeResult("s-1", "end_turn", verdict, "finding", nil, 0), nil
+		},
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.Len(t, res.Attempts, 2)
+	require.Equal(t, []bool{true, false}, notices)
 }
 
 func TestRunUntilPassRetriesFailWithFindingsUntilPass(t *testing.T) {

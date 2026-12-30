@@ -15,6 +15,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
+	"github.com/PHPCraftdream/rush/internal/agent/timeoutsummary"
 	"github.com/PHPCraftdream/rush/internal/app/apprun"
 	"github.com/PHPCraftdream/rush/internal/app/apprun/review"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/writescope"
@@ -219,6 +220,7 @@ func runNonInteractiveWithAsyncResults(env RunEnv, ctx context.Context, output i
 	if err != nil {
 		return nil, err
 	}
+	ctx = timeoutsummary.WithRoot(ctx, sess.ID, timeoutSummarySource(env))
 	continueSessionID, useLast = sess.ID, false
 	if store := env.WakeStore(); store != nil {
 		if _, err := store.CancelAwaitTasksMaxWait(ctx, sess.ID, time.Now()); err != nil {
@@ -860,7 +862,7 @@ func (l *cliLoop) nextStep() (step cliStep, why string, err error) {
 				return stepCanceled, "", stopErr
 			}
 			l.noticePaced(state)
-			l.source.WaitForHint(l.ctx, l.sessionID, state.RetryAt)
+			l.waitForHint(state.RetryAt)
 			continue
 		case scopeActWaitOpen:
 			if stopErr := l.stopError(); stopErr != nil {
@@ -873,7 +875,7 @@ func (l *cliLoop) nextStep() (step cliStep, why string, err error) {
 				l.lastOpenScopeNotice = now
 				fmt.Fprintf(l.errOut(), "rush run: session %q still has open work; waiting on %s\n", l.sessionID, l.describeOpenWork())
 			}
-			l.source.WaitForHint(l.ctx, l.sessionID, time.Time{})
+			l.waitForHint(time.Time{})
 			continue
 		case scopeActStuck:
 			return stepStuck, state.Reason, nil

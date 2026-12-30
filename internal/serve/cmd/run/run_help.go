@@ -332,7 +332,7 @@ falls back to returning the content via final_text — both of which
 keep the redirect target intact.
 
 == Limits and timeouts ==
-Flags: --timeout, --timeout-extends-on-progress, --timeout-hard-cap, --idle-timeout, --stall-timeout, --max-cost, --max-tokens, --job-timeout, --slot-wait, RUSH_RUN_DEFAULT_HARD_TIMEOUT
+Flags: --timeout, --timeout-summary-lead, --timeout-extends-on-progress, --timeout-hard-cap, --idle-timeout, --stall-timeout, --max-cost, --max-tokens, --job-timeout, --slot-wait, RUSH_RUN_DEFAULT_HARD_TIMEOUT
 
 Machine-wide ceiling: when options.max_concurrent_runs (or RUSH_MAX_RUNS) sets a limit,
 extra runs wait in FIFO order for a slot; the wait is visible on stderr every 60s and
@@ -391,8 +391,17 @@ wall-clock time, including active work and all waits, and defaults to 0 (no expl
 deadline), but a run is never unbounded: without --timeout the default six-hour
 (6 h) TOTAL wall-clock cap applies. RUSH_RUN_DEFAULT_HARD_TIMEOUT overrides this
 default cap only. A positive --timeout replaces the default cap. Progress does
-not reset this total cap. This deadline is separate from the per-turn stream
-watchdog: --timeout-extends-on-progress can extend that watchdog, not the total
+not reset this total cap. --timeout-summary-lead (default 5m) asks the root
+session for one final summary before that deadline; its lead is capped at 10%
+of the effective total timeout, and positive values work when the total is at
+least 1m. --timeout-summary-lead 0 disables it. RUSH_RUN_TIMEOUT_SUMMARY_LEAD
+overrides the config value when the flag is not set; otherwise
+options.run_timeout_summary_lead_seconds configures the lead (omission uses 5m,
+explicit 0 disables). Precedence: flag > environment > config > default. The
+one-shot request is shared across automatic review retries. When the root does
+not answer in time, final_text says so and adds what the unfinished sub-agents
+said last; the timeout outcome does not change. This deadline is separate from the per-turn
+stream watchdog: --timeout-extends-on-progress can extend that watchdog, not the total
 run limit. --idle-timeout (default 15m) ends the run if the agent goes quiet for
 that long DURING A TURN; it does not watch a run that is waiting between turns
 on a job, a delegation or a retry pause -- that wait is bounded only by

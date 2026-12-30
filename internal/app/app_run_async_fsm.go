@@ -13,6 +13,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
+	"github.com/PHPCraftdream/rush/internal/agent/timeoutsummary"
 	"github.com/PHPCraftdream/rush/internal/app/apprun"
 	"github.com/PHPCraftdream/rush/internal/app/apprun/review"
 )
@@ -599,6 +600,12 @@ func (l *cliLoop) finish(err error) (*RunResult, error) {
 		l.final = &failed
 	}
 	l.final, err = classifyRunTimeout(l.ctx, l.final, err, l.sessionID, resumeCommand(l.overrides, l.sessionID))
+	if l.final != nil && l.final.ExitReason == "timeout" {
+		l.final.FinalText = timeoutsummary.AtTimeout(l.ctx, l.sessionID, l.final.FinalText)
+		if l.mode == RunModeTerse {
+			l.lastBuffered = bytes.NewBufferString(l.final.FinalText)
+		}
+	}
 	if l.final != nil && err != nil {
 		if l.final.ExitReason == "" {
 			l.final.ExitReason = incompleteExitReason(err)

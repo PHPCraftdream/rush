@@ -1,6 +1,7 @@
 package run
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -150,4 +151,97 @@ func TestParseJobTimeoutFlag(t *testing.T) {
 	require.NotNil(t, flag, "--job-timeout flag must exist")
 	assert.Contains(t, flag.Usage, "background_job_idle_timeout_seconds",
 		"help must document the idle config key")
+}
+
+func TestRunTimeoutSummaryLeadConfigPrecedence(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		configured *int
+		env        string
+		flag       string
+		changed    bool
+		want       time.Duration
+	}{
+		{name: "config", configured: durationPointer(42), want: 42 * time.Second},
+		{name: "config zero disables", configured: durationPointer(0), want: 0},
+		{name: "sub-minute config", configured: durationPointer(30), want: 30 * time.Second},
+		{name: "environment wins", configured: durationPointer(42), env: "20s", want: 20 * time.Second},
+		{name: "flag wins", configured: durationPointer(42), env: "20s", flag: "10s", changed: true, want: 10 * time.Second},
+		{name: "default", want: defaultTimeoutSummaryLead},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := resolveTimeoutSummaryLead(tc.flag, tc.changed, tc.env, tc.configured)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func durationPointer(seconds int) *int { return &seconds }
+
+func TestTimeoutSummaryTriggerUsesAbsoluteCappedDeadline(t *testing.T) {
+	deadline := time.Date(2026, time.December, 30, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name  string
+		total time.Duration
+		lead  time.Duration
+		want  time.Time
+		ok    bool
+	}{
+		{"default lead retained", 2 * time.Hour, defaultTimeoutSummaryLead, deadline.Add(-defaultTimeoutSummaryLead), true},
+		{"lead capped at ten percent", 10 * time.Minute, 5 * time.Minute, deadline.Add(-time.Minute), true},
+		{"one minute total gets six seconds", time.Minute, 5 * time.Minute, deadline.Add(-6 * time.Second), true},
+		{"positive lead below one minute", time.Hour, 30 * time.Second, deadline.Add(-30 * time.Second), true},
+		{"total under one minute", time.Minute - time.Nanosecond, time.Minute, time.Time{}, false},
+		{"zero lead disables", time.Hour, 0, time.Time{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := timeoutSummaryTrigger(deadline, tc.total, tc.lead)
+			require.Equal(t, tc.ok, ok)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestTimeoutSummaryLeadResolution(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want time.Duration
+	}{
+		{"", 0}, {"0", 0}, {"5m", 5 * time.Minute}, {"300", 5 * time.Minute}, {"30s", 30 * time.Second},
+	} {
+		got, err := parseTimeoutSummaryLead(tc.raw)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, got)
+	}
+	_, err := parseTimeoutSummaryLead("-1m")
+	require.ErrorContains(t, err, "must be zero or greater")
+	_, err = parseTimeoutSummaryLead("9223372037")
+	require.Error(t, err, "more seconds than a duration holds")
+	_, err = parseTimeoutSummaryLead("bad")
+	require.Error(t, err)
+	got, err := resolveTimeoutSummaryLead("5m", false, "30s", nil)
+	require.NoError(t, err)
+	require.Equal(t, 30*time.Second, got)
+	got, err = resolveTimeoutSummaryLead("5m", false, "", durationPointer(0))
+	require.NoError(t, err)
+	require.Zero(t, got)
+	got, err = resolveTimeoutSummaryLead("5m", false, "", durationPointer(30))
+	require.NoError(t, err)
+	require.Equal(t, 30*time.Second, got)
+	got, err = resolveTimeoutSummaryLead("2m", true, "30s", durationPointer(60))
+	require.NoError(t, err)
+	require.Equal(t, 2*time.Minute, got)
+}
+
+func TestRunCmdTimeoutSummaryLeadFlag(t *testing.T) {
+	flag := NewRunCmd().Flags().Lookup("timeout-summary-lead")
+	require.NotNil(t, flag)
+	require.Equal(t, defaultTimeoutSummaryLead.String(), flag.DefValue)
+	require.Contains(t, flag.Usage, "capped at 10%")
+	require.Contains(t, flag.Usage, "positive values under 1m are valid")
+	require.Contains(t, flag.Usage, "RUSH_RUN_TIMEOUT_SUMMARY_LEAD")
+	long := strings.Join(strings.Fields(NewRunCmd().Long), " ")
+	require.Contains(t, long, "--timeout-summary-lead (default 5m)")
+	require.Contains(t, long, "shared across automatic review retries")
 }

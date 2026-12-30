@@ -15,6 +15,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/notify"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
+	"github.com/PHPCraftdream/rush/internal/agent/timeoutsummary"
 	"github.com/PHPCraftdream/rush/internal/agent/tools/mcp"
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
 	"github.com/PHPCraftdream/rush/internal/app/apprun"
@@ -174,6 +175,7 @@ func (app *App) runEnv() RunEnv {
 		BatchCutoverWriter: app.batchCutoverWriter,
 		BatchCutoverReader: app.batchCutoverReader,
 		BatchFinishedWork:  app.batchFinishedWork,
+		NoticeStore:        func() *session.SessionNoticeStore { return app.batchNoticeStore() },
 	}
 }
 
@@ -871,4 +873,19 @@ func (h finalizationHost) SetFinalizationAuthorities(r *agent.FinalizationAuthor
 // persisted Apps).
 func (h finalizationHost) EphemeralDiskBindings() *agent.DiskProviderRegistry {
 	return h.app.ephemeralDiskBindings
+}
+
+// timeoutSummarySource reads the open work of a run for its final summary.
+func timeoutSummarySource(env RunEnv) timeoutsummary.Source {
+	if env.BatchCutoverWriter == nil || env.BatchCutoverReader == nil {
+		return timeoutsummary.Source{}
+	}
+	writer := env.BatchCutoverWriter()
+	if writer == nil {
+		return timeoutsummary.Source{}
+	}
+	return timeoutsummary.Source{
+		Writer: writer, Reader: env.BatchCutoverReader(writer), Sessions: env.Sessions(), Messages: env.Messages(),
+		DataDir: env.DataDir(), Label: pt2SoleTaskLabel,
+	}
 }

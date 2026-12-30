@@ -14,6 +14,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/clibridge"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
+	"github.com/PHPCraftdream/rush/internal/agent/timeoutsummary"
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
 	"github.com/PHPCraftdream/rush/internal/app/apprun"
 	batchsession "github.com/PHPCraftdream/rush/internal/session"
@@ -52,6 +53,16 @@ func (l *cliLoop) retryTransientRead(start *time.Time, what string, err error) e
 		return l.ctx.Err()
 	}
 	return nil
+}
+
+// waitForHint waits for news of the open work, or until the final summary has
+// to be asked for; the stored request then is the work of the next decision.
+func (l *cliLoop) waitForHint(until time.Time) {
+	var notices *batchsession.SessionNoticeStore
+	if l.env.NoticeStore != nil {
+		notices = l.env.NoticeStore()
+	}
+	l.source.WaitForHint(l.ctx, l.sessionID, timeoutsummary.BeforeWait(l.ctx, l.sessionID, notices, until))
 }
 
 // cliOpenWorkNamed bounds how many running rows one heartbeat line names.

@@ -381,6 +381,10 @@ type Options struct {
 	// model may legitimately pause for minutes while reasoning. 0 (the
 	// default when omitted) keeps the 10-minute built-in value.
 	StreamIdleTimeoutSeconds int `json:"stream_idle_timeout_seconds,omitempty" jsonschema:"description=Override the stream watchdog idle timeout in seconds. Default 600 (10 min). Raise further for extreme extended-thinking models that pause longer than 10 min mid-reasoning; lower (e.g. 180) for the old aggressive behaviour. 0 = use default.,default=0,example=900"`
+	// RunTimeoutSummaryLeadSeconds is a non-negative duration lead for the
+	// one-shot root-session summary before total `rush run` timeout. Pointer so
+	// explicit zero disables it while omission keeps the five-minute default.
+	RunTimeoutSummaryLeadSeconds *int `json:"run_timeout_summary_lead_seconds,omitempty" jsonschema:"description=Seconds before the total rush run timeout to request one final root-session summary. Omit for the 300-second default; 0 disables. Positive values under 60 are valid and the effective lead is capped at 10% of the total timeout.,minimum=0,example=60"`
 	// StreamToolTimeoutSeconds bounds the stream watchdog's tool-pause
 	// (never-freeze backstop). The watchdog pauses its idle timer while a
 	// tool executes (between OnToolCall and OnToolResult) so a long

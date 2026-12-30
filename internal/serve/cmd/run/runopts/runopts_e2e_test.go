@@ -326,12 +326,13 @@ func TestE2ERunUntilReviewPassRetriesFailThenPass(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(workspace, "task.md"), []byte("design notes"), 0o644))
 
 	stdout, err := runOne(t, workspace, dataDir, map[string][]string{
-		"role":              {"smart"},
-		"until-review-pass": {"true"},
-		"max-attempts":      {"3"},
-		"verify":            {"exit 0"},
-		"verify-rounds":     {"0"},
-		"verify-lock":       {lock},
+		"role":                 {"smart"},
+		"until-review-pass":    {"true"},
+		"timeout-summary-lead": {"30s"},
+		"max-attempts":         {"3"},
+		"verify":               {"exit 0"},
+		"verify-rounds":        {"0"},
+		"verify-lock":          {lock},
 	}, []string{"do the task"})
 	require.NoError(t, err)
 
