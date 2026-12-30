@@ -10,7 +10,6 @@ import (
 	"html/template"
 	"io"
 	"log/slog"
-	"maps"
 	"net/http"
 	"net/url"
 	"os/exec"
@@ -334,7 +333,7 @@ func (m *Tool) Info() fantasy.ToolInfo {
 
 	if input, ok := m.tool.InputSchema.(map[string]any); ok {
 		if props, ok := input["properties"].(map[string]any); ok {
-			parameters = inlineSchemaRefs(props, input)
+			parameters = toolcore.InlineSchemaRefs(props, input)
 		}
 		if req, ok := input["required"].([]any); ok {
 			// Convert []any -> []string when elements are strings
@@ -728,103 +727,4 @@ func renderToolDescription(tmpl *template.Template) string {
 		panic("failed to execute tool description template: " + err.Error())
 	}
 	return out.String()
-}
-
-// maxInlinedRefs bounds the expansion of references that fan out.
-const maxInlinedRefs = 500
-
-// inlineSchemaRefs replaces local $ref with their targets: only properties
-// reach the provider, so $defs would be lost. The server schema is not changed.
-func inlineSchemaRefs(props, root map[string]any) map[string]any {
-	in := &refInliner{root: root, open: make(map[string]bool), budget: maxInlinedRefs}
-	return in.named(props)
-}
-
-type refInliner struct {
-	root   map[string]any
-	open   map[string]bool
-	budget int
-}
-
-// named walks a map whose keys are names, not schema keywords.
-func (in *refInliner) named(schemas map[string]any) map[string]any {
-	out := make(map[string]any, len(schemas))
-	// Sorted: the budget must run out at the same place every time.
-	for _, name := range slices.Sorted(maps.Keys(schemas)) {
-		out[name] = in.schema(schemas[name])
-	}
-	return out
-}
-
-func (in *refInliner) schema(value any) any {
-	switch v := value.(type) {
-	case []any:
-		out := make([]any, len(v))
-		for i, item := range v {
-			out[i] = in.schema(item)
-		}
-		return out
-	case map[string]any:
-		out := make(map[string]any, len(v))
-		ref, isRef := v["$ref"].(string)
-		isRef = isRef && strings.HasPrefix(ref, "#/")
-		if isRef {
-			maps.Copy(out, in.target(ref))
-		}
-		for _, key := range slices.Sorted(maps.Keys(v)) {
-			item := v[key]
-			switch key {
-			case "$ref":
-				if !isRef {
-					out[key] = item
-				}
-			case "$defs", "definitions":
-			case "default", "const", "enum", "examples":
-				out[key] = item
-			case "properties", "patternProperties":
-				if named, ok := item.(map[string]any); ok {
-					out[key] = in.named(named)
-				} else {
-					out[key] = item
-				}
-			default:
-				out[key] = in.schema(item)
-			}
-		}
-		return out
-	default:
-		return value
-	}
-}
-
-// target expands one reference; recursive, missing and over-budget ones
-// become a plain object.
-func (in *refInliner) target(ref string) map[string]any {
-	plain := map[string]any{"type": "object"}
-	if in.open[ref] || in.budget <= 0 {
-		return plain
-	}
-	var node any = in.root
-	for _, part := range strings.Split(ref[len("#/"):], "/") {
-		switch parent := node.(type) {
-		case map[string]any:
-			node = parent[strings.NewReplacer("~1", "/", "~0", "~").Replace(part)]
-		case []any:
-			i, err := strconv.Atoi(part)
-			if err != nil || i < 0 || i >= len(parent) {
-				return plain
-			}
-			node = parent[i]
-		default:
-			return plain
-		}
-	}
-	if _, ok := node.(map[string]any); !ok {
-		return plain
-	}
-	in.budget--
-	in.open[ref] = true
-	defer delete(in.open, ref)
-	out, _ := in.schema(node).(map[string]any)
-	return out
 }
