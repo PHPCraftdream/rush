@@ -139,6 +139,12 @@ func SetupApp(cmd *cobra.Command) (*app.App, error) {
 	return SetupAppWithOptions(cmd, McpAppOptions(cmd))
 }
 
+// SetupAppForStop is SetupApp without the run queue pump: a command that stops
+// a session must not start the queued work it is about to purge.
+func SetupAppForStop(cmd *cobra.Command) (*app.App, error) {
+	return SetupAppWithOptions(cmd, append(McpAppOptions(cmd), app.SkipRunQueue()))
+}
+
 // CheckObserverGatesAt runs the read-only command gates for the observer
 // commands against an already-resolved absolute working directory (resolve
 // --cwd once per command, never per helper): the same tampered-models

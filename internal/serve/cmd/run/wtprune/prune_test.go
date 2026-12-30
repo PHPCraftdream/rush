@@ -202,6 +202,39 @@ func TestMain(m *testing.M) {
 	cmdtest.Main(m)
 }
 
+func TestPruneFailsClosedOnBrokenProjectStorePointer(t *testing.T) {
+	// Revert-check: ignore MainDataDirs errors and prune can remove a lane while its store is unresolved.
+	f := newFixture(t)
+	lane := f.addMergedLane("broken-store")
+	pointer := filepath.Join(f.main, ".rush", "project-store.json")
+	broken := filepath.Join(f.root, "missing-store")
+	if err := os.MkdirAll(filepath.Dir(pointer), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pointer, []byte(broken+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(pointer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := f.runPrune(map[string]string{"merged-into": "main", "cwd": f.main})
+	requireErrorContains(t, err, broken)
+	if out.Stdout != "" {
+		t.Fatalf("refusal printed decisions: %q", out.Stdout)
+	}
+	if _, err := os.Stat(lane); err != nil {
+		t.Fatalf("lane changed despite broken pointer: %v", err)
+	}
+	after, err := os.ReadFile(pointer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(before) {
+		t.Fatalf("pointer changed: %q -> %q", before, after)
+	}
+}
+
 // Revert-check: kills a mutant that drops the removal invocation or
 // mis-wires the remove sibling (dir, registration, branch must go).
 func TestPruneRemovesMergedWorktree(t *testing.T) {

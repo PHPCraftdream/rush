@@ -111,6 +111,10 @@ func (m *mockMessageService) Delete(ctx context.Context, sessionID, messageID st
 	return m.inner.Delete(ctx, sessionID, messageID)
 }
 
+func (m *mockMessageService) DeleteForCompaction(ctx context.Context, sessionID, messageID string) error {
+	return m.inner.DeleteForCompaction(ctx, sessionID, messageID)
+}
+
 func (m *mockMessageService) ForceDelete(ctx context.Context, sessionID, messageID string) error {
 	return m.inner.ForceDelete(ctx, sessionID, messageID)
 }

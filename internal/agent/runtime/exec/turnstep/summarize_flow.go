@@ -132,6 +132,45 @@ func (t *TurnBudget) cachedPrefix(sessionID string, model agentcall.Model, histo
 
 const noSummaryTools = "Do not call any tool in this reply: tools are disabled and a call is discarded. Answer with plain text only.\n\n"
 
+// oneSummaryStep ends a summary request that answers with tool calls after one paid step.
+var oneSummaryStep = []fantasy.StopCondition{fantasy.StepCountIs(1)}
+
+var errIncompleteSummary = errors.New("incomplete summary")
+
+// IncompleteSummaryError returns the sentinel for an unusable summary result.
+func IncompleteSummaryError() error { return errIncompleteSummary }
+
+// validateSummaryResult requires nonblank text and a recognized successful finish.
+func validateSummaryResult(resp *fantasy.AgentResult, provider, model string) error {
+	if resp == nil || strings.TrimSpace(resp.Response.Content.Text()) == "" {
+		return fmt.Errorf("%w: provider %q model %q returned no summary text", errIncompleteSummary, provider, model)
+	}
+	if len(resp.Response.Content.ToolCalls()) != 0 {
+		return fmt.Errorf("%w: summary response from provider %q model %q contained tool calls", errIncompleteSummary, provider, model)
+	}
+	if resp.Response.FinishReason == fantasy.FinishReasonStop {
+		return nil
+	}
+	var raw string
+	for _, warning := range resp.Response.Warnings {
+		if warning.RawFinishReason != "" {
+			raw = strings.ToLower(strings.TrimSpace(warning.RawFinishReason))
+			break
+		}
+	}
+	if resp.Response.FinishReason == fantasy.FinishReasonUnknown && (raw == "eos" || raw == "end_turn") {
+		return nil
+	}
+	reason := string(resp.Response.FinishReason)
+	if reason == "" {
+		reason = "(empty)"
+	}
+	if raw != "" {
+		return fmt.Errorf("%w: provider %q model %q ended with finish reason %s (raw %q)", errIncompleteSummary, provider, model, reason, raw)
+	}
+	return fmt.Errorf("%w: provider %q model %q ended with finish reason %s", errIncompleteSummary, provider, model, reason)
+}
+
 // streamCachedSummary asks for the summary behind the session's own request
 // prefix, with the instruction as the last message. A nil response and nil
 // error mean the standalone request must run; tried says one already streamed.
@@ -146,15 +185,10 @@ func streamCachedSummary(deps SummarizeBodyDeps, ctx context.Context, sessionID 
 	call.Messages = history
 	call.Prompt = noSummaryTools + deps.SummaryPrompt() + "\n\n" + instruction
 	call.ProviderOptions = prefix.Options
-	call.StopWhen = []fantasy.StopCondition{fantasy.StepCountIs(1)}
 	call.PrepareStep = func(stepCtx context.Context, options fantasy.PrepareStepFunctionOptions) (context.Context, fantasy.PrepareStepResult, error) {
 		return stepCtx, fantasy.PrepareStepResult{Messages: prefix.Request(options.Messages)}, nil
 	}
-	resp, err = fantasy.NewAgent(
-		model.Model,
-		fantasy.WithTools(prefix.Tools...),
-		fantasy.WithUserAgent(agentcall.UserAgent),
-	).Stream(ctx, call)
+	resp, err = fantasy.NewAgent(model.Model, fantasy.WithTools(prefix.Tools...), fantasy.WithUserAgent(agentcall.UserAgent)).Stream(ctx, call)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, true, err
@@ -163,23 +197,14 @@ func streamCachedSummary(deps SummarizeBodyDeps, ctx context.Context, sessionID 
 		return nil, true, nil
 	}
 	calls := len(resp.Response.Content.ToolCalls())
-	if calls == 0 && strings.TrimSpace(resp.Response.Content.Text()) != "" {
-		return resp, true, nil
-	}
-	slog.Warn("summarise: cached-prefix reply unusable, using the standalone request", "session_id", sessionID, "tool_calls", calls)
-	// The discarded reply was still billed.
-	usage := deps.NormalizeUsage(model.Model.Provider(), resp.TotalUsage)
-	var scratch session.Session
-	cost := deps.UpdateSessionUsage(model, &scratch, usage, nil)
-	callbeat.AddHeartbeatUsage(ctx, model.Model.Provider(), model.Model.Model(), usage, cost)
-	if cost != 0 {
-		costCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deps.CommitMaxDuration)
-		defer cancel()
-		if _, err := deps.Sessions().IncrementCost(costCtx, sessionID, cost); err != nil {
+	if calls > 0 || strings.TrimSpace(resp.Response.Content.Text()) == "" {
+		slog.Warn("summarise: cached-prefix reply unusable, using the standalone request", "session_id", sessionID, "tool_calls", calls)
+		if err := accountDiscardedSummary(deps, ctx, sessionID, model, resp); err != nil {
 			return nil, true, err
 		}
+		return nil, true, nil
 	}
-	return nil, true, nil
+	return resp, true, nil
 }
 
 func (t *TurnBudget) SummarizeQueue() *csync.Map[string, *agentcall.SummarizeSnapshot] {
@@ -537,6 +562,7 @@ func (c *Recovery) RunSummarizeSilentForRecovery(ctx context.Context, sessionID 
 		Messages:        aiMsgs,
 		Headers:         provauth.SessionHeaders(sessionID),
 		ProviderOptions: opts,
+		StopWhen:        oneSummaryStep,
 		PrepareStep: func(callContext context.Context, options fantasy.PrepareStepFunctionOptions) (_ context.Context, prepared fantasy.PrepareStepResult, err error) {
 			prepared.Messages = options.Messages
 			if systemPromptPrefix != "" {
@@ -599,17 +625,14 @@ func (c *Recovery) RunSummarizeSilentForRecovery(ctx context.Context, sessionID 
 			cleanupCancel()
 			return errors.Join(fmt.Errorf("automatic context recovery summary stream: %w", err), deleteErr)
 		}
-		if errors.Is(err, context.Canceled) {
-			// User cancelled summarize; remove the summary message.
-			// Use a bounded cancel-immune context for cleanup (P1-4): the
-			// stream's context is already canceled, so Delete would silently
-			// fail and leave an orphaned summary message in the DB.
-			cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), provauth.SummaryCommitMaxDuration)
-			defer cleanupCancel()
-			deleteErr := c.host.CompactionMessages().Delete(cleanupCtx, sessionID, summaryMessage.ID)
-			if deleteErr != nil {
-				slog.Warn("Silent summarize: failed to delete orphaned summary message after cancel", "session_id", sessionID, "err", deleteErr)
-			}
+		// Nobody sees a hidden draft, so a failed one is removed whatever the
+		// cause. Use a bounded cancel-immune context for cleanup (P1-4): the
+		// stream's context may be canceled, so Delete would silently fail and
+		// leave an orphaned summary message in the DB.
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), provauth.SummaryCommitMaxDuration)
+		defer cleanupCancel()
+		if deleteErr := c.host.CompactionMessages().Delete(cleanupCtx, sessionID, summaryMessage.ID); deleteErr != nil {
+			slog.Warn("Silent summarize: failed to delete the draft of a failed summary", "session_id", sessionID, "err", deleteErr)
 		}
 		return err
 	}
@@ -633,18 +656,19 @@ func (c *Recovery) RunSummarizeSilentForRecovery(ctx context.Context, sessionID 
 		defer accountCancel()
 		return c.host.AccountRecoverySummary(accountCtx, sessionID, summaryMessage.ID, smartModel, recoveryUsage, recoveryCostDelta, recoverySession)
 	}
+	if validationErr := validateSummaryResult(resp, smartModel.Model.Provider(), smartModel.Model.Model()); validationErr != nil {
+		accountErr := accountDiscardedSummaryResult(ctx, sessionID, smartModel, resp, c.host.CompactionSessions(), provauth.NormalizeProviderUsage, c.host.UpdateSessionUsage, c.host.OpenrouterCost, provauth.SummaryCommitMaxDuration)
+		if recovery && resp != nil {
+			state.Spent.Add(provauth.AddStepUsageTokens(0, provauth.NormalizeProviderUsage(smartModel.Model.Provider(), resp.TotalUsage)))
+		}
+		cleanupErr := provauth.CleanupUncommittedSummary(c.host.CompactionMessages(), ctx, sessionID, summaryMessage.ID, nil)
+		return errors.Join(validationErr, accountErr, cleanupErr)
+	}
+
 	if recovery {
 		recoveryUsage = provauth.NormalizeProviderUsage(smartModel.Model.Provider(), resp.TotalUsage)
 		recoverySpent = provauth.AddStepUsageTokens(0, recoveryUsage)
-		var providerCost *float64
-		for _, step := range resp.Steps {
-			if stepCost := c.host.OpenrouterCost(step.ProviderMetadata); stepCost != nil {
-				if providerCost == nil {
-					providerCost = new(float64)
-				}
-				*providerCost += *stepCost
-			}
-		}
+		providerCost := SummaryProviderCost(resp.Steps, c.host.OpenrouterCost)
 		var usageBase session.Session
 		recoveryCostDelta = c.host.UpdateSessionUsage(smartModel, &usageBase, recoveryUsage, providerCost)
 		var usageErr error
@@ -717,15 +741,7 @@ func (c *Recovery) RunSummarizeSilentForRecovery(ctx context.Context, sessionID 
 		}
 		return fmt.Errorf("silent summarise: failed to re-fetch session: %w", err)
 	}
-	var openrouterCost *float64
-	for _, step := range resp.Steps {
-		if stepCost := c.host.OpenrouterCost(step.ProviderMetadata); stepCost != nil {
-			if openrouterCost == nil {
-				openrouterCost = new(float64)
-			}
-			*openrouterCost += *stepCost
-		}
-	}
+	openrouterCost := SummaryProviderCost(resp.Steps, c.host.OpenrouterCost)
 	// Normalize once, upstream of both sinks (see agent_turn.go's OnStepFinish).
 	totalUsage := provauth.NormalizeProviderUsage(smartModel.Model.Provider(), resp.TotalUsage)
 	costDelta := c.host.UpdateSessionUsage(smartModel, &freshSession, totalUsage, openrouterCost)
@@ -828,7 +844,7 @@ func (c *Recovery) RunSummarizeSilentForRecovery(ctx context.Context, sessionID 
 	// replaces. A failure here is survivable — the summary already stands in
 	// for these rows, so the worst case is redundant history, not a hole.
 	for _, m := range toSummarise {
-		if delErr := c.host.CompactionMessages().Delete(commitCtx, sessionID, m.ID); delErr != nil {
+		if delErr := c.host.CompactionMessages().DeleteForCompaction(commitCtx, sessionID, m.ID); delErr != nil {
 			slog.Warn("silent summarise: failed to delete old message", "id", m.ID, "err", delErr)
 		}
 	}

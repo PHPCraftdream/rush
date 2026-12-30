@@ -65,7 +65,10 @@ func naturalWorkspaceSettingsPath(workingDir string) string {
 	if workingDir == "" {
 		return ""
 	}
-	dataDir, _ := datadir.DefaultDataDirForWorkspace(workingDir)
+	dataDir, _, err := datadir.DefaultDataDirForWorkspace(workingDir)
+	if err != nil {
+		return ""
+	}
 	// The natural workspace settings file is a LOGICAL slot: select the
 	// active sibling (rush.ktav when present) so a lock living only in the
 	// Ktav document is visible. docread.ReadSlotOf passes an already-selected .ktav

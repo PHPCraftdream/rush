@@ -109,12 +109,12 @@ func redirectionAllowed() bool {
 // The result is deterministic for a given (workingDir, flags, disk
 // state): Load and ResolveDataDirectory both call this one function, so
 // rescue commands always agree with what Load stored.
-func resolveDataDirectory(workingDir, dataDirFlag, dataDirFromConfig string) (string, DataDirSource) {
+func resolveDataDirectory(workingDir, dataDirFlag, dataDirFromConfig string) (string, DataDirSource, error) {
 	if dataDirFlag != "" {
-		return cleanDataDirPath(workingDir, dataDirFlag), DataDirSourceFlag
+		return cleanDataDirPath(workingDir, dataDirFlag), DataDirSourceFlag, nil
 	}
 	if dataDirFromConfig != "" {
-		return cleanDataDirPath(workingDir, dataDirFromConfig), DataDirSourceConfig
+		return cleanDataDirPath(workingDir, dataDirFromConfig), DataDirSourceConfig, nil
 	}
 	return defaultDataDirForWorkspace(workingDir, true)
 }
@@ -143,26 +143,33 @@ func dataDirIsSharedOfLinkedWorktree(workingDir, dataDir string, source DataDirS
 	if info == nil || info.mainRoot == "" {
 		return false
 	}
-	return slices.ContainsFunc(MainDataDirs(info.mainRoot), func(dir string) bool { return sameDir(dataDir, dir) })
+	// The main .rush is shared even while the pointer beside it is broken.
+	if sameDir(dataDir, filepath.Join(info.mainRoot, cfgmodel.DefaultDataDirectory)) {
+		return true
+	}
+	dirs, err := MainDataDirs(info.mainRoot)
+	return err == nil && slices.ContainsFunc(dirs, func(dir string) bool { return sameDir(dataDir, dir) })
 }
 
 // defaultDataDirForWorkspace implements priorities 3-5 for the case
 // where neither the flag nor the config named a directory.
 // create makes the project's folder in the user directory when it has none.
-func defaultDataDirForWorkspace(workingDir string, create bool) (string, DataDirSource) {
+func defaultDataDirForWorkspace(workingDir string, create bool) (string, DataDirSource, error) {
 	fallback := filepath.Join(workingDir, cfgmodel.DefaultDataDirectory)
 
 	wtRoot := worktreeRoot(workingDir)
 	if wtRoot == "" {
-		if dir, ok := userStore(workingDir, create); ok {
-			return dir, DataDirSourceUserProject
+		if dir, ok, err := userStore(workingDir, create); err != nil {
+			return "", "", err
+		} else if ok {
+			return dir, DataDirSourceUserProject, nil
 		}
 		// Not inside any git working tree: the closest .rush (bounded
 		// by the working directory itself) or <cwd>/.rush, as before.
 		if local, ok := fsext.LookupClosestBounded(workingDir, workingDir, cfgmodel.DefaultDataDirectory); ok {
-			return local, DataDirSourceLegacyLocal
+			return local, DataDirSourceLegacyLocal, nil
 		}
-		return fallback, DataDirSourceDefault
+		return fallback, DataDirSourceDefault, nil
 	}
 
 	info := linkedWorktreeInfo(wtRoot)
@@ -178,7 +185,7 @@ func defaultDataDirForWorkspace(workingDir string, create bool) (string, DataDir
 			slog.Warn("Using legacy local data directory in linked worktree",
 				"data_dir", localDir,
 				"hint", "remove the directory or let the shared switch adopt this worktree")
-			return localDir, DataDirSourceLegacyLocal
+			return localDir, DataDirSourceLegacyLocal, nil
 		}
 		if hasLocalRushDB {
 			slog.Warn("Stray local DB ignored; linked worktree uses the shared data directory",
@@ -187,33 +194,37 @@ func defaultDataDirForWorkspace(workingDir string, create bool) (string, DataDir
 		}
 		if redirectionAllowed() {
 			if isDevBuild() {
-				return filepath.Join(wtRoot, cfgmodel.DefaultDataDirectory, "dev"), DataDirSourceDevIsolated
+				return filepath.Join(wtRoot, cfgmodel.DefaultDataDirectory, "dev"), DataDirSourceDevIsolated, nil
 			}
 			if info.mainRoot != "" {
-				if dir, ok := userStore(info.mainRoot, create); ok {
-					return dir, DataDirSourceUserProject
+				if dir, ok, err := userStore(info.mainRoot, create); err != nil {
+					return "", "", err
+				} else if ok {
+					return dir, DataDirSourceUserProject, nil
 				}
-				return filepath.Join(info.mainRoot, cfgmodel.DefaultDataDirectory), DataDirSourceShared
+				return filepath.Join(info.mainRoot, cfgmodel.DefaultDataDirectory), DataDirSourceShared, nil
 			}
 		}
-		return fallback, DataDirSourceDefault
+		return fallback, DataDirSourceDefault, nil
 	}
 
 	// A nested project keeps the sessions it has, whatever the root says.
 	if hasLocalRushDB && !sameDir(localDir, filepath.Join(wtRoot, cfgmodel.DefaultDataDirectory)) {
-		return localDir, DataDirSourceLegacyLocal
+		return localDir, DataDirSourceLegacyLocal, nil
 	}
 
-	if dir, ok := userStore(workingDir, create); ok {
-		return dir, DataDirSourceUserProject
+	if dir, ok, err := userStore(workingDir, create); err != nil {
+		return "", "", err
+	} else if ok {
+		return dir, DataDirSourceUserProject, nil
 	}
 
 	// Not linked (main checkout, submodule, bare, or probe unavailable):
 	// the historical bounded lookup, unchanged.
 	if local, ok := fsext.LookupClosestBounded(workingDir, projectBoundary(workingDir), cfgmodel.DefaultDataDirectory); ok {
-		return local, DataDirSourceLegacyLocal
+		return local, DataDirSourceLegacyLocal, nil
 	}
-	return fallback, DataDirSourceDefault
+	return fallback, DataDirSourceDefault, nil
 }
 
 // closestLocalRushDB reports whether the closest .rush directory contains
@@ -499,7 +510,7 @@ func setOSExecutablePathForTest(path string) func() {
 // is reached only through these functions.
 
 // ResolveDataDirectory forwards resolveDataDirectory.
-func ResolveDataDirectory(workingDir, dataDirFlag, dataDirFromConfig string) (string, DataDirSource) {
+func ResolveDataDirectory(workingDir, dataDirFlag, dataDirFromConfig string) (string, DataDirSource, error) {
 	return resolveDataDirectory(workingDir, dataDirFlag, dataDirFromConfig)
 }
 
@@ -509,7 +520,7 @@ func DataDirIsSharedOfLinkedWorktree(workingDir, dataDir string, source DataDirS
 }
 
 // DefaultDataDirForWorkspace forwards defaultDataDirForWorkspace and creates nothing.
-func DefaultDataDirForWorkspace(workingDir string) (string, DataDirSource) {
+func DefaultDataDirForWorkspace(workingDir string) (string, DataDirSource, error) {
 	return defaultDataDirForWorkspace(workingDir, false)
 }
 

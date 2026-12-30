@@ -56,7 +56,7 @@ rush sessions cancel --all
 	RunE: func(cmd *cobra.Command, args []string) error {
 		all, _ := cmd.Flags().GetBool("all")
 
-		a, err := cmdkit.SetupApp(cmd)
+		a, err := cmdkit.SetupAppForStop(cmd)
 		if err != nil {
 			return err
 		}

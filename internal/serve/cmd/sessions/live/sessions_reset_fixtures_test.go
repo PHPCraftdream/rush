@@ -294,7 +294,7 @@ func resetVerifyApp(t *testing.T, cmd *cobra.Command) *app.App {
 
 func newResetTestKillCmd(t *testing.T, dataDir, cwd string) *cobra.Command {
 	t.Helper()
-	cmd := sesslocks.NewSessionsKillCmd(cmdkit.SetupApp, sessclean.PurgeQueuedWorkAfterStop, sessbatch.BatchKillLiveNote)
+	cmd := sesslocks.NewSessionsKillCmd(cmdkit.SetupAppForStop, sessclean.PurgeQueuedWorkAfterStop, sessbatch.BatchKillLiveNote)
 	ensureResetRootFlags(cmd, dataDir)
 	if cwd != "" {
 		require.NoError(t, cmd.Flags().Set("cwd", cwd))

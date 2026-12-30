@@ -11,7 +11,7 @@ import (
 	"github.com/google/uuid"
 )
 
-// ErrMessageStillStreaming is returned by Delete when the target is a
+// ErrMessageStillStreaming is returned by Delete and DeleteForCompaction when the target is a
 // non-summary assistant message that is not yet terminally finished (no
 // Finish part, or only a Partial one from the auto-checkpoint ticker) --
 // i.e. it is still owned by an in-flight agent turn. See Delete's doc
@@ -121,6 +121,50 @@ func (s *service) Delete(ctx context.Context, sessionID, id string) error {
 	// else republishes this message's state afterward). Use
 	// PublishMustDeliver so the drop only happens after a bounded wait,
 	// not on the first full buffer.
+	s.PublishMustDeliver(ctx, pubsub.DeletedEvent, message.Clone())
+	return nil
+}
+
+// DeleteForCompaction removes one compaction candidate only if it is terminal
+// and unpinned at the moment the DELETE runs. Its SQL predicate closes the
+// late-pin race between candidate selection and deletion. A candidate pinned
+// before the DELETE is a successful no-op; the existing terminal guard and
+// DeletedEvent semantics apply to an actual deletion.
+func (s *service) DeleteForCompaction(ctx context.Context, sessionID, id string) error {
+	q, release, err := s.writer(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	defer release()
+	message, err := s.Get(ctx, sessionID, id)
+	if err != nil {
+		return err
+	}
+	rowsAffected, err := q.DeleteMessageForCompaction(ctx, db.DeleteMessageForCompactionParams{
+		ID:        message.ID,
+		SessionID: sessionID,
+	})
+	if err != nil {
+		return err
+	}
+	if rowsAffected == 0 {
+		// The pin and terminal conditions can change after the initial read.
+		// Read the current row to preserve Delete's streaming error while
+		// treating a late pin (or a concurrent delete) as a no-op.
+		current, err := ownedMessage(ctx, q, sessionID, id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if current.Role == string(Assistant) && !current.FinishedAt.Valid && current.IsSummaryMessage == 0 {
+			return ErrMessageStillStreaming
+		}
+		return nil
+	}
+
+	message.DeleteGeneration = s.bumpDeleteGeneration(message.SessionID)
 	s.PublishMustDeliver(ctx, pubsub.DeletedEvent, message.Clone())
 	return nil
 }

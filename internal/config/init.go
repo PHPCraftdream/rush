@@ -583,7 +583,10 @@ func PendingProjectCommands(workingDir, dataDir string) ([]ProjectCommand, error
 	if cfg.Options != nil {
 		configured = cfg.Options.DataDirectory
 	}
-	resolved, _ := resolveDataDirectory(workingDir, dataDir, configured)
+	resolved, _, err := resolveDataDirectory(workingDir, dataDir, configured)
+	if err != nil {
+		return nil, err
+	}
 	setDefaults(cfg, workingDir, resolved)
 
 	workspace := docread.NormalizeDiscoveryPath(docread.WorkspaceConfigPath(cfg.Options.DataDirectory))

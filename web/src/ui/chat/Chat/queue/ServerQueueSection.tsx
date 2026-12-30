@@ -143,6 +143,12 @@ export class ServerQueueSection extends AntiHookComponent<IServerQueueSectionPro
           )}
           <div className="divider-line" />
         </div>
+        {view.sessionStoppedCount > 0 && (
+          <output data-test-id="queue-session-stopped" className="px-8 pb-2 text-[11px] text-text-subtle">
+            {view.sessionStoppedCount} queued item{view.sessionStoppedCount === 1 ? " was" : "s were"} canceled
+            because the session stopped.
+          </output>
+        )}
         {view.items.map(this.renderItem)}
         {view.rejected.length > 0 && (
           <>

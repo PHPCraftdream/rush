@@ -131,6 +131,9 @@ func runWorktreeRemove(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	if _, err := datadir.MainDataDirs(mainRoot); err != nil {
+		return err
+	}
 	entries, err := ListGitWorktrees(ctx, mainRoot)
 	if err != nil {
 		return err
@@ -276,8 +279,12 @@ func worktreeLiveSession(ctx context.Context, wtPath, mainRoot string) (worktree
 func worktreeLiveSessionIn(wtPath, mainRoot string, recorded func() ([]recordedLiveRun, error)) (worktreeLiveSessionInfo, error) {
 	// The default naming of `rush run --worktree <slug>` is a session
 	// named after the slug, in the MAIN checkout's shared data dir.
+	dataDirs, err := datadir.MainDataDirs(mainRoot)
+	if err != nil {
+		return worktreeLiveSessionInfo{}, err
+	}
 	probeID := filepath.Base(filepath.Clean(wtPath))
-	for i, mainData := range datadir.MainDataDirs(mainRoot) {
+	for i, mainData := range dataDirs {
 		// No locks directory: nothing is locked, and a probe would create one.
 		exists, err := locksDirExists(mainData)
 		if err != nil {
@@ -492,6 +499,9 @@ func runWorktreeList(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	if _, err := datadir.MainDataDirs(mainRoot); err != nil {
+		return err
+	}
 	entries, err := ListGitWorktrees(ctx, mainRoot)
 	if err != nil {
 		return err
@@ -543,6 +553,9 @@ func pruneDeps() wtprune.Deps {
 	return wtprune.Deps{
 		MainRoot: MainCheckoutRoot,
 		List: func(ctx context.Context, mainRoot string) ([]wtprune.Entry, error) {
+			if _, err := datadir.MainDataDirs(mainRoot); err != nil {
+				return nil, err
+			}
 			entries, err := ListGitWorktrees(ctx, mainRoot)
 			if err != nil {
 				return nil, err

@@ -31,8 +31,8 @@ func PurgeQueuedWorkAfterStop(cmd *cobra.Command, sessionID string) {
 		fmt.Fprintf(os.Stderr, "warning: failed to purge queued runs/injects of session %s: %v\n", sessionID, err)
 		return
 	}
-	if purged.RunQueue+purged.PendingInject+purged.OrphanOutbox > 0 {
-		fmt.Fprintf(os.Stderr, "purged queued work of session %s: %d run-queue, %d pending inject(s), %d orphan-outbox row(s)\n",
-			sessionID, purged.RunQueue, purged.PendingInject, purged.OrphanOutbox)
+	if purged.RunQueue+purged.PendingInject+purged.OrphanOutbox+purged.WebQueueItems > 0 {
+		fmt.Fprintf(os.Stderr, "purged queued work of session %s: %d run-queue, %d pending inject(s), %d orphan-outbox row(s), web_queue_items=%d (canceled)\n",
+			sessionID, purged.RunQueue, purged.PendingInject, purged.OrphanOutbox, purged.WebQueueItems)
 	}
 }

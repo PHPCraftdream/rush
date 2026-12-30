@@ -66,6 +66,20 @@ func TestLoad_HomeFlag_ExplicitDataDirAtMainRush(t *testing.T) {
 		require.False(t, loaded.WorkspaceHome(), "MainDataDirs must name the store the pointer leads to")
 	})
 
+	// Fails if dataDirIsSharedOfLinkedWorktree answers false when the pointer is broken.
+	t.Run("flag data dir at the main .rush is not home beside a broken pointer", func(t *testing.T) {
+		mainRoot, wtRoot := makeMainRepoWithWorktree(t)
+		mainData := filepath.Join(mainRoot, ".rush")
+		require.NoError(t, os.MkdirAll(mainData, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(mainData, "project-store.json"), []byte(filepath.Join(t.TempDir(), "gone")+"\n"), 0o600))
+		t.Cleanup(setOSExecutablePathForTest(filepath.Join(t.TempDir(), "tmp-exe", "rush.exe")))
+
+		store, err := Load(wtRoot, mainData, false)
+		require.NoError(t, err)
+		require.False(t, store.WorkspaceHome())
+		require.False(t, store.MayMigrateData())
+	})
+
 	t.Run("flag data dir elsewhere in a linked worktree stays home", func(t *testing.T) {
 		_, wtRoot := makeMainRepoWithWorktree(t)
 		other := filepath.Join(t.TempDir(), "other-data")

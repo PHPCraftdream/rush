@@ -32,6 +32,42 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
+// SummaryProviderCost totals provider-reported summary charges across steps.
+func SummaryProviderCost(steps []fantasy.StepResult, costFor func(fantasy.ProviderMetadata) *float64) *float64 {
+	var total *float64
+	for _, step := range steps {
+		if cost := costFor(step.ProviderMetadata); cost != nil {
+			if total == nil {
+				total = new(float64)
+			}
+			*total += *cost
+		}
+	}
+	return total
+}
+
+func accountDiscardedSummary(deps SummarizeBodyDeps, ctx context.Context, sessionID string, model agentcall.Model, resp *fantasy.AgentResult) error {
+	return accountDiscardedSummaryResult(ctx, sessionID, model, resp, deps.Sessions(), deps.NormalizeUsage, deps.UpdateSessionUsage, deps.OpenrouterCost, deps.CommitMaxDuration)
+}
+
+func accountDiscardedSummaryResult(ctx context.Context, sessionID string, model agentcall.Model, resp *fantasy.AgentResult, sessions coresession.Service, normalize func(string, fantasy.Usage) fantasy.Usage, update func(agentcall.Model, *coresession.Session, fantasy.Usage, *float64) float64, costFor func(fantasy.ProviderMetadata) *float64, maxDuration time.Duration) error {
+	if resp == nil {
+		return nil
+	}
+	usage := normalize(model.Model.Provider(), resp.TotalUsage)
+
+	var snapshot coresession.Session
+	cost := update(model, &snapshot, usage, SummaryProviderCost(resp.Steps, costFor))
+	callbeat.AddHeartbeatUsage(ctx, model.Model.Provider(), model.Model.Model(), usage, cost)
+	if cost == 0 {
+		return nil
+	}
+	chargeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), maxDuration)
+	defer cancel()
+	_, err := sessions.IncrementCost(chargeCtx, sessionID, cost)
+	return err
+}
+
 // SummarizeAdmission bundles the host seams SummarizeAdmit needs: the
 // summarize queue, the runWg admission pair, the sentinel error providers,
 // and the mailbox-ownership and runSummarize callbacks.
@@ -366,6 +402,7 @@ func RunSummarizeBody(deps SummarizeBodyDeps, ctx context.Context, sessionID str
 		Messages:        aiMsgs,
 		Headers:         deps.SessionHeaders(sessionID),
 		ProviderOptions: opts,
+		StopWhen:        oneSummaryStep,
 		PrepareStep: func(callContext context.Context, options fantasy.PrepareStepFunctionOptions) (_ context.Context, prepared fantasy.PrepareStepResult, err error) {
 			prepared.Messages = options.Messages
 			if systemPromptPrefix != "" {
@@ -423,7 +460,13 @@ func RunSummarizeBody(deps SummarizeBodyDeps, ctx context.Context, sessionID str
 		},
 	}
 	resp, tried, err := streamCachedSummary(deps, ctx, sessionID, smartModel, aiMsgs, summaryPromptText, call)
-	if resp == nil && err == nil {
+	if err != nil {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), deps.CommitMaxDuration)
+		deleteErr := deps.Messages().Delete(cleanupCtx, sessionID, summaryMessage.ID)
+		cleanupCancel()
+		return errors.Join(err, deleteErr)
+	}
+	if resp == nil {
 		if tried {
 			discardRetryContent = true
 			if err := truncateAbandonedContent(); err != nil {
@@ -457,6 +500,13 @@ func RunSummarizeBody(deps SummarizeBodyDeps, ctx context.Context, sessionID str
 		}
 		return err
 	}
+	if validationErr := validateSummaryResult(resp, smartModel.Model.Provider(), smartModel.Model.Model()); validationErr != nil {
+		accountErr := accountDiscardedSummary(deps, ctx, sessionID, smartModel, resp)
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), deps.CommitMaxDuration)
+		deleteErr := deps.Messages().Delete(cleanupCtx, sessionID, summaryMessage.ID)
+		cleanupCancel()
+		return errors.Join(validationErr, accountErr, deleteErr)
+	}
 
 	summaryMessage.AddFinish(message.FinishReasonEndTurn, "", "")
 	cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), deps.CommitMaxDuration)
@@ -479,17 +529,7 @@ func RunSummarizeBody(deps SummarizeBodyDeps, ctx context.Context, sessionID str
 	commitCtx, commitCancel := context.WithTimeout(context.WithoutCancel(ctx), deps.CommitMaxDuration)
 	defer commitCancel()
 
-	var openrouterCost *float64
-	for _, step := range resp.Steps {
-		stepCost := deps.OpenrouterCost(step.ProviderMetadata)
-		if stepCost != nil {
-			newCost := *stepCost
-			if openrouterCost != nil {
-				newCost += *openrouterCost
-			}
-			openrouterCost = &newCost
-		}
-	}
+	openrouterCost := SummaryProviderCost(resp.Steps, deps.OpenrouterCost)
 
 	// Re-fetch the session to pick up any user edits that happened while the
 	// summary was streaming, then overlay our own fields.
@@ -525,7 +565,7 @@ func RunSummarizeBody(deps SummarizeBodyDeps, ctx context.Context, sessionID str
 	// drop the historical non-pinned messages. The summary message itself was
 	// created AFTER the snapshot above so it is not in toDelete.
 	for _, m := range toDelete {
-		if delErr := deps.Messages().Delete(commitCtx, sessionID, m.ID); delErr != nil {
+		if delErr := deps.Messages().DeleteForCompaction(commitCtx, sessionID, m.ID); delErr != nil {
 			slog.Warn("summarise: failed to delete old message", "id", m.ID, "err", delErr)
 		}
 	}
