@@ -369,7 +369,7 @@ func dataDirIsSharedOfLinkedWorktree(workingDir, dataDir string, source DataDirS
 	return datadir.DataDirIsSharedOfLinkedWorktree(workingDir, dataDir, source)
 }
 
-func defaultDataDirForWorkspace(workingDir string) (string, DataDirSource) {
+func defaultDataDirForWorkspace(workingDir string) (string, DataDirSource, error) {
 	return datadir.DefaultDataDirForWorkspace(workingDir)
 }
 
@@ -379,7 +379,7 @@ func projectBoundary(dir string) string { return datadir.ProjectBoundary(dir) }
 
 func redirectionAllowed() bool { return datadir.RedirectionAllowed() }
 
-func resolveDataDirectory(workingDir, dataDirFlag, dataDirFromConfig string) (string, DataDirSource) {
+func resolveDataDirectory(workingDir, dataDirFlag, dataDirFromConfig string) (string, DataDirSource, error) {
 	return datadir.ResolveDataDirectory(workingDir, dataDirFlag, dataDirFromConfig)
 }
 

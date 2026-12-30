@@ -32,7 +32,7 @@ type CandidateSpec struct {
 	// Screen keeps back what project files may not apply; nil-safe.
 	Screen *ConsentScreen
 	// DataDirectory picks the data directory, given the one the files name.
-	DataDirectory func(configured string) string
+	DataDirectory func(configured string) (string, error)
 	// BeforeWorkspace runs once the data directory is known; optional.
 	BeforeWorkspace func(dataDirectory string) error
 	// AfterWorkspace and AfterExternal are optional.
@@ -108,7 +108,11 @@ func AssembleCandidate(spec CandidateSpec) (*Candidate, error) {
 	if cfg.Options != nil {
 		configured = cfg.Options.DataDirectory
 	}
-	setDefaults(cfg, spec.WorkingDir, spec.DataDirectory(configured))
+	dataDirectory, err := spec.DataDirectory(configured)
+	if err != nil {
+		return nil, err
+	}
+	setDefaults(cfg, spec.WorkingDir, dataDirectory)
 	if err := validateLimits(cfg.Options); err != nil {
 		return nil, err
 	}

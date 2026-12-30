@@ -60,6 +60,11 @@ final answer) and everything on stderr are additionally mirrored into
   slug. Data lives in the main checkout's shared store (its folder in the
   user data directory, or `<main>/.rush`)
   (production binaries; dev builds isolate to `<wt>/.rush/dev`).
+- **Unavailable store** — if the folder named by
+  `<main>/.rush/project-store.json` cannot be used, runs refuse to start and
+  `rush worktree list`, `remove` and `prune` stop too, because live runs
+  cannot be ruled out. `rush projects store` shows the folder; restore it, or
+  run `rush projects store project` to leave it.
 - **Mirroring** — the run's stdout and stderr are also written to
   `<main>/.rush/stdin/<session>.{out,err}`, each capped at the last
   8 MiB, so results survive `rush worktree remove`. Shell redirection

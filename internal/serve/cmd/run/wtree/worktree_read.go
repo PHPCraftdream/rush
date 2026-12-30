@@ -148,8 +148,12 @@ type recordedLiveRun struct {
 // recordedLiveRuns lists the live top-level sessions of the shared main stores
 // and of every isolated agent-dbs store.
 func recordedLiveRuns(ctx context.Context, mainRoot string, target ...string) ([]recordedLiveRun, error) {
+	dataDirs, err := datadir.MainDataDirs(mainRoot)
+	if err != nil {
+		return nil, err
+	}
 	var runs []recordedLiveRun
-	for i, dataDir := range datadir.MainDataDirs(mainRoot) {
+	for i, dataDir := range dataDirs {
 		more, err := storeLiveRuns(ctx, dataDir, false, target...)
 		if err != nil {
 			return nil, err

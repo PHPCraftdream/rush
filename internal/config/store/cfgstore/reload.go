@@ -273,7 +273,7 @@ func (s *ConfigStore) buildAndPublishReload(ctx context.Context, expectedUncerta
 		Debug:          s.debug,
 		Screen:         screen,
 		// Selected once by Load.
-		DataDirectory: func(string) string { return dataDir },
+		DataDirectory: func(string) (string, error) { return dataDir, nil },
 		AfterWorkspace: func(c *Candidate) error {
 			if hook := s.reloadAfterDiskRead; hook != nil {
 				hook()

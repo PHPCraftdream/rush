@@ -66,3 +66,37 @@ func TestOpen_RequiresWorkingDir(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "Options.WorkingDir is required")
 }
+
+func TestOpen_RefusesBrokenProjectPointer(t *testing.T) {
+	isolateGlobalConfigForWorkdirTest(t)
+	workDir := t.TempDir()
+	t.Setenv("RUSH_PROJECT_STORE", "1")
+	t.Setenv("RUSH_PROJECT_DATA_DIR", filepath.Join(t.TempDir(), "projects"))
+	target := filepath.Join(t.TempDir(), "missing-store")
+	pointer := filepath.Join(workDir, ".rush", "project-store.json")
+	require.NoError(t, os.MkdirAll(filepath.Dir(pointer), 0o700))
+	require.NoError(t, os.WriteFile(pointer, []byte(target+"\n"), 0o600))
+
+	// Fails if `if err != nil { return nil, fmt.Errorf(...) }` is removed from openApplication.
+	_, err := sdk.Open(context.Background(), sdk.Options{WorkingDir: workDir})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), target)
+}
+
+func TestOpen_ExplicitDataDirBypassesBrokenProjectPointer(t *testing.T) {
+	isolateGlobalConfigForWorkdirTest(t)
+	workDir := t.TempDir()
+	t.Setenv("RUSH_PROJECT_STORE", "1")
+	t.Setenv("RUSH_PROJECT_DATA_DIR", filepath.Join(t.TempDir(), "projects"))
+	target := filepath.Join(t.TempDir(), "missing-store")
+	pointer := filepath.Join(workDir, ".rush", "project-store.json")
+	require.NoError(t, os.MkdirAll(filepath.Dir(pointer), 0o700))
+	require.NoError(t, os.WriteFile(pointer, []byte(target+"\n"), 0o600))
+	explicit := filepath.Join(t.TempDir(), "explicit-store")
+
+	// Fails if openApplication changes `config.Init(workDir, o.DataDir, ...)` to pass an empty DataDir.
+	client, err := sdk.Open(context.Background(), sdk.Options{WorkingDir: workDir, DataDir: explicit})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	require.FileExists(t, filepath.Join(explicit, "rush_store_v1.db"))
+}

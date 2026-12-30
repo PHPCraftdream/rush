@@ -4,6 +4,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -17,6 +20,8 @@ import (
 
 const (
 	projectStorePointer = "project-store.json"
+	// projectStorePointerAdvice names the ways out of an unusable store.
+	projectStorePointerAdvice = "restore the store or select one explicitly with `rush --data-dir <path>` or `rush projects store project`"
 	// localStoreFlag in <project>/.rush keeps the project's data there.
 	localStoreFlag = "store-local"
 	// projectGitIgnore is what a data directory in the project gets too.
@@ -35,12 +40,16 @@ func SetUserStoreDefaultForTest(on bool) func() {
 
 // userStore resolves a workspace's user-folder store: the one its pointer
 // names, else a new one. ok is false when the data belongs in the project.
-func userStore(workspace string, create bool) (string, bool) {
+func userStore(workspace string, create bool) (string, bool, error) {
 	if LocalStoreFlagged(workspace) {
-		return "", false
+		return "", false, nil
 	}
-	if pointed, ok := ResolveProjectPointer(workspace); ok {
-		return pointed, true
+	pointed, err := ResolveProjectPointer(workspace)
+	if err != nil {
+		return "", false, err
+	}
+	if pointed != "" {
+		return pointed, true, nil
 	}
 	wanted := userStoreDefault
 	switch os.Getenv("RUSH_PROJECT_STORE") {
@@ -50,7 +59,7 @@ func userStore(workspace string, create bool) (string, bool) {
 		wanted = true
 	}
 	if !wanted {
-		return "", false
+		return "", false, nil
 	}
 	return userProjectDataDir(workspace, create)
 }
@@ -89,16 +98,23 @@ func SetLocalStoreFlag(workspace string, on bool) error {
 
 // MainDataDirs lists the shared data directories of a main checkout, the one in
 // use first: a run started before a switch may still be live in the other.
-func MainDataDirs(mainRoot string) []string {
+func MainDataDirs(mainRoot string) ([]string, error) {
 	local := filepath.Join(mainRoot, cfgmodel.DefaultDataDirectory)
-	pointed, ok := ResolveProjectPointer(mainRoot)
-	switch {
-	case !ok || sameDir(pointed, local):
-		return []string{local}
-	case LocalStoreFlagged(mainRoot):
-		return []string{local, pointed}
+	flagged := LocalStoreFlagged(mainRoot)
+	pointed, err := ResolveProjectPointer(mainRoot)
+	if err != nil {
+		if flagged {
+			return []string{local}, nil // the user left the broken store on purpose
+		}
+		return nil, err
 	}
-	return []string{pointed, local}
+	switch {
+	case pointed == "", sameDir(pointed, local):
+		return []string{local}, nil
+	case flagged:
+		return []string{local, pointed}, nil
+	}
+	return []string{pointed, local}, nil
 }
 
 // ensureProjectDir creates the project's .rush, ignored by git.
@@ -125,47 +141,47 @@ func HasLocalStore(dir string) bool {
 }
 
 // userProjectDataDir returns the configured user-folder data path, or
-// the historical workspace path when project storage cannot be resolved.
-func userProjectDataDir(workspace string, create bool) (string, bool) {
+// reports that the historical project-local store already owns the data.
+func userProjectDataDir(workspace string, create bool) (string, bool, error) {
 	root := configuredProjectRoot()
 	main := projectRoot(workspace)
 	// No data is moved, so a project that already has sessions keeps them.
 	if HasLocalStore(main) || HasLocalStore(canonicalConfigPath(workspace)) {
-		return "", false
+		return "", false, nil
 	}
 	path := filepath.Join(root, ProjectKey(main))
 	if !create {
-		return path, true
+		return path, true, nil
 	}
 	if err := os.MkdirAll(path, 0o700); err != nil {
-		return "", false
+		return "", false, fmt.Errorf("create project data directory %s: %w; %s", path, err, projectStorePointerAdvice)
 	}
 	metadata, err := json.Marshal(struct {
 		MainRoot string `json:"main_root"`
 	}{main})
 	if err != nil {
-		return "", false
+		return "", false, fmt.Errorf("encode project data metadata for %q: %w", path, err)
 	}
 	// Processes that start together in a new project must agree on the folder,
 	// so losing the rename to another one is not a failure.
 	about := filepath.Join(path, "project.json")
 	if err := fsext.AtomicWriteFile(about, metadata, 0o600); err != nil {
 		if _, statErr := os.Stat(about); statErr != nil {
-			return "", false
+			return "", false, fmt.Errorf("write project data metadata %q: %w", about, err)
 		}
 	}
 	pointer := filepath.Join(main, ".rush", projectStorePointer)
 	if err := ensureProjectDir(filepath.Dir(pointer)); err != nil {
-		return "", false
+		return "", false, fmt.Errorf("prepare project store pointer %q: %w", pointer, err)
 	}
 	if err := fsext.AtomicWriteFile(pointer, []byte(path+"\n"), 0o600); err != nil {
 		// Another process starting in the same new project may have won the rename.
-		if pointed, ok := ResolveProjectPointer(workspace); ok {
-			return pointed, true
+		if pointed, pointerErr := ResolveProjectPointer(workspace); pointerErr == nil && pointed != "" {
+			return pointed, true, nil
 		}
-		return "", false
+		return "", false, fmt.Errorf("write project store pointer %q: %w", pointer, err)
 	}
-	return path, true
+	return path, true, nil
 }
 
 // ProjectKey returns a stable directory key for a normalized absolute project root.
@@ -199,17 +215,37 @@ func RelinkProject(oldRoot, newRoot string) error {
 	if err != nil {
 		return err
 	}
+	newRoot = canonicalConfigPath(newRoot)
+	if info, err := os.Stat(newRoot); err != nil {
+		return err
+	} else if !info.IsDir() {
+		return os.ErrInvalid
+	}
+
+	pointed, pointerErr := ResolveProjectPointer(newRoot)
+	if pointerErr != nil {
+		return pointerErr
+	}
+	if pointed != "" {
+		oldInfo, oldErr := os.Stat(oldData)
+		if oldErr != nil && !errors.Is(oldErr, os.ErrNotExist) {
+			return oldErr
+		}
+		if oldErr == nil {
+			if !oldInfo.IsDir() {
+				return os.ErrInvalid
+			}
+			if !sameDir(pointed, oldData) {
+				return fmt.Errorf("project store conflict: moved pointer %s targets %s, distinct from existing old store %s; refusing to overwrite either store", filepath.Join(newRoot, ".rush", projectStorePointer), pointed, oldData)
+			}
+		}
+		return nil
+	}
 	info, err := os.Stat(oldData)
 	if err != nil {
 		return err
 	}
 	if !info.IsDir() {
-		return os.ErrInvalid
-	}
-	newRoot = canonicalConfigPath(newRoot)
-	if info, err := os.Stat(newRoot); err != nil {
-		return err
-	} else if !info.IsDir() {
 		return os.ErrInvalid
 	}
 	pointer := filepath.Join(newRoot, ".rush", projectStorePointer)
@@ -235,13 +271,41 @@ func workingDirectory() string {
 }
 
 // ResolveProjectPointer reads the pointer installed in a workspace, if any.
-func ResolveProjectPointer(workspace string) (string, bool) {
+// A missing pointer returns an empty path and nil error; a broken target returns
+// the target path with an actionable error so callers cannot silently create a
+// second store.
+func ResolveProjectPointer(workspace string) (string, error) {
 	root := projectRoot(workspace)
-	data, err := os.ReadFile(filepath.Join(root, ".rush", projectStorePointer))
+	pointer := filepath.Join(root, ".rush", projectStorePointer)
+	data, err := os.ReadFile(pointer)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
 	if err != nil {
-		return "", false
+		return "", fmt.Errorf("read project store pointer %s: %w", pointer, err)
 	}
 	path := strings.TrimSpace(string(data))
+	if path == "" {
+		return path, fmt.Errorf("project store pointer %s has an empty target; %s", pointer, projectStorePointerAdvice)
+	}
 	info, err := os.Stat(path)
-	return path, err == nil && info.IsDir()
+	if err != nil {
+		return path, fmt.Errorf("project store pointer %s targets %s, which is unavailable: %w; %s", pointer, path, err, projectStorePointerAdvice)
+	}
+	if !info.IsDir() {
+		return path, fmt.Errorf("project store pointer %s targets %s, which is not a directory; %s", pointer, path, projectStorePointerAdvice)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return path, fmt.Errorf("project store pointer %s targets unreadable directory %s: %w; %s", pointer, path, err, projectStorePointerAdvice)
+	}
+	_, readErr := file.Readdirnames(1)
+	closeErr := file.Close()
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		return path, fmt.Errorf("project store pointer %s targets unreadable directory %s: %w; %s", pointer, path, readErr, projectStorePointerAdvice)
+	}
+	if closeErr != nil {
+		return path, fmt.Errorf("project store pointer %s targets unreadable directory %s: %w; %s", pointer, path, closeErr, projectStorePointerAdvice)
+	}
+	return path, nil
 }

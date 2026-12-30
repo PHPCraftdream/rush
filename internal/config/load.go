@@ -135,9 +135,12 @@ func loadOnce(ktavCtx context.Context, workingDir, dataDir string, debug bool, c
 		Screen:         consent,
 		// Data-directory selection (SD-D #1143, WS-3) runs only here, never
 		// on reload.
-		DataDirectory: func(configured string) string {
-			dataDirResolved, dataDirSource = resolveDataDirectory(workingDir, dataDir, configured)
-			return dataDirResolved
+		DataDirectory: func(configured string) (string, error) {
+			resolved, source, err := resolveDataDirectory(workingDir, dataDir, configured)
+			if err == nil {
+				dataDirResolved, dataDirSource = resolved, source
+			}
+			return resolved, err
 		},
 		BeforeWorkspace: func(dataDirectory string) error {
 			if err := slotmigrate.KtavMigrateWorkspaceIfNeeded(ktavCtx, workingDir, dataDirectory); err != nil {
@@ -263,7 +266,10 @@ func ResolveDataDirectory(workingDir, dataDir string) (string, error) {
 	if cfg.Options != nil {
 		configuredDataDir = cfg.Options.DataDirectory
 	}
-	dataDirResolved, _ := resolveDataDirectory(workingDir, dataDir, configuredDataDir)
+	dataDirResolved, _, err := resolveDataDirectory(workingDir, dataDir, configuredDataDir)
+	if err != nil {
+		return "", err
+	}
 	return dataDirResolved, nil
 }
 
@@ -332,7 +338,10 @@ func loadLocalConfig(workingDir, dataDir string) (*Config, error) {
 	if cfg.Options != nil {
 		configuredDataDir = cfg.Options.DataDirectory
 	}
-	dataDirResolved, _ := resolveDataDirectory(workingDir, dataDir, configuredDataDir)
+	dataDirResolved, _, err := resolveDataDirectory(workingDir, dataDir, configuredDataDir)
+	if err != nil {
+		return nil, err
+	}
 	setDefaults(cfg, workingDir, dataDirResolved)
 
 	workspaceDiscoveryPath := docread.NormalizeDiscoveryPath(docread.WorkspaceConfigPath(cfg.Options.DataDirectory))
