@@ -355,6 +355,62 @@ test("§5.4 cutover is refused while legacy work is pending", async ({ page }) =
 // The holdStatuses seam keeps those receipts undelivered while the snapshot
 // lands, proving the old snapshot-barrier replay is really gone.
 
+type SentFrame = Awaited<ReturnType<typeof framesOfType>>[number];
+const contentOfFrame = (frame: SentFrame): unknown => payloadOf(frame).content;
+const isHeadFrame = (frame: SentFrame): boolean => payloadOf(frame).queueProtocol === undefined;
+const headCount = async (page: Page): Promise<number> =>
+  (await framesOfType(page, "queue_snapshot")).filter(isHeadFrame).length;
+const headCountAfterTick = (page: Page) => async (): Promise<number> => {
+  await page.clock.runFor(1_000);
+  return headCount(page);
+};
+const contentOfItem = (item: { content: string }): string => item.content;
+const backendContents = (backend: QueueBackend, sessionID: string) => (): string[] =>
+  backend.items(sessionID).map(contentOfItem);
+
+// Mutation: remove this.waiting.has(id) from Recovery.blocked and Y passes X's held-status barrier.
+test("§5.4 offline Y waits for X's missing status before replaying", async ({ page }) => {
+  queueBackend = createQueueBackend();
+  await page.clock.install({ time: new Date("2025-01-01T00:00:00.000Z") });
+  await openV1(page, queueBackend, "xy-1", "Offline XY");
+  await page.clock.pauseAt(new Date("2025-01-01T00:01:00.000Z"));
+
+  queueBackend.holdStatuses = true;
+  queueBackend.dropNextMutation = true;
+  await page.getByTestId("chat-input-textarea").fill("X");
+  await page.getByTestId("chat-input-send-button").click();
+  const originalX = await waitForWSSend(page, "queue_enqueue", 5_000);
+  const xOpID = payloadOf(originalX).clientOpId as string;
+  await expect(page.getByTestId("queue-pending")).toBeVisible();
+  expect(queueBackend.items("xy-1")).toHaveLength(0);
+
+  await goOffline(page);
+  await page.getByTestId("chat-input-textarea").fill("Y");
+  await page.getByTestId("chat-input-send-button").click();
+  await expect(page.getByTestId("chat-input-offline-indicator")).toContainText("1 queued");
+  expect((await framesOfType(page, "queue_enqueue")).map(contentOfFrame)).toEqual(["X"]);
+
+  await page.clock.runFor(2_000);
+  const status = await waitForWSSend(page, "queue_status", 5_000);
+  expect(payloadOf(status).clientOpIds).toEqual([xOpID]);
+  // Only a session negotiated on this connection asks for a head without
+  // queueProtocol, so a new one proves that the reconnect snapshot was applied.
+  const headsBefore = await headCount(page);
+  await expect
+    .poll(headCountAfterTick(page), { timeout: 10_000 })
+    .toBeGreaterThan(headsBefore);
+  await expect(page.getByTestId("queue-pending")).toBeVisible();
+  expect((await framesOfType(page, "queue_enqueue")).map(contentOfFrame)).toEqual(["X"]);
+
+  queueBackend.releaseStatuses();
+  await expect.poll(backendContents(queueBackend, "xy-1")).toEqual(["X", "Y"]);
+  await expect(page.getByTestId("queue-pending")).toBeHidden({ timeout: 5_000 });
+  const enqueues = await framesOfType(page, "queue_enqueue");
+  expect(enqueues.map(contentOfFrame)).toEqual(["X", "X", "Y"]);
+  expect(payloadOf(enqueues[1]).clientOpId).toBe(xOpID);
+  expect(backendContents(queueBackend, "xy-1")()).toEqual(["X", "Y"]);
+});
+
 // Mutation (one production TS line, must fail this test): in QueueClient's
 // onState probe branch (web/src/state/queue/client/queueClient.ts) replay the
 // session's still-outstanding sent ops right after the handshake (restoring
