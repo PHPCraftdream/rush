@@ -376,9 +376,10 @@ type APIRun struct {
 }
 
 type apiRunEntry struct {
-	run      APIRun
-	notify   chan struct{}
-	Sequence uint64
+	run           APIRun
+	notify        chan struct{}
+	Sequence      uint64
+	awaitingSince *time.Time
 }
 
 // APIRunRegistry is process-local and should be created once per API route set.
@@ -403,7 +404,7 @@ func (r *APIRunRegistry) Create(sessionID, tokenID string) (APIRun, error) {
 	now := r.now().UTC()
 	r.evictExpiredLocked(now)
 	if len(r.Runs) >= APIRunMaxRetained {
-		r.evictOldestFinishedLocked()
+		r.evictOldestRetainedLocked()
 	}
 	if len(r.Runs) >= APIRunMaxRetained {
 		return APIRun{}, ErrAPIRunRegistryFull
@@ -469,6 +470,11 @@ func (r *APIRunRegistry) Transition(id string, state APIRunState, errorCode, err
 	}
 	now := r.now().UTC()
 	entry.run.State = state
+	if state == APIRunAwaitingAnswer {
+		entry.awaitingSince = timePointer(now)
+	} else {
+		entry.awaitingSince = nil
+	}
 	if state == APIRunRunning && entry.run.StartedAt == nil {
 		entry.run.StartedAt = timePointer(now.UTC())
 	}
@@ -562,19 +568,29 @@ func (r *APIRunRegistry) evictExpiredLocked(now time.Time) {
 	for id, entry := range r.Runs {
 		if wire.TerminalAPIRunState(entry.run.State) && entry.run.FinishedAt != nil && now.Sub(*entry.run.FinishedAt) >= APIRunTTL {
 			delete(r.Runs, id)
+			continue
+		}
+		if entry.run.State == APIRunAwaitingAnswer && entry.awaitingSince != nil && now.Sub(*entry.awaitingSince) >= APIRunTTL {
+			delete(r.Runs, id)
 		}
 	}
 }
 
-func (r *APIRunRegistry) evictOldestFinishedLocked() {
+func (r *APIRunRegistry) evictOldestRetainedLocked() {
 	var oldestID string
-	var oldestFinished time.Time
+	var oldestAt time.Time
 	for id, entry := range r.Runs {
-		if !wire.TerminalAPIRunState(entry.run.State) || entry.run.FinishedAt == nil {
+		var retainedAt *time.Time
+		if wire.TerminalAPIRunState(entry.run.State) {
+			retainedAt = entry.run.FinishedAt
+		} else if entry.run.State == APIRunAwaitingAnswer {
+			retainedAt = entry.awaitingSince
+		}
+		if retainedAt == nil {
 			continue
 		}
-		if oldestID == "" || entry.run.FinishedAt.Before(oldestFinished) {
-			oldestID, oldestFinished = id, *entry.run.FinishedAt
+		if oldestID == "" || retainedAt.Before(oldestAt) {
+			oldestID, oldestAt = id, *retainedAt
 		}
 	}
 	if oldestID != "" {
