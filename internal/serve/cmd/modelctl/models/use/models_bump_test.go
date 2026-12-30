@@ -6,10 +6,14 @@
 package modeluse
 
 import (
+	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -377,4 +381,153 @@ func TestModelsBump_RoleNotSet_ReportsCleanly(t *testing.T) {
 	resetOwnerBumpFlags(t, ownerBumpCmd)
 	_, runErr := runModelsCmd(t, ownerBumpCmd, "worker", "up")
 	require.NoError(t, runErr, "an unset role must report cleanly, not error")
+}
+
+func seedScopedBumpReviewer(t *testing.T, globalAtom, localAtom string) {
+	t.Helper()
+	if globalAtom != "" {
+		resetModelsUseFlags(t, ownerUseCmd)
+		_, runErr := runModelsCmd(t, ownerUseCmd, "glm4_7_flash-off", "glm5_turbo", "--reviewer", globalAtom)
+		require.NoError(t, runErr)
+	}
+	if localAtom == "" {
+		return
+	}
+	resetModelsUseFlags(t, ownerUseCmd)
+	_, runErr := runModelsCmd(t, ownerUseCmd, "--local", "--reviewer", localAtom)
+	require.NoError(t, runErr)
+}
+
+func bumpScopeReviewers(t *testing.T) (global, local *config.SelectedModel) {
+	t.Helper()
+	resetOwnerStateFlags(t, ownerStateCmd)
+	out, runErr := runModelsCmd(t, ownerStateCmd, "--json")
+	require.NoError(t, runErr)
+	var doc struct {
+		Global map[string]*config.SelectedModel `json:"global"`
+		Local  map[string]*config.SelectedModel `json:"local"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(out), &doc))
+	return doc.Global["reviewer"], doc.Local["reviewer"]
+}
+
+func runBumpWithStderr(t *testing.T, args ...string) (string, error) {
+	t.Helper()
+	oldStderr := os.Stderr
+	reader, writer, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stderr = writer
+	var captured strings.Builder
+	done := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(&captured, reader)
+		close(done)
+	}()
+	defer func() {
+		os.Stderr = oldStderr
+		_ = writer.Close()
+		_ = reader.Close()
+	}()
+	_, runErr := runModelsCmd(t, ownerBumpCmd, args...)
+	require.NoError(t, writer.Close())
+	os.Stderr = oldStderr
+	<-done
+	return strings.Join(strings.Fields(captured.String()), " "), runErr
+}
+
+// Break: read the effective model (a.Config().Models) instead of the scope's own.
+func TestModelsBump_DefaultScopeUsesGlobalModel(t *testing.T) {
+	ktavGateOn(t)
+	separateOwnerScopes(t, setupBumpEnv(t))
+	seedScopedBumpReviewer(t, "glm4_7_flash-off", "glm5_3-high")
+
+	resetOwnerBumpFlags(t, ownerBumpCmd)
+	stderr, runErr := runBumpWithStderr(t, "reviewer", "up")
+	require.NoError(t, runErr)
+	assert.Contains(t, stderr, "reviewer: off -> on")
+	assert.Contains(t, stderr, "global scope")
+
+	global, local := bumpScopeReviewers(t)
+	require.NotNil(t, global)
+	require.NotNil(t, local)
+	assert.NotEqual(t, global.Model, local.Model, "the scope fixtures must have distinct model IDs")
+	assert.Equal(t, "on", global.ReasoningEffort)
+	assert.Equal(t, "high", local.ReasoningEffort)
+}
+
+// Break: read config.ScopeGlobal instead of scope.
+func TestModelsBump_LocalScopeWithoutOwnModelDoesNotWrite(t *testing.T) {
+	ktavGateOn(t)
+	separateOwnerScopes(t, setupBumpEnv(t))
+	seedScopedBumpReviewer(t, "glm4_7_flash-off", "")
+
+	resetOwnerBumpFlags(t, ownerBumpCmd)
+	stderr, runErr := runBumpWithStderr(t, "--local", "reviewer", "up")
+	require.NoError(t, runErr)
+	assert.Contains(t, stderr, "reviewer is set in global scope (zai/glm-4.7-flash), not workspace scope")
+	assert.Contains(t, stderr, "Bump it there with `rush models bump --global reviewer up`, or set the stepped atom in the target scope with `rush models use --local --reviewer <atom>`")
+
+	global, local := bumpScopeReviewers(t)
+	require.NotNil(t, global)
+	assert.Equal(t, "off", global.ReasoningEffort)
+	assert.Nil(t, local)
+}
+
+// Break: read config.ScopeGlobal instead of scope.
+func TestModelsBump_LocalScopeUsesLocalModel(t *testing.T) {
+	ktavGateOn(t)
+	separateOwnerScopes(t, setupBumpEnv(t))
+	seedScopedBumpReviewer(t, "glm4_7_flash-off", "glm5_3-high")
+
+	resetOwnerBumpFlags(t, ownerBumpCmd)
+	stderr, runErr := runBumpWithStderr(t, "--local", "reviewer", "up")
+	require.NoError(t, runErr)
+	assert.Contains(t, stderr, "reviewer: high -> max")
+	assert.Contains(t, stderr, "workspace scope")
+
+	global, local := bumpScopeReviewers(t)
+	require.NotNil(t, global)
+	require.NotNil(t, local)
+	assert.NotEqual(t, global.Model, local.Model, "the scope fixtures must have distinct model IDs")
+	assert.Equal(t, "off", global.ReasoningEffort)
+	assert.Equal(t, "max", local.ReasoningEffort)
+}
+
+// Break: read config.ScopeWorkspace instead of scope.
+func TestModelsBump_GlobalFlagTargetsGlobalModel(t *testing.T) {
+	ktavGateOn(t)
+	separateOwnerScopes(t, setupBumpEnv(t))
+	seedScopedBumpReviewer(t, "glm4_7_flash-off", "glm5_3-high")
+
+	resetOwnerBumpFlags(t, ownerBumpCmd)
+	stderr, runErr := runBumpWithStderr(t, "--global", "reviewer", "up")
+	require.NoError(t, runErr)
+	assert.Contains(t, stderr, "reviewer: off -> on")
+	assert.Contains(t, stderr, "global scope")
+
+	global, local := bumpScopeReviewers(t)
+	require.NotNil(t, global)
+	require.NotNil(t, local)
+	assert.NotEqual(t, global.Model, local.Model, "the scope fixtures must have distinct model IDs")
+	assert.Equal(t, "on", global.ReasoningEffort)
+	assert.Equal(t, "high", local.ReasoningEffort)
+}
+
+// Break: read config.ScopeWorkspace instead of scope.
+func TestModelsBump_GlobalScopeWithoutOwnModelDoesNotWrite(t *testing.T) {
+	ktavGateOn(t)
+	separateOwnerScopes(t, setupBumpEnv(t))
+	seedScopedBumpReviewer(t, "", "glm5_3-high")
+
+	resetOwnerBumpFlags(t, ownerBumpCmd)
+	stderr, runErr := runBumpWithStderr(t, "--global", "reviewer", "up")
+	require.NoError(t, runErr)
+	assert.Contains(t, stderr, "reviewer is set in workspace scope (zai/glm-5.3), not global scope")
+	assert.Contains(t, stderr, "Bump it there with `rush models bump --local reviewer up`, or set the stepped atom in the target scope with `rush models use --global --reviewer <atom>`")
+
+	global, local := bumpScopeReviewers(t)
+	assert.Nil(t, global)
+	require.NotNil(t, local)
+	assert.Equal(t, "glm-5.3", local.Model)
+	assert.Equal(t, "high", local.ReasoningEffort)
 }

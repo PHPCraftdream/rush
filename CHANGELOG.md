@@ -8,6 +8,46 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Codex and OpenAI over WebSocket: when the provider refuses a request after it began to answer, the run shows its reason (for example "Request blocked") instead of "protocol failed (streaming)". A policy refusal is never repeated by rush.
+
+- `rush ci wait --rerun-unacquired` never reruns a run that a person cancelled; such checks are reported as `cancelled`, and as `unknown` when GitHub gives no reason.
+
+- `rush ps` shows every live process although thousands of old snapshots lie in its directory; snapshots older than 7 days are removed in the background.
+
+- `rush run --worktree <slug>` without a prompt continues the session of that worktree; every printed resume command contains the flags that lead back to the worktree, its branch and its store.
+
+- `rush projects prune` also lists the data of projects whose folder is gone, with its size and last use; `--yes --data` deletes it. Data that is in use, shared or relinked is kept. `--yes` alone removes registrations only, as before.
+
+- A sequential batch with `on_fail: stop` skips every step after one whose condition cannot be evaluated; before, a later step could end as failed too.
+
+- `rush sessions fork --at N` starts with an empty todo list instead of the tasks that were created after message N.
+
+- A pinned tool result stays visible to the model after the conversation is compacted; before, it was dropped because the call it answered had been deleted.
+
+- Web UI: a pasted copy of a job notice is an ordinary message; every session keeps its own draft; a path in the settings is not lost when the connection is down.
+
+- `rush sessions cost --by day` and `--by session` use the time of the whole session tree; the queue keeps small `--max-cost` limits exactly; `rush sessions gc` and `--since` refuse an age that is out of range.
+
+- MCP tools: large integers in the arguments reach the server exactly; a schema keeps the conditions that stand next to a `$ref`, and a property whose reference is not expanded keeps its type instead of becoming an object.
+
+- `rush cli-refresh` also refreshes `/wrush` and `/wcrush`, keeps the installed `/rush` when an update fails, goes on with the other tools and exits with 1. The installers no longer overwrite or delete a document of yours that only quotes the marker of rush.
+
+- `rush run`: no paid start after an expired `--slot-wait`; a stop also replaces the old `--out` file; `--until-review-pass` reports why it ended before the next attempt, and with `--continue` respects an exhausted `--max-cost` at once.
+
+- `rush lock run`: a busy command is no longer stopped as stuck where its progress cannot be measured (for example a small Linux container without `ps`); after a cancel the next waiter starts only when the whole command has stopped; on Windows `--on-stuck=release` really leaves the command running after rush exits.
+
+- REST API: `rush api permissions list` works again and filters by session and run; paused runs no longer fill the run registry until new runs are refused; the OpenAPI document describes the model and permission lists as arrays and names the 503 answers.
+
+- SDK: clients in one process no longer change each other: each keeps its own activity snapshots and `permissions.run.lock_wrap` patterns, and a client without a working folder writes no snapshot.
+
+- Web queue: a message lost with the connection is delivered once even if another session was opened meanwhile, messages keep the order they were sent in, and slow answers of the server no longer stop the recovery.
+
+- A session that was interrupted while several tools ran, with a user message sent meanwhile, can be continued; before, strict providers refused its history on every turn. Images returned by parallel tool calls no longer split the results. Text received before a cancelled retry is kept.
+
+- `rush models bump` changes only the effort of the model stored in the chosen scope; before, run in a project with its own model, it replaced the global model for all projects. A global model change in the web UI no longer switches a project that has its own model. `rush models state` RESTORE also restores a role without a tools restriction.
+
+- `rush projects purge` no longer changes the list of projects, names every project whose data cannot be read and then exits with 1; `rush projects prune` keeps the projects of a disk that is not mounted (on Unix a project becomes prunable after its next use with this version).
+
 - File tools: a file deleted and created again with `edit` in the same session no longer ends the run; a failure to save the file history is reported to the model instead of ending the run; `write` refuses an existing file it cannot read; the history keeps the original line endings.
 
 - Compacting a conversation no longer loses messages: a summary that was cut off, filtered or empty does not replace the history, and a message pinned while the summary is being written is kept.

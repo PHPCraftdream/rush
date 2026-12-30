@@ -504,6 +504,18 @@ deepest mechanism-coupled oracles: `TestRenewalRetainsLeaseIdentityUntilAfterPub
 | TestNextCallReconnectsAfterFailedRenewal | operation_lease_test.go | INV-27 | a failed renewal is followed by a working call |
 | TestReconnectAfterFailedStartIsPaced | operation_lease_test.go | INV-27 | failed start is retried once, then paced |
 
+## Schema and tool-call test map
+
+| Test function | File | Verdict | Notes |
+|---|---|---|---|
+| TestMCPToolInfoInlinesSchemaRefs | tools/mcp-tools_test.go | MACHINERY | local refs are inlined without mutating the server schema; Required is []string |
+| TestMCPToolInfoConjoinsRefAssertionSiblings | tools/mcp-tools_test.go | MACHINERY | a colliding sibling puts the target first in allOf; a self-contained one merges flat |
+| TestMCPToolInfoFollowsARefIntoAList | tools/mcp-tools_test.go | MACHINERY | JSON Pointer traversal resolves list indices and rejects out-of-range indices |
+| TestMCPToolInfoIsStableOverTheRefBudget | tools/mcp-tools_test.go | MACHINERY | deterministic exhaustion keeps the type of a target without expanding it |
+| TestMCPToolInfoKeepsKindsOverTheRefBudget | tools/mcp-tools_test.go | MACHINERY | aliases, lists and unions over the budget still accept every value the target accepts |
+| TestMCPToolInfoKeepsSatisfiableRefs | tools/mcp-tools_test.go | MACHINERY | boolean, missing and recursive targets never make a property impossible |
+| TestRunToolPreservesExactNumericArguments | mcp/tools_test.go | MACHINERY | nested integer arguments retain exact int64 values through RunTool |
+
 ## NO-TEST findings — closed by stage 1.4 (task #905)
 
 Both clause-level gaps below were closed by the new file

@@ -123,8 +123,12 @@ func runCommandDescription() string {
 	})
 }
 
-// NewRunCommandTool builds the no-shell program runner scoped to workingDir.
 func NewRunCommandTool(permissions permission.Service, workingDir string) fantasy.AgentTool {
+	return NewRunCommandToolWithLockWrapPatterns(permissions, workingDir, nil)
+}
+
+func NewRunCommandToolWithLockWrapPatterns(permissions permission.Service, workingDir string, lockWrapPatterns []string) fantasy.AgentTool {
+	lockWrapPatterns = append([]string(nil), lockWrapPatterns...)
 	return fantasy.NewAgentTool(
 		RunCommandToolName,
 		runCommandDescription(),
@@ -138,10 +142,8 @@ func NewRunCommandTool(permissions permission.Service, workingDir string) fantas
 				return fantasy.NewTextErrorResponse(guardErr.Error()), nil
 			}
 
-			// Same shared block list as the bash tool (banned programs AND
-			// argument blockers like `go install` / `npm install --global` /
-			// `go test -exec`) — deliberately NOT a second list, so the two
-			// surfaces cannot drift apart.
+			// Both runners share one block list (banned programs and argument blockers
+			// such as `go install`, `npm install --global`, and `go test -exec`).
 			for _, blocker := range shell.CanonicalBlockFuncs() {
 				if blocker(argv) {
 					return fantasy.NewTextErrorResponse(fmt.Sprintf(
@@ -234,7 +236,7 @@ func NewRunCommandTool(permissions permission.Service, workingDir string) fantas
 			}
 			if leaf == nil {
 				commandString := RunCommandPermissionsParams(params).RunAllowlistCommand()
-				if wrap, lockName := lockwrap.Decision(lockwrap.CurrentLockWrapPatterns(), commandString, false); wrap {
+				if wrap, lockName := lockwrap.Decision(lockWrapPatterns, commandString, false); wrap {
 					fmt.Fprintf(os.Stderr, "wrapped by machine lock %s\n", lockName)
 					stdout, stderr, code, lockErr := lockwrap.RunLockedCommand(runCtx, lockName, commandString, execDir, argv)
 					if lockErr != nil {
@@ -253,7 +255,7 @@ func NewRunCommandTool(permissions permission.Service, workingDir string) fantas
 					metadata := RunCommandResponseMetadata{StartTime: startTime.UnixMilli(), EndTime: time.Now().UnixMilli(), Output: text, Description: params.Description, WorkingDirectory: execDir}
 					return fantasy.WithResponseMetadata(fantasy.NewTextResponse(text), metadata), nil
 				}
-			} else if release, err := holdLeafLock(&ctx, RunCommandPermissionsParams(params).RunAllowlistCommand()); err != nil {
+			} else if release, err := holdLeafLock(&ctx, RunCommandPermissionsParams(params).RunAllowlistCommand(), lockWrapPatterns); err != nil {
 				return leafLockFailure(ctx, err)
 			} else {
 				defer release()

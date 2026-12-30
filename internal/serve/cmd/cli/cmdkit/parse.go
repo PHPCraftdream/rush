@@ -2,6 +2,7 @@ package cmdkit
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -15,9 +16,18 @@ func ParseSinceDuration(s string) (time.Duration, error) {
 	}
 	// Try plain integer as days.
 	if n, err := ParsePlainInt(s); err == nil {
-		return time.Duration(n) * 24 * time.Hour, nil
+		return wholeDays(n, s)
 	}
 	return time.ParseDuration(s)
+}
+
+// wholeDays refuses a day count that would overflow time.Duration.
+func wholeDays(n int, s string) (time.Duration, error) {
+	const limit = int64(math.MaxInt64 / (24 * time.Hour))
+	if int64(n) > limit || int64(n) < -limit {
+		return 0, fmt.Errorf("invalid duration %q: too long", s)
+	}
+	return time.Duration(n) * 24 * time.Hour, nil
 }
 
 // parsePlainInt accepts ONLY a bare integer, e.g. "7".
@@ -51,7 +61,7 @@ func ParseDurationDays(s string) (time.Duration, error) {
 		if err != nil {
 			return 0, fmt.Errorf("invalid duration %q: %w", s, err)
 		}
-		return time.Duration(d) * 24 * time.Hour, nil
+		return wholeDays(d, s)
 	}
 	d, err := time.ParseDuration(s)
 	if err != nil {

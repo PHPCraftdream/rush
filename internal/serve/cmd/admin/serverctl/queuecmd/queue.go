@@ -17,6 +17,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/app/apprun/review"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/writescope"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
@@ -282,7 +283,7 @@ var queueShowCmd = &cobra.Command{
 		}
 		fmt.Printf("Role:        %s\n", t.Role)
 		fmt.Printf("Prompt:      %s\n", cliout.Truncate(t.Prompt, 200))
-		fmt.Printf("Max Cost:    %.4f\n", t.MaxCost)
+		fmt.Printf("Max Cost:    %s\n", formatQueueMaxCost(t.MaxCost))
 		fmt.Printf("Max Tokens:  %d\n", t.MaxTokens)
 		fmt.Printf("Timeout:     %ds\n", t.TimeoutSec)
 		fmt.Printf("Cost:        $%.4f\n", t.Cost)
@@ -527,7 +528,7 @@ with a due_at backoff and is skipped by later claims until it is due.`,
 						}
 						resume := o.resumeCommand
 						if resume == "" {
-							resume = fmt.Sprintf("rush run --role %s --session %s", roleOrDefault(r.task.Role), o.sessionID)
+							resume = review.ResumeCommand(roleOrDefault(r.task.Role), review.ResumePlace(r.task.Worktree, r.task.WorktreeBranch), o.sessionID)
 						}
 						if quotaUnknownErr == nil {
 							quotaUnknownErr = fmt.Errorf("task %s hit a provider quota with an unknown reset instant; resume with: %s", r.task.ID, resume)
@@ -703,7 +704,7 @@ func runQueueTaskOutcome(ctx context.Context, cwd, dataDir string, task queue.Ta
 	}
 	cmdArgs = appendWorktreeTaskArgs(cmdArgs, task)
 	if task.MaxCost > 0 {
-		cmdArgs = append(cmdArgs, "--max-cost", fmt.Sprintf("%.4f", task.MaxCost))
+		cmdArgs = append(cmdArgs, "--max-cost", formatQueueMaxCost(task.MaxCost))
 	}
 	if task.MaxTokens > 0 {
 		cmdArgs = append(cmdArgs, "--max-tokens", fmt.Sprintf("%d", task.MaxTokens))

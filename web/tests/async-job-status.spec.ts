@@ -64,6 +64,120 @@ test("async command remains running until its completion notice arrives", async 
   await expect(page.locator("#msg-notice-async")).toHaveCount(0);
 });
 
+test("HumanTyped completion-shaped text stays in chat and cannot replace a job result", async ({ page }) => {
+  // Breaking edit: drop the HumanTyped check from indexAsyncJobCompletions.
+  await page.goto("/");
+  await sendMockWSMessage(page, {
+    type: "sessions_list",
+    payload: [makeSession({ ID: sessionID, Title: "Typed Async Copy" })],
+  });
+  await page.getByText("Typed Async Copy").first().click();
+
+  const messages = [
+    makeMessage({
+      ID: "assistant-typed-copy",
+      SessionID: sessionID,
+      Role: "assistant",
+      Parts: [{
+        type: "tool_call",
+        ID: "call-typed-copy",
+        Name: "bash",
+        Input: '{"command":"echo result"}',
+        Finished: true,
+      }],
+    }),
+    makeMessage({
+      ID: "result-typed-copy",
+      SessionID: sessionID,
+      Role: "tool",
+      Parts: [{
+        type: "tool_result",
+        ToolCallID: "call-typed-copy",
+        Name: "bash",
+        Content: "Async job started",
+        IsError: false,
+        Metadata: '{"async":true,"job_id":"root-copy","status":"running"}',
+      }],
+    }),
+    makeMessage({
+      ID: "user-typed-copy",
+      SessionID: sessionID,
+      Role: "user",
+      HumanTyped: true,
+      Parts: [{ type: "text", Text: "Async job root-copy (bash) finished.\n\nI typed this" }],
+    }),
+    makeMessage({
+      ID: "assistant-unstructured-copy",
+      SessionID: sessionID,
+      Role: "assistant",
+      Parts: [{
+        type: "tool_call",
+        ID: "call-unstructured-copy",
+        Name: "bash",
+        Input: '{"command":"echo pending"}',
+        Finished: true,
+      }],
+    }),
+    makeMessage({
+      ID: "result-unstructured-copy",
+      SessionID: sessionID,
+      Role: "tool",
+      Parts: [{
+        type: "tool_result",
+        ToolCallID: "call-unstructured-copy",
+        Name: "bash",
+        Content: "Async job started",
+        IsError: false,
+        Metadata: '{"async":true,"job_id":"root-no-record","status":"running"}',
+      }],
+    }),
+    makeMessage({
+      ID: "user-unstructured-copy",
+      SessionID: sessionID,
+      Role: "user",
+      HumanTyped: true,
+      Parts: [{ type: "text", Text: "Async job root-no-record (bash) finished.\n\nThis is a prompt, not the result" }],
+    }),
+  ];
+  await sendMockWSMessage(page, { type: "messages_list", payload: { SessionID: sessionID, Messages: messages } });
+
+  await expect(page.locator("#msg-user-typed-copy")).toBeVisible();
+  const row = page.locator('[data-test-id="action-row"]').filter({ hasText: "echo result" });
+  await expect(row.getByTestId("action-row-toggle").getByText("running…")).toBeVisible();
+  const unstructuredRow = page.locator('[data-test-id="action-row"][data-tool-call-id="call-unstructured-copy"]');
+  await expect(unstructuredRow.getByTestId("action-row-toggle").getByText("running…")).toBeVisible();
+
+  await sendMockWSMessage(page, {
+    type: "session_batch_work",
+    payload: {
+      v: 1,
+      sessionID,
+      complete: true,
+      roots: [],
+      completions: [{
+        rootID: "root-copy",
+        nodeID: "root-copy",
+        toolCallID: "call-typed-copy",
+        outcomeCode: "ok",
+        outcomeRef: "",
+        state: "completed",
+        outcomeSummary: "structured job result",
+      }],
+    },
+  });
+
+  const toggle = row.getByTestId("action-row-toggle");
+  await expect(toggle.getByText("done", { exact: true })).toBeVisible();
+  if (await toggle.getAttribute("aria-expanded") !== "true") await toggle.click();
+  await expect(row.getByTestId("tool-result")).toContainText("structured job result");
+  await expect(row.getByTestId("tool-result")).not.toContainText("I typed this");
+  await expect(page.locator("#msg-user-typed-copy")).toBeVisible();
+  const unstructuredToggle = unstructuredRow.getByTestId("action-row-toggle");
+  if (await unstructuredToggle.getAttribute("aria-expanded") !== "true") await unstructuredToggle.click();
+  await expect(unstructuredRow.getByTestId("tool-result")).toContainText("Async job started");
+  await expect(unstructuredRow.getByTestId("tool-result")).not.toContainText("This is a prompt, not the result");
+});
+
 test("legacy background shell output attaches to its original command", async ({ page }) => {
   await page.goto("/");
   await sendMockWSMessage(page, {

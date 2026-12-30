@@ -256,6 +256,11 @@ func roleOrDefault(role string) string {
 	return role
 }
 
+// formatQueueMaxCost preserves every significant digit when forwarding a limit.
+func formatQueueMaxCost(maxCost float64) string {
+	return strconv.FormatFloat(maxCost, 'f', -1, 64)
+}
+
 // appendWorktreeTaskArgs appends the stored worktree flags (--worktree,
 // --fetch, --base, --branch) to the spawned rush run argv (fork patch
 // (worktree-fetch)). --fetch is emitted only when the row carries it and only

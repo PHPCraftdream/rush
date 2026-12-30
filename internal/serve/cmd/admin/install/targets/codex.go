@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
@@ -246,38 +245,24 @@ func runCodexDel(cwd string) error {
 	return RemoveCodexSkills(skillsDir)
 }
 
-const (
-	legacyCodexSlashCommandSentinel = "<!-- crush-slash-command:v1 -->"
-)
-
-// containsAnyCodexSentinel returns true if the data contains either the new
-// rush-slash-command sentinel or the legacy crush-slash-command sentinel.
-func containsAnyCodexSentinel(data string) bool {
-	return strings.Contains(data, ClaudeSlashCommandSentinel) ||
-		strings.Contains(data, legacyCodexSlashCommandSentinel)
+// RemoveCodexSkills removes the Rush Skills and the legacy crush Skills.
+func RemoveCodexSkills(skillsDir string) error {
+	for _, name := range []string{"rush", "rush-fallback", "wrush", "wcrush"} {
+		if err := removeSentinelledSkillDir(skillsDir, name, ClaudeSlashCommandSentinel); err != nil {
+			return err
+		}
+	}
+	return RemoveLegacyCodexSkills(skillsDir)
 }
 
-// RemoveCodexSkills removes the rush/rush-fallback/wrush/wcrush Skills and
-// the legacy crush/crush-fallback Skills from skillsDir.
-func RemoveCodexSkills(skillsDir string) error {
-	// Remove new rush-named Skills
-	if err := removeSentinelledSkillDir(skillsDir, "rush", ClaudeSlashCommandSentinel); err != nil {
-		return err
+// RemoveLegacyCodexSkills removes only pre-rename crush Skills.
+func RemoveLegacyCodexSkills(skillsDir string) error {
+	for _, name := range []string{"crush", "crush-fallback"} {
+		if err := removeCodexSkillDirWithEitherSentinel(skillsDir, name); err != nil {
+			return err
+		}
 	}
-	if err := removeSentinelledSkillDir(skillsDir, "rush-fallback", ClaudeSlashCommandSentinel); err != nil {
-		return err
-	}
-	if err := removeSentinelledSkillDir(skillsDir, "wrush", ClaudeSlashCommandSentinel); err != nil {
-		return err
-	}
-	if err := removeSentinelledSkillDir(skillsDir, "wcrush", ClaudeSlashCommandSentinel); err != nil {
-		return err
-	}
-	// Remove legacy crush-named Skills (accept either sentinel)
-	if err := removeCodexSkillDirWithEitherSentinel(skillsDir, "crush"); err != nil {
-		return err
-	}
-	return removeCodexSkillDirWithEitherSentinel(skillsDir, "crush-fallback")
+	return nil
 }
 
 // removeCodexSkillDirWithEitherSentinel removes <skillsDir>/<name>/SKILL.md
@@ -294,7 +279,7 @@ func removeCodexSkillDirWithEitherSentinel(skillsDir, name string) error {
 		}
 		return fmt.Errorf("read %s: %w", path, err)
 	}
-	if !containsAnyCodexSentinel(string(data)) {
+	if !IsOwned(string(data), ClaudeSlashCommandSentinel) {
 		fmt.Fprintf(os.Stderr, "refusing to delete %s — does not look like ours (missing sentinel)\n", path)
 		return nil
 	}

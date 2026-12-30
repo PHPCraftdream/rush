@@ -73,7 +73,7 @@ func runOpenCodeInitWithHome(cmd *cobra.Command, homeOverride string) error {
 
 func hasRushSkillSentinel(path string) bool {
 	data, err := os.ReadFile(path)
-	return err == nil && strings.Contains(string(data), ClaudeSlashCommandSentinel)
+	return err == nil && IsOwned(string(data), ClaudeSlashCommandSentinel)
 }
 
 func installMarkdownCommands(dir string, target skillTarget) error {

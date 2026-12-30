@@ -6,31 +6,12 @@ import (
 	"os"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/machinelock"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell"
 )
-
-var lockWrapPatterns struct {
-	sync.RWMutex
-	patterns []string
-}
-
-// SetLockWrapPatterns configures command patterns from application wiring.
-func SetLockWrapPatterns(patterns []string) {
-	lockWrapPatterns.Lock()
-	lockWrapPatterns.patterns = append([]string(nil), patterns...)
-	lockWrapPatterns.Unlock()
-}
-
-func CurrentLockWrapPatterns() []string {
-	lockWrapPatterns.RLock()
-	defer lockWrapPatterns.RUnlock()
-	return append([]string(nil), lockWrapPatterns.patterns...)
-}
 
 // IdleLimit is the quiet period after which a frozen holder is stopped.
 const IdleLimit = 10 * time.Minute

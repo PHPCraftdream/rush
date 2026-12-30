@@ -228,6 +228,10 @@ type RunOverrides struct {
 	// (RunNonInteractive takes parameters directly, not a RunRequest).
 	// Empty = unspecified.
 	Origin message.Origin
+	// ResumePlace holds the flags that lead a printed resume command to this
+	// run's worktree and store (" --worktree lane"), quoted, with a leading
+	// space; empty for a run in the current checkout.
+	ResumePlace string
 	// SlotWaitMs is how long this invocation waited for a machine-wide run
 	// slot before starting (0 = no wait). The CLI run gate sets it; the run
 	// loop copies it into the envelope's additive slot_wait_ms field.

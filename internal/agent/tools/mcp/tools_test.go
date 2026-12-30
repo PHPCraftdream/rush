@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent/tools/mcp/textadmission"
 	"github.com/PHPCraftdream/rush/internal/config"
@@ -156,6 +160,71 @@ func capturingAdmission(record *strings.Builder) textadmission.TextAdmission {
 		}
 		record.WriteString(b.String())
 		return b.String(), nil
+	}
+}
+
+// Fails if args is decoded into map[string]any.
+func TestRunToolPreservesExactNumericArguments(t *testing.T) {
+	server := mcp.NewServer(&mcp.Implementation{Name: "numeric-arguments"}, nil)
+	received := make(chan json.RawMessage, 1)
+	server.AddTool(&mcp.Tool{
+		Name: "inspect",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"amount": map[string]any{"type": "integer"},
+				"items": map[string]any{
+					"type": "array",
+					"items": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"amount": map[string]any{"type": "integer"},
+						},
+					},
+				},
+			},
+		},
+	}, func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		received <- req.Params.Arguments
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil
+	})
+	httpServer := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
+	cleanupTestMCPServer(t, server, httpServer)
+
+	const name = "numeric-arguments"
+	store := persistedMCPStore(t, name, httpServer.URL, false)
+	owner, err := Acquire()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, owner.Close(context.Background())) }()
+	owner.Initialize(context.Background(), nil, store, false)
+	require.NoError(t, owner.WaitForInit(context.Background()))
+	require.Equal(t, StateConnected, mustState(t, name).State)
+
+	result, err := owner.RunTool(context.Background(), store, name, "inspect", `{"amount":9007199254740993,"items":[{"amount":9007199254740993}]}`)
+	require.NoError(t, err)
+	require.Equal(t, "text", result.Type)
+	require.Equal(t, "ok", result.Content)
+
+	select {
+	case args := <-received:
+		var got struct {
+			Amount int64 `json:"amount"`
+			Items  []struct {
+				Amount int64 `json:"amount"`
+			} `json:"items"`
+		}
+		require.NoError(t, json.Unmarshal(args, &got))
+		require.Equal(t, int64(9007199254740993), got.Amount)
+		require.Equal(t, []struct {
+			Amount int64 `json:"amount"`
+		}{{Amount: 9007199254740993}}, got.Items)
+	case <-time.After(5 * time.Second):
+		t.Fatal("MCP server did not receive the tool call")
+	}
+
+	for _, input := range []string{"{", `{} {}`} {
+		_, err := owner.RunTool(context.Background(), store, name, "inspect", input)
+		require.ErrorContains(t, err, "error parsing parameters")
 	}
 }
 

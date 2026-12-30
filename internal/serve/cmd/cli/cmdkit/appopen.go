@@ -180,6 +180,16 @@ func CheckObserverGatesAt(cwd string, cmd *cobra.Command) error {
 	return nil
 }
 
+// ProjectsPurgeChildEnv marks the "sessions purge" that "projects purge" starts.
+const ProjectsPurgeChildEnv = "RUSH_PROJECTS_PURGE_CHILD"
+
+// isProjectsPurgeChild: its --cwd may stand in for a deleted project, so the
+// pair must not reach the projects list. Only that command honours the mark.
+func isProjectsPurgeChild(cmd *cobra.Command) bool {
+	return os.Getenv(ProjectsPurgeChildEnv) == "1" && cmd.Name() == "purge" &&
+		cmd.HasParent() && cmd.Parent().Name() == "sessions"
+}
+
 func SetupAppWithOptions(cmd *cobra.Command, opts []app.Option) (*app.App, error) {
 	ctx := cmd.Context()
 	store, cwd, debug, err := InitCommandConfig(cmd)
@@ -205,10 +215,11 @@ func SetupAppWithOptions(cmd *cobra.Command, opts []app.Option) (*app.App, error
 	rushlog.Setup(filepath.Join(cfg.Options.DataDirectory, "logs", "rush.log"), debug)
 	rushlog.ProcessStart(cmd.CommandPath(), CmdFlagString(cmd, "session"))
 
-	// Register this project in the centralized projects list.
-	if err := projects.Register(cwd, cfg.Options.DataDirectory); err != nil {
-		slog.Warn("Failed to register project", "error", err)
-		// Non-fatal: continue even if registration fails
+	// Register this project in the centralized projects list. Non-fatal.
+	if !isProjectsPurgeChild(cmd) {
+		if err := projects.Register(cwd, cfg.Options.DataDirectory); err != nil {
+			slog.Warn("Failed to register project", "error", err)
+		}
 	}
 
 	// Connect to DB; this will also run migrations.

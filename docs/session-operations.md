@@ -18,6 +18,10 @@ Lock listings are read-only by default. Heartbeat age alone does not prove death
 
 `end_turn` finishes an assistant turn, not the session or every task it started. `between_turns` means live work still holds the session open. An `unknown` batch/session read is incomplete evidence, not proof of absence, idleness, or completion. In batch state, `cancelling` is nonterminal until termination is confirmed; a stop request or accepted acknowledgement is not that confirmation. Check the batch tree with `rush batch show <root-id>` and use terminal node/root states and their outcomes to determine task completion.
 
+## Forked todo state
+
+A session row stores the current todos and deleted-todo tombstones; an empty todo list is stored as a NULL `todos` value and no tombstones as `[]`. Turn-start reminders are separate, append-only `todo_snapshot` transcript messages. Those snapshots preserve what the model saw at that point, but they are not used to reconstruct the session's current todo columns when a session is loaded. A fork that copies only a prefix of the message history therefore starts with an empty current todo list and empty tombstones, while retaining any snapshot messages within the copied prefix. A fork that copies the full source history—including a limit exactly equal to the source message count—inherits the source's current todos and tombstones. This applies to the fork button of the web UI and to `rush sessions fork`, in both the shared and per-tree stores.
+
 ## Per-tree session store
 
 `options.store.layout` is `per_tree` by default; `single` keeps one store. With `per_tree`, each new top-level session and its sub-agents keep their data (messages, batch work, questions, wake timers, queued runs) in a database of their own under `trees/` in the data directory. Existing sessions are not migrated and stay in the shared store; both kinds are listed, continued and managed by the same commands.

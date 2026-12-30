@@ -558,6 +558,7 @@ func (h coordinatorToolsHost) BuildSessionAgent(spec toolset.SessionAgentSpec) a
 		DataDirectory:        spec.DataDirectory,
 		RunAllowlists:        spec.RunAllowlists,
 		Coord:                coordinatorPortFrom(h.coordinator),
+		HeartbeatOwner:       h.coordinator.heartbeatOwner,
 		// Phase 3's by-construction release trigger (sessionAgent.
 		// onSessionIdle's doc, docs/plans/2026-09-28-async-phase3-spec.md
 		// orchestrator decision item 1) PLUS supervision's turn-end deadline

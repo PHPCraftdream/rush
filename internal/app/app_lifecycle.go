@@ -419,13 +419,8 @@ func (app *App) releaseResources(stillBusy bool) ShutdownResult {
 		ctrl.StopWakeScheduler()
 	}
 
-	// All subscriptions exposed by this App are owned by the App, not by the
-	// caller's context. Close every broker after the pump's bounded stop/drain
-	// chance so a subscriber using context.Background receives EOF only after
-	// terminal events from normally unwinding pump workers have been published.
-	// This ordering applies equally to graceful and forced shutdown. Forced
-	// shutdown does not wait for workers beyond Pump.Stop's grace period, which
-	// preserves the total shutdown bound and the no-DB-use-after-close policy.
+	// Close App-owned brokers after the pump's bounded drain chance, so
+	// subscribers receive terminal events before EOF on graceful and forced shutdown.
 	if app.Messages != nil {
 		app.Messages.Shutdown()
 	}
@@ -444,34 +439,22 @@ func (app *App) releaseResources(stillBusy bool) ShutdownResult {
 	if app.events != nil {
 		app.events.Shutdown()
 	}
-	// Publish heartbeat rows stopped and flush, bounded; see internal/heartbeat.
-	heartbeat.Shutdown(2 * time.Second)
+	if app.heartbeatOwner != nil {
+		app.heartbeatOwner.Shutdown(2 * time.Second)
+	} else {
+		heartbeat.Shutdown(2 * time.Second)
+	}
 	result.Forced = stillBusy
 
-	// Shutdown policy: distinguish between graceful and forced shutdown.
-	//
-	// Graceful shutdown (stillBusy=false): All Run() goroutines finished cleanly.
-	// We can safely close resources including the DB, waiting synchronously for cleanup.
-	//
-	// Forced shutdown (stillBusy=true): Some Run() goroutines did not finish within
-	// the 5-second grace period. Closing the DB under live writers risks corruption,
-	// so we log a warning and SKIP DB cleanup. The OS will reclaim file descriptors
-	// when the process exits (which CLI callers do immediately after Shutdown()).
-	// This is the policy choice: bounded shutdown time over perfect cleanup.
-	//
-	// For library/server callers who want to combine cancellation with a
-	// custom release policy, CancelAgents returns the same still-busy
-	// verdict Shutdown uses; ShutdownAfterDrain is the ready-made
-	// drain-aware variant.
+	// Graceful shutdown closes resources; forced shutdown leaves the DB open
+	// while live work may still be writing. Both paths remain bounded.
 	if stillBusy {
 		slog.Warn("Shutdown: some agents did not finish within grace period - proceeding with forced shutdown (DB will NOT be closed, in-progress work may be incomplete)")
 	} else {
 		slog.Debug("Shutdown: all agents finished gracefully - closing resources")
 	}
 
-	// Shared shutdown context for all timeout-bounded cleanup.
-	// In forced-shutdown mode we still give non-DB cleanup a bounded window,
-	// but skip DB cleanup entirely.
+	// Forced shutdown bounds non-DB cleanup and skips DB cleanup.
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -820,7 +803,7 @@ func (l *cliLoop) verifyCanceledExit(usageBefore usageMark, entries []apprun.Ver
 		l.recordVerifyRounds(entries)
 	}
 	if errors.Is(ctxErr, context.DeadlineExceeded) {
-		final, timeoutErr := classifyRunTimeout(l.ctx, l.final, ctxErr, l.sessionID, l.resumeRole())
+		final, timeoutErr := classifyRunTimeout(l.ctx, l.final, ctxErr, l.sessionID, resumeCommand(l.overrides, l.sessionID))
 		l.final = final
 		final, exitErr := l.exit(timeoutErr, "timeout")
 		return cliStepResult{ev: evCloseEnded, final: final, err: exitErr}, true

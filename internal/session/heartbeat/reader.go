@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -74,12 +75,19 @@ const psScanListBatch = 64
 
 const psScanByteCap = 256 * 1024
 
-// ScanForPS incrementally scans dir for ps-style snapshot rows, calling
-// visit synchronously per valid entry and skip per malformed/oversized
-// file. Single goroutine; callbacks never run after ScanForPS returns.
-// Missing dir is empty; ctx cancellation stops between list/read/decode/
-// probe steps and returns ctx.Err().
-func ScanForPS(ctx context.Context, dir string, visit func(Entry), skip func()) error {
+const psScanRecentStoppedWindow = 10 * time.Minute
+
+// psOpenEntryFile is the file-open seam for scan read-budget regression tests.
+var psOpenEntryFile = os.Open
+
+// ScanForPS visits the snapshots of dir, the most recently written first, so
+// that a bounded scan reaches live processes before the leftovers of ended
+// ones. Without showAll an old file is not opened when the pid in its name is
+// dead, and unopened is called instead; age alone proves nothing, because an
+// idle or suspended process stops writing. skip is called for a file that is
+// malformed or too large. Callbacks are synchronous. A missing dir is empty;
+// cancellation is checked between steps and returns ctx.Err().
+func ScanForPS(ctx context.Context, dir string, showAll bool, visit func(Entry), skip, unopened func()) error {
 	if dir == "" {
 		return nil
 	}
@@ -91,67 +99,151 @@ func ScanForPS(ctx context.Context, dir string, visit func(Entry), skip func()) 
 		return err
 	}
 	defer d.Close()
+
+	files := make([]psScanFile, 0, psScanListBatch)
+	cut := now().Add(-psScanRecentStoppedWindow)
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		names, err := d.ReadDir(psScanListBatch)
+		names, readErr := d.ReadDir(psScanListBatch)
 		for _, de := range names {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if strings.HasPrefix(de.Name(), ".") || !strings.HasSuffix(de.Name(), ".json") {
 				continue
 			}
 			if de.Type()&os.ModeType != 0 {
-				skip()
+				if skip != nil {
+					skip()
+				}
 				continue
 			}
+			info, infoErr := de.Info()
+			if infoErr != nil || !info.Mode().IsRegular() {
+				if skip != nil {
+					skip()
+				}
+				continue
+			}
+			files = append(files, psScanFile{name: de.Name(), path: filepath.Join(dir, de.Name()), modTime: info.ModTime()})
+		}
+		if readErr != nil {
+			if readErr == io.EOF {
+				break
+			}
+			return readErr
+		}
+	}
+	sort.Slice(files, func(i, j int) bool {
+		if !files[i].modTime.Equal(files[j].modTime) {
+			return files[i].modTime.After(files[j].modTime)
+		}
+		return files[i].name < files[j].name
+	})
+	deadPID := map[int]bool{}
+	for _, file := range files {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !showAll && file.modTime.Before(cut) {
+			if pid, ok := psFilenamePID(file.name); ok {
+				isDead, checked := deadPID[pid]
+				if !checked {
+					alive, stale := processStatus(pid, "")
+					isDead = !alive || stale
+					deadPID[pid] = isDead
+				}
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if isDead {
+					if unopened != nil {
+						unopened()
+					}
+					continue
+				}
+			}
+		}
+		en, ok := psReadEntry(ctx, file.path)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !ok {
+			if skip != nil {
+				skip()
+			}
+			continue
+		}
+		en.File = file.name
+		en.BeatAgeSec = int64(now().Sub(parseTime(en.LastBeat)).Seconds())
+		switch en.StoredState {
+		case "stopped":
+			en.Alive = false
+			en.State = "stopped"
+		default:
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			en, ok := psReadEntry(ctx, filepath.Join(dir, de.Name()))
+			var stale bool
+			en.Alive, stale = processStatus(en.PID, en.ProcStart)
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if !ok {
-				skip()
-				continue
-			}
-			en.File = de.Name()
-			en.BeatAgeSec = int64(now().Sub(parseTime(en.LastBeat)).Seconds())
-			switch en.StoredState {
-			case "stopped":
-				en.Alive = false
-				en.State = "stopped"
+			switch {
+			case stale:
+				en.State = "stale"
+			case en.LastRequestAt != "" && now().Sub(parseTime(en.LastRequestAt)) <= 30*time.Second:
+				en.State = "running"
 			default:
-				var stale bool
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				en.Alive, stale = processStatus(en.PID, en.ProcStart)
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				switch {
-				case stale:
-					en.State = "stale"
-				case en.LastRequestAt != "" && now().Sub(parseTime(en.LastRequestAt)) <= 30*time.Second:
-					en.State = "running"
-				default:
-					en.State = "idle"
-				}
+				en.State = "idle"
 			}
+		}
+		if visit != nil {
 			visit(en)
 		}
-		if err != nil {
-			if err == io.EOF {
-				return nil
-			}
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 	}
+	return nil
+}
+
+type psScanFile struct {
+	name    string
+	path    string
+	modTime time.Time
+}
+
+func psFilenamePID(name string) (int, bool) {
+	parts := strings.Split(strings.TrimSuffix(name, ".json"), "--")
+	if len(parts) != 3 || !psFilenameHashPart(parts[0]) || !psFilenameHashPart(parts[1]) {
+		return 0, false
+	}
+	for _, r := range parts[2] {
+		if r < '0' || r > '9' {
+			return 0, false
+		}
+	}
+	pid, err := strconv.Atoi(parts[2])
+	return pid, err == nil && pid > 0
+}
+
+func psFilenameHashPart(s string) bool {
+	if len(s) < 10 || s[len(s)-9] != '-' {
+		return false
+	}
+	for _, r := range s[len(s)-8:] {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')) {
+			return false
+		}
+	}
+	return true
 }
 
 func psReadEntry(ctx context.Context, path string) (en Entry, ok bool) {
-	f, err := os.Open(path)
+	f, err := psOpenEntryFile(path)
 	if err != nil {
 		return Entry{}, false
 	}
@@ -239,11 +331,17 @@ func ownTempName(n string) bool {
 }
 
 // EndSession marks a root stopped, flushes it, then drops the in-memory row.
-func EndSession(rootSessionID string) {
+func EndSession(rootSessionID string) { endSession("", rootSessionID) }
+
+func endSession(ownerID, rootSessionID string) {
 	id := rootID(Context{RootSessionID: rootSessionID})
+	key := id
+	if ownerID != "" {
+		key = ownerID + "\x00" + id
+	}
 	registry.Lock()
-	r := registry.rows[id]
-	if r == nil {
+	r := registry.rows[key]
+	if r == nil || r.ownerID != ownerID {
 		registry.Unlock()
 		return
 	}
@@ -264,8 +362,8 @@ func EndSession(rootSessionID string) {
 	case <-time.After(time.Second):
 	}
 	registry.Lock()
-	if registry.rows[id] == r {
-		delete(registry.rows, id)
+	if registry.rows[key] == r {
+		delete(registry.rows, key)
 	}
 	registry.Unlock()
 }
@@ -273,56 +371,7 @@ func EndSession(rootSessionID string) {
 // Prune removes old stopped/stale snapshots, own stale temps, and
 // unparsable json older than the cutoff. Never removes alive-or-unknown.
 func Prune(olderThan time.Duration) (int, error) {
-	dir := resolveDir()
-	if dir == "" {
-		return 0, nil
-	}
-	files, e := os.ReadDir(dir)
-	if os.IsNotExist(e) {
-		return 0, nil
-	}
-	if e != nil {
-		return 0, e
-	}
-	removed := 0
-	cut := now().Add(-olderThan)
-	for _, f := range files {
-		path := filepath.Join(dir, f.Name())
-		if f.IsDir() {
-			continue
-		}
-		if ownTempName(f.Name()) {
-			if i, err := f.Info(); err == nil && i.ModTime().Before(cut) && os.Remove(path) == nil {
-				removed++
-			}
-			continue
-		}
-		if !strings.HasSuffix(f.Name(), ".json") {
-			continue
-		}
-		var en Entry
-		b, err := os.ReadFile(path)
-		if err != nil || json.Unmarshal(b, &en) != nil {
-			if i, se := f.Info(); se == nil && i.ModTime().Before(cut) && os.Remove(path) == nil {
-				removed++
-			}
-			continue
-		}
-		if en.PID <= 0 {
-			continue
-		}
-		alive, stale := processStatus(en.PID, en.ProcStart)
-		if alive && !stale {
-			continue
-		}
-		if !parseTime(en.LastBeat).Before(cut) {
-			continue
-		}
-		if os.Remove(path) == nil {
-			removed++
-		}
-	}
-	return removed, nil
+	return pruneDirectory(resolveDir(), olderThan, nil)
 }
 
 // Package heartbeat: background worker, flush, and shutdown.
@@ -430,6 +479,9 @@ func flush(force bool) {
 		registry.Lock()
 		if current := registry.rows[r.identity]; current != nil && current.generation == r.generation {
 			current.dirty = false
+			if current.owner != nil && current.owner.closed.Load() && current.State == "stopped" {
+				delete(registry.rows, r.identity)
+			}
 		}
 		registry.Unlock()
 	}
@@ -437,14 +489,29 @@ func flush(force bool) {
 
 const snapshotBudget = 16 * 1024
 
+// Bind puts ctx under o; a nil owner leaves ctx as it is.
+func (o *Owner) Bind(ctx context.Context) context.Context {
+	if o == nil {
+		return ctx
+	}
+	return WithOwner(ctx, o)
+}
+
 // Shutdown marks rows stopped and publishes final state within timeout.
 // Every caller runs its own bounded wait; flush is serialised by flushMu.
 func Shutdown(timeout time.Duration) {
+	shutdownOwner("", timeout)
+}
+
+func shutdownOwner(ownerID string, timeout time.Duration) {
 	if timeout < 0 {
 		timeout = 0
 	}
 	registry.Lock()
 	for _, r := range registry.rows {
+		if r.ownerID != ownerID {
+			continue
+		}
 		r.State = "stopped"
 		r.dirty = true
 		r.generation++

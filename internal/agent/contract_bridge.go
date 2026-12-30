@@ -288,8 +288,8 @@ func inheritWebPolicyCallOptions(ctx context.Context) *CallOptions {
 }
 
 // thin delegate to agentcall (name kept for staying/external callers).
-func awaitingAnswerStoppedFinishText(err error, role string) (msg, details string) {
-	return agentcall.AwaitingAnswerStoppedFinishText(err, role)
+func awaitingAnswerStoppedFinishText(err error, role, place string) (msg, details string) {
+	return agentcall.AwaitingAnswerStoppedFinishText(err, role, place)
 }
 
 // thin delegate to agentcall (name kept for staying/external callers).

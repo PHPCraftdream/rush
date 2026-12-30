@@ -333,13 +333,13 @@ func transition(phase cliPhase, ev cliEvent) cliPhase {
 	return phaseExit
 }
 
-func setReviewerResumeSession(result *RunResult, err error, parentID, role string) {
+func setReviewerResumeSession(result *RunResult, err error, resume string) {
 	var timeoutErr *RunTimeoutError
 	if errors.As(err, &timeoutErr) && timeoutErr.ResumeCommand != "" {
-		timeoutErr.ResumeCommand = fmt.Sprintf("rush run --role %s --session %s", runResumeRole(role), parentID)
+		timeoutErr.ResumeCommand = resume
 	}
 	if result != nil && result.ResumeCommand != "" {
-		result.ResumeCommand = fmt.Sprintf("rush run --role %s --session %s", runResumeRole(role), parentID)
+		result.ResumeCommand = resume
 	}
 }
 
@@ -572,7 +572,7 @@ func (l *cliLoop) exit(err error, reason string) (*RunResult, error) {
 		}
 	}
 	if final != nil {
-		review.ApplyExitCarryOver(final, err, l.lastFailed, reason, l.runErr, runRoleName(l.overrides))
+		review.ApplyExitCarryOver(final, err, l.lastFailed, reason, l.runErr, runRoleName(l.overrides), l.overrides.ResumePlace)
 	}
 	return l.finish(err)
 }
@@ -598,7 +598,7 @@ func (l *cliLoop) finish(err error) (*RunResult, error) {
 		}
 		l.final = &failed
 	}
-	l.final, err = classifyRunTimeout(l.ctx, l.final, err, l.sessionID, l.resumeRole())
+	l.final, err = classifyRunTimeout(l.ctx, l.final, err, l.sessionID, resumeCommand(l.overrides, l.sessionID))
 	if l.final != nil && err != nil {
 		if l.final.ExitReason == "" {
 			l.final.ExitReason = incompleteExitReason(err)

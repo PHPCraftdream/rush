@@ -1,5 +1,5 @@
-// Fork patch: `claude-init` installs ONLY the `/rush` slash-command and
-// strips any legacy crush-claude-init block from CLAUDE.md. The per-model
+// Fork patch: `claude-init` installs the four Rush delegation slash-commands and
+// strips any legacy crush-claude-init block from CLAUDE.md. Per-model commands,
 // slash-commands, per-model sub-agents and model-registry / agent-clause /
 // sentinel code have been extracted to a separate repo (`cc-arch-hands`);
 // use `cah install` from there for the rest.
@@ -12,6 +12,7 @@ package install
 
 import (
 	_ "embed"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -141,42 +142,25 @@ rush claude-init --cwd /path/to/project
 		}
 
 		var cmdDir string
+		var cwd string
 		if localMode {
-			cwd, err := cmdkit.ResolveCwd(cmd)
+			var err error
+			cwd, err = cmdkit.ResolveCwd(cmd)
 			if err != nil {
 				return err
 			}
-			// Strip any legacy crush-claude-init block from CLAUDE.md (local only).
 			if err := stripLegacyBlockFromCLAUDEMd(cwd); err != nil {
 				return err
 			}
 			cmdDir = filepath.Join(cwd, claudeCommandsDir)
 		} else {
-			// Default (no flags), or explicit --global: global mode.
 			var err error
 			cmdDir, err = resolveCommandsDir("", true)
 			if err != nil {
 				return err
 			}
 		}
-
-		// Install / refresh the /rush slash-command.
-		if err := writeSlashCommandToDir(cmdDir); err != nil {
-			return fmt.Errorf("slash command: %w", err)
-		}
-		// Install / refresh the /rush-fallback slash-command.
-		if err := writeFallbackCommandToDir(cmdDir); err != nil {
-			return fmt.Errorf("fallback slash command: %w", err)
-		}
-		// Install / refresh the /wrush slash-command.
-		if err := writeWrushCommandToDir(cmdDir); err != nil {
-			return fmt.Errorf("wrush slash command: %w", err)
-		}
-		// Install / refresh the /wcrush slash-command.
-		if err := writeWcrushCommandToDir(cmdDir); err != nil {
-			return fmt.Errorf("wcrush slash command: %w", err)
-		}
-		return nil
+		return installClaudeCommands(cmdDir)
 	},
 }
 
@@ -212,40 +196,66 @@ func stripLegacyBlockFromCLAUDEMd(cwd string) error {
 	return nil
 }
 
-func writeSlashCommand(cwd string) error {
-	return writeSlashCommandToDir(filepath.Join(cwd, claudeCommandsDir))
-}
+// claudeCommandFiles is the one list of init, del and refresh. rush.md is written
+// last, so that a failure before it leaves the installed one.
+var claudeCommandFiles = []string{"rush-fallback.md", "wrush.md", "wcrush.md", "rush.md"}
 
-func writeSlashCommandToDir(dir string) error {
-	path := filepath.Join(dir, "rush.md")
-	if data, err := os.ReadFile(path); err == nil {
-		if !strings.Contains(string(data), targets.ClaudeSlashCommandSentinel) {
-			fmt.Fprintf(os.Stderr, "warning: %s exists but does not contain our sentinel — skipping (someone else owns that file)\n", path)
-			return nil
-		}
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("read %s: %w", path, err)
-	}
-	content, err := claudeSlashCommandContent()
+func installClaudeCommands(dir string) error {
+	contents := make(map[string]string, len(claudeCommandFiles))
+	rush, err := claudeSlashCommandContent()
 	if err != nil {
+		return fmt.Errorf("prepare %s: %w", filepath.Join(dir, "rush.md"), err)
+	}
+	fallback, err := claudeFallbackCommandContent()
+	if err != nil {
+		return fmt.Errorf("prepare %s: %w", filepath.Join(dir, "rush-fallback.md"), err)
+	}
+	contents["rush.md"] = rush
+	contents["rush-fallback.md"] = fallback
+	contents["wrush.md"] = claudeWrushCommandContent()
+	contents["wcrush.md"] = claudeWcrushCommandContent()
+
+	plan := make(map[string]bool, len(claudeCommandFiles))
+	var errs []error
+	for _, name := range claudeCommandFiles {
+		path := filepath.Join(dir, name)
+		old, err := os.ReadFile(path)
+		switch {
+		case err == nil && !targets.IsOwned(string(old), targets.ClaudeSlashCommandSentinel):
+			fmt.Fprintf(os.Stderr, "warning: %s exists but does not contain our sentinel — skipping (someone else owns that file)\n", path)
+		case err == nil:
+			plan[name] = string(old) != contents[name]
+		case os.IsNotExist(err):
+			plan[name] = true
+		default:
+			errs = append(errs, fmt.Errorf("preflight %s: %w", path, err))
+		}
+	}
+	if err := errors.Join(errs...); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("mkdir %s: %w", dir, err)
+	for _, name := range claudeCommandFiles {
+		if plan[name] {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return fmt.Errorf("mkdir %s: %w", dir, err)
+			}
+			break
+		}
 	}
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		return fmt.Errorf("write %s: %w", path, err)
+	for _, name := range claudeCommandFiles {
+		if !plan[name] {
+			continue
+		}
+		path := filepath.Join(dir, name)
+		if err := fsext.AtomicRewriteFile(path, []byte(contents[name]), 0o644); err != nil {
+			return fmt.Errorf("write %s: %w", path, err)
+		}
+		fmt.Fprintf(os.Stderr, "wrote %s\n", path)
 	}
-	fmt.Fprintf(os.Stderr, "wrote %s\n", path)
 	return nil
 }
 
-// claudeSlashCommandContent returns the body of `.claude/commands/rush.md`.
-// Sentinel marker is prepended so claude-del can recognise files we own
-// without parsing content. Self-contained: holds the full delegation
-// guidance inline, because there is no longer a long block in CLAUDE.md
-// to refer the operator to. Triggered ONLY by an explicit `/rush <task>`
-// from the operator.
+// claudeSlashCommandContent returns the current /rush file bytes.
 func claudeSlashCommandContent() (string, error) {
 	description, body, err := targets.LoadSkillSource("claude_slash_command", targets.SkillTargetClaude)
 	if err != nil {
@@ -254,35 +264,7 @@ func claudeSlashCommandContent() (string, error) {
 	return targets.RenderFrontMatterMD(targets.ClaudeSlashCommandSentinel, description, body, "$ARGUMENTS") + "\n", nil
 }
 
-func writeFallbackCommandToDir(dir string) error {
-	path := filepath.Join(dir, "rush-fallback.md")
-	if data, err := os.ReadFile(path); err == nil {
-		if !strings.Contains(string(data), targets.ClaudeSlashCommandSentinel) {
-			fmt.Fprintf(os.Stderr, "warning: %s exists but does not contain our sentinel — skipping (someone else owns that file)\n", path)
-			return nil
-		}
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("read %s: %w", path, err)
-	}
-	content, err := claudeFallbackCommandContent()
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("mkdir %s: %w", dir, err)
-	}
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		return fmt.Errorf("write %s: %w", path, err)
-	}
-	fmt.Fprintf(os.Stderr, "wrote %s\n", path)
-	return nil
-}
-
-// claudeFallbackCommandContent returns the body of
-// `.claude/commands/rush-fallback.md`. Sentinel marker is prepended so
-// claude-del can recognise files we own without parsing content. Triggered
-// ONLY by an explicit `/rush-fallback <agent>` from the operator, right
-// after a peak-hours refusal.
+// claudeFallbackCommandContent returns the current fallback file bytes.
 func claudeFallbackCommandContent() (string, error) {
 	description, body, err := targets.LoadSkillSource("claude_crush_fallback_command", targets.SkillTargetClaude)
 	if err != nil {
@@ -291,61 +273,10 @@ func claudeFallbackCommandContent() (string, error) {
 	return targets.RenderFrontMatterMD(targets.ClaudeSlashCommandSentinel, description, body, "$ARGUMENTS") + "\n", nil
 }
 
-func writeWrushCommandToDir(dir string) error {
-	path := filepath.Join(dir, "wrush.md")
-	if data, err := os.ReadFile(path); err == nil {
-		if !strings.Contains(string(data), targets.ClaudeSlashCommandSentinel) {
-			fmt.Fprintf(os.Stderr, "warning: %s exists but does not contain our sentinel — skipping (someone else owns that file)\n", path)
-			return nil
-		}
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("read %s: %w", path, err)
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("mkdir %s: %w", dir, err)
-	}
-	if err := os.WriteFile(path, []byte(claudeWrushCommandContent()), 0o644); err != nil {
-		return fmt.Errorf("write %s: %w", path, err)
-	}
-	fmt.Fprintf(os.Stderr, "wrote %s\n", path)
-	return nil
-}
-
-// claudeWrushCommandContent returns the body of `.claude/commands/wrush.md`.
-// Sentinel marker is prepended so claude-del can recognise files we own
-// without parsing content. Triggered ONLY by an explicit `/wrush <task>`
-// from the operator — same trigger discipline as /rush, plus the mandatory
-// git-worktree isolation described in the template itself.
 func claudeWrushCommandContent() string {
 	return targets.ClaudeSlashCommandSentinel + "\n" + claudeWrushCommandTemplate
 }
 
-func writeWcrushCommandToDir(dir string) error {
-	path := filepath.Join(dir, "wcrush.md")
-	if data, err := os.ReadFile(path); err == nil {
-		if !strings.Contains(string(data), targets.ClaudeSlashCommandSentinel) {
-			fmt.Fprintf(os.Stderr, "warning: %s exists but does not contain our sentinel — skipping (someone else owns that file)\n", path)
-			return nil
-		}
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("read %s: %w", path, err)
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("mkdir %s: %w", dir, err)
-	}
-	if err := os.WriteFile(path, []byte(claudeWcrushCommandContent()), 0o644); err != nil {
-		return fmt.Errorf("write %s: %w", path, err)
-	}
-	fmt.Fprintf(os.Stderr, "wrote %s\n", path)
-	return nil
-}
-
-// claudeWcrushCommandContent returns the body of `.claude/commands/wcrush.md`.
-// Sentinel marker is prepended so claude-del can recognise files we own
-// without parsing content. Triggered ONLY by an explicit `/wcrush <task>`
-// from the operator — same trigger discipline as /wrush, plus the
-// mandatory two-phase (write now, verify later) contract described in
-// the template itself.
 func claudeWcrushCommandContent() string {
 	return targets.ClaudeSlashCommandSentinel + "\n" + claudeWcrushCommandTemplate
 }

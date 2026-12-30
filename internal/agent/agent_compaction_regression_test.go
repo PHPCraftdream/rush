@@ -2,6 +2,7 @@ package agent
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -367,6 +368,168 @@ func TestSilentCompactionPinnedOlderMessageAtKeptTimestamp(t *testing.T) {
 	got, err := a.getSessionMessages(t.Context(), sess)
 	require.NoError(t, err)
 	require.Equal(t, []string{sess.SummaryMessageID, seeded[1].ID, seeded[4].ID, seeded[5].ID, seeded[6].ID, seeded[7].ID}, messageIDs(got))
+}
+
+func pinnedToolResultCompactionServer(t *testing.T) (*httptest.Server, func() []string) {
+	t.Helper()
+	var mu sync.Mutex
+	var requests []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		requests = append(requests, string(body))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "data: {\"id\":\"pin\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"probe\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":null}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"id\":\"pin\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"probe\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	t.Cleanup(srv.Close)
+	return srv, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), requests...)
+	}
+}
+
+func seedPinnedToolResultCompaction(t *testing.T, a *sessionAgent, sid string, conn *sql.DB) string {
+	t.Helper()
+	var rows []message.Message
+	for i := 0; i < 8; i++ {
+		role := message.User
+		parts := []message.ContentPart{message.TextContent{Text: fmt.Sprintf("pin-history-%d", i)}}
+		switch i {
+		case 1:
+			role = message.Assistant
+			parts = []message.ContentPart{message.ToolCall{ID: "unpinned-call-id", Name: "probe_tool", Input: `{}`}}
+		case 2:
+			role = message.Tool
+			parts = []message.ContentPart{message.ToolResult{ToolCallID: "unpinned-call-id", Name: "probe_tool", Content: "PINNED-RESULT-UNIQUE"}}
+		}
+		row, err := a.messages.Create(t.Context(), sid, message.CreateMessageParams{Role: role, Parts: parts})
+		require.NoError(t, err)
+		if role == message.Assistant {
+			row.AddFinish(message.FinishReasonEndTurn, "", "")
+			require.NoError(t, a.messages.Update(t.Context(), row.Clone()))
+		}
+		rows = append(rows, row)
+	}
+	require.NoError(t, a.messages.SetPinned(t.Context(), sid, rows[2].ID, true))
+	ids := make([]any, 4)
+	for i := range 4 {
+		ids[i] = rows[i].ID
+	}
+	_, err := conn.ExecContext(t.Context(), `UPDATE messages SET created_at = created_at - 100 WHERE id IN (?, ?, ?, ?)`, ids...)
+	require.NoError(t, err)
+	return rows[1].ID
+}
+
+func assertPinnedToolResultIsUserText(t *testing.T, body string) {
+	t.Helper()
+	var request struct {
+		Messages []struct {
+			Role      string            `json:"role"`
+			Content   json.RawMessage   `json:"content"`
+			ToolCalls []json.RawMessage `json:"tool_calls"`
+		} `json:"messages"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(body), &request))
+	var projected []string
+	for _, msg := range request.Messages {
+		require.NotEqual(t, "tool", msg.Role, "the provider must not receive an orphan tool-result block")
+		require.Empty(t, msg.ToolCalls, "the provider must not receive an orphan assistant tool call")
+		if msg.Role != "user" {
+			continue
+		}
+		var text string
+		if err := json.Unmarshal(msg.Content, &text); err == nil {
+			projected = append(projected, text)
+			continue
+		}
+		var parts []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}
+		if err := json.Unmarshal(msg.Content, &parts); err == nil {
+			for _, part := range parts {
+				if part.Type == "text" {
+					projected = append(projected, part.Text)
+				}
+			}
+		}
+	}
+	var matching []string
+	for _, text := range projected {
+		if strings.Contains(text, `Pinned tool result from "probe_tool":`) {
+			matching = append(matching, text)
+		}
+	}
+	require.Len(t, matching, 1, "the pinned tool result is projected once as user text naming the tool")
+	require.Equal(t, 1, strings.Count(matching[0], "PINNED-RESULT-UNIQUE"))
+	require.Equal(t, 1, strings.Count(body, "PINNED-RESULT-UNIQUE"), "the result marker appears exactly once in the full provider request")
+	require.NotContains(t, body, "unpinned-call-id", "the deleted call must not be sent")
+}
+
+// Breaking edit: remove the pinned results from PreparePrompt.
+func TestManualCompactionProjectsPinnedToolResultAfterDeletingCall(t *testing.T) {
+	srv, requests := pinnedToolResultCompactionServer(t)
+	a, sid, _, conn := compactionFixture(t, srv)
+	callID := seedPinnedToolResultCompaction(t, a, sid, conn)
+	require.NoError(t, a.Summarize(t.Context(), sid, a.testBuildSummarizeSnapshot()))
+	_, err := a.messages.Get(t.Context(), sid, callID)
+	require.Error(t, err, "manual compaction deletes the unpinned call")
+	got, err := a.messages.List(t.Context(), sid)
+	require.NoError(t, err)
+	var pinnedResultFound bool
+	for _, row := range got {
+		if row.Role != message.Tool || !row.Pinned {
+			continue
+		}
+		for _, result := range row.ToolResults() {
+			if strings.Contains(result.Content, "PINNED-RESULT-UNIQUE") {
+				pinnedResultFound = true
+			}
+		}
+	}
+	require.True(t, pinnedResultFound)
+	_, err = a.Run(t.Context(), SessionAgentCall{SessionID: sid, Prompt: "continue", MaxOutputTokens: 100})
+	require.NoError(t, err)
+	gotRequests := requests()
+	require.Len(t, gotRequests, 2, "one compaction call and one real session-agent call")
+	assertPinnedToolResultIsUserText(t, gotRequests[1])
+}
+
+// Breaking edit: remove the pinned results from PreparePrompt.
+func TestSilentCompactionProjectsPinnedToolResultAfterDeletingCall(t *testing.T) {
+	srv, requests := pinnedToolResultCompactionServer(t)
+	a, sid, model, conn := compactionFixture(t, srv)
+	callID := seedPinnedToolResultCompaction(t, a, sid, conn)
+	require.NoError(t, a.runSummarizeSilent(t.Context(), sid, fantasy.ProviderOptions{}, model, ""))
+	_, err := a.messages.Get(t.Context(), sid, callID)
+	require.Error(t, err, "silent compaction deletes the unpinned call")
+	got, err := a.messages.List(t.Context(), sid)
+	require.NoError(t, err)
+	var pinnedResultFound bool
+	for _, row := range got {
+		if row.Role != message.Tool || !row.Pinned {
+			continue
+		}
+		for _, result := range row.ToolResults() {
+			if strings.Contains(result.Content, "PINNED-RESULT-UNIQUE") {
+				pinnedResultFound = true
+			}
+		}
+	}
+	require.True(t, pinnedResultFound)
+	_, err = a.Run(t.Context(), SessionAgentCall{SessionID: sid, Prompt: "continue", MaxOutputTokens: 100})
+	require.NoError(t, err)
+	gotRequests := requests()
+	require.Len(t, gotRequests, 2, "one compaction call and one real session-agent call")
+	assertPinnedToolResultIsUserText(t, gotRequests[1])
 }
 
 func TestCompactionRetriesDiscardAbandonedSummaryText(t *testing.T) {

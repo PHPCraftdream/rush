@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"charm.land/fantasy"
@@ -112,7 +113,8 @@ func checkPeakHours(providerCfg config.ProviderConfig) error {
 // making it parse "refusing until 12:00" out of prose. Falls back to a
 // generic RESUME AT line if the type assertion fails (defensive: keeps
 // working even if the error ever gets wrapped differently upstream).
-func PeakHoursGuidance(err error) string {
+// place, if given, is the ResumePlace of the run.
+func PeakHoursGuidance(err error, place ...string) string {
 	resumeLine := "RESUME AT: unknown — no structured reopen time is available; do not schedule a timed resume."
 	resumeKnown := false
 	var pe *PeakHoursError
@@ -148,7 +150,7 @@ func PeakHoursGuidance(err error) string {
 		guidance += "\n\n" +
 			"If an orchestrating agent is driving this session: schedule a resume " +
 			"for RESUME AT above (e.g. CronCreate / a scheduled wakeup) and " +
-			"re-invoke `rush run --role <this run's role> --session <this session>` then — do not retry " +
+			"re-invoke `rush run --role <this run's role>" + strings.Join(place, "") + " --session <this session>` then — do not retry " +
 			"immediately, and do not pass --allow-peak-hours unless a human " +
 			"operator explicitly asked for that specific run."
 	} else {
@@ -172,9 +174,9 @@ func PeakHoursGuidance(err error) string {
 // the turn-failure path (agent_turn_failure.go). The gate is pre-flight
 // only (task #56): this renders a refusal that blocked the request before
 // it reached the provider.
-func PeakHoursStoppedFinishText(err error) (msg, details string) {
+func PeakHoursStoppedFinishText(err error, place ...string) (msg, details string) {
 	msg = "Stopped: provider entered its peak-hours window mid-session"
-	details = fmt.Sprintf("%s\n\n%s", err.Error(), PeakHoursGuidance(err))
+	details = fmt.Sprintf("%s\n\n%s", err.Error(), PeakHoursGuidance(err, place...))
 	return msg, details
 }
 

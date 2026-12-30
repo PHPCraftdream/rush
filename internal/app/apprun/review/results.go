@@ -362,7 +362,7 @@ func BuildSessionUsageInfo(report message.UsageReport) *SessionUsageInfo {
 // the orchestrator "you asked for JSON, it didn't validate" instead of
 // the model's optimistic "stop"/"end_turn".
 //
-// resumeRole names the run's role in printed resume commands.
+// resumeRole holds the run's role and its ResumePlace for printed resume commands.
 func BuildRunResult(sessionID, finalText, assistantNotes, finalReason string, err error, canceled bool, toolCounts map[string]int, deltaTokens int64, deltaCost float64, duration time.Duration, finalErrTitle, finalErrDetails string, strippedBytes int, stripErrMsg, stripErrReason string, subAgentOutputs []SubAgentOutput, reductionWarning string, resumeRole ...string) RunResult {
 	reason := finalReason
 	unconfirmedCanceledTerminal := canceled && err != nil && reason == string(message.FinishReasonEndTurn)
@@ -553,7 +553,7 @@ func BuildRunResult(sessionID, finalText, assistantNotes, finalReason string, er
 	// Peak-hours refusal (pre-flight or mid-turn stop): the envelope must
 	// carry the same guidance as stderr/DB, incl. the operator's message.
 	if peakErr != nil {
-		if guidance := usage.PeakHoursGuidance(peakErr); !strings.Contains(errMsg, guidance) {
+		if guidance := usage.PeakHoursGuidance(peakErr, resumePlace(resumeRole)); !strings.Contains(errMsg, guidance) {
 			if errMsg != "" {
 				errMsg += "\n\n"
 			}
@@ -730,20 +730,46 @@ func rateLimitPauseFinalText(sessionID string, re *retrycls.RateLimitExhaustedEr
 	return b.String()
 }
 
-// resumeCommand renders the continuation command; --role is mandatory.
-func resumeCommand(sessionID string, role []string) string {
-	if sessionID == "" {
-		sessionID = "<session id>"
+// resumeCommand renders the continuation command of a role and its place.
+func resumeCommand(sessionID string, resume []string) string {
+	role := ""
+	if len(resume) > 0 {
+		role = resume[0]
 	}
-	name := ""
-	if len(role) > 0 {
-		name = role[0]
-	}
-	return fmt.Sprintf("rush run --role %s --session %s", ShellQuoteRole(name), sessionID)
+	return ResumeCommand(role, resumePlace(resume), sessionID)
 }
 
-// ShellQuoteRole quotes an exact role name for the POSIX resume command;
-// an unknown role is rendered as smart.
+func resumePlace(resume []string) string {
+	if len(resume) > 1 {
+		return resume[1]
+	}
+	return ""
+}
+
+// ResumeCommand renders the command that continues a session; --role is
+// mandatory. place is apprun.RunOverrides.ResumePlace.
+func ResumeCommand(role, place, sessionID string) string {
+	id := "<session id>"
+	if sessionID != "" {
+		id = ShellQuoteRole(sessionID)
+	}
+	return "rush run --role " + ShellQuoteRole(role) + place + " --session " + id
+}
+
+// ResumePlace renders the flags that lead to a worktree and its branch.
+func ResumePlace(worktree, branch string) string {
+	if worktree == "" {
+		return ""
+	}
+	place := " --worktree " + ShellQuoteRole(worktree)
+	if branch != "" {
+		place += " --branch " + ShellQuoteRole(branch)
+	}
+	return place
+}
+
+// ShellQuoteRole quotes one argument of the POSIX resume command; an unknown
+// role is rendered as smart.
 func ShellQuoteRole(role string) string {
 	if role == "" {
 		return "smart"

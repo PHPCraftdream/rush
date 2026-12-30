@@ -43,7 +43,7 @@ func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunRes
 	runCtx := ctx
 	sessionID := req.ContinueSessionID
 	defer func() {
-		result, runErr = classifyRunTimeout(runCtx, result, runErr, sessionID, runRoleName(req.Overrides))
+		result, runErr = classifyRunTimeout(runCtx, result, runErr, sessionID, resumeCommand(req.Overrides, sessionID))
 	}()
 	if decisionErr != nil {
 		return nil, decisionErr
@@ -487,7 +487,7 @@ func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunRes
 	}
 
 	defer func() {
-		result, runErr = classifyRunTimeout(runCtx, result, runErr, sess.ID, runRoleName(overrides))
+		result, runErr = classifyRunTimeout(runCtx, result, runErr, sess.ID, resumeCommand(overrides, sess.ID))
 		var timeoutErr *RunTimeoutError
 		if errors.As(runErr, &timeoutErr) {
 			hookExitReason = "timeout"
@@ -793,9 +793,13 @@ func runRoleName(overrides RunOverrides) string {
 	return string(overrides.ModelRole)
 }
 
-// shellQuoteRunRole quotes an exact role name for the POSIX resume command.
-func shellQuoteRunRole(role string) string {
-	return review.ShellQuoteRole(role)
+// resumeCommand renders the command that continues this run's session, or ""
+// without a session.
+func resumeCommand(overrides RunOverrides, sessionID string) string {
+	if sessionID == "" {
+		return ""
+	}
+	return review.ResumeCommand(runRoleName(overrides), overrides.ResumePlace, sessionID)
 }
 
 // resolveRunRole freezes a custom role for one logical execution. A caller

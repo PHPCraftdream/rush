@@ -1,16 +1,16 @@
 package install
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 
+	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/admin/install/targets"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
-
-	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
 	"github.com/spf13/cobra"
 )
 
@@ -78,16 +78,7 @@ rush claude-del --cwd /path/to/project
 			}
 		}
 
-		if err := removeSlashCommandFromDir(cmdDir); err != nil {
-			return err
-		}
-		if err := removeFallbackCommandFromDir(cmdDir); err != nil {
-			return err
-		}
-		if err := removeWrushCommandFromDir(cmdDir); err != nil {
-			return err
-		}
-		return removeWcrushCommandFromDir(cmdDir)
+		return removeSlashCommandFromDir(cmdDir)
 	},
 }
 
@@ -98,16 +89,7 @@ func runClaudeDel(cwd string) error {
 		return err
 	}
 	cmdDir := filepath.Join(cwd, claudeCommandsDir)
-	if err := removeSlashCommandFromDir(cmdDir); err != nil {
-		return err
-	}
-	if err := removeFallbackCommandFromDir(cmdDir); err != nil {
-		return err
-	}
-	if err := removeWrushCommandFromDir(cmdDir); err != nil {
-		return err
-	}
-	return removeWcrushCommandFromDir(cmdDir)
+	return removeSlashCommandFromDir(cmdDir)
 }
 
 const (
@@ -117,54 +99,38 @@ const (
 // containsAnySentinel returns true if the data contains either the new
 // rush-slash-command sentinel or the legacy crush-slash-command sentinel.
 func containsAnySentinel(data string) bool {
-	return strings.Contains(data, targets.ClaudeSlashCommandSentinel) ||
-		strings.Contains(data, legacyClaudeSlashCommandSentinel)
+	return targets.IsOwned(data, targets.ClaudeSlashCommandSentinel)
 }
 
-func removeSlashCommand(cwd string) error {
-	return removeSlashCommandFromDir(filepath.Join(cwd, claudeCommandsDir))
-}
-
-// removeSlashCommandFromDir removes both rush.md and legacy crush.md files
-// from the directory if they contain our sentinel.
+// removeSlashCommandFromDir removes all current Rush command files and the
+// pre-rename rush/fallback files when their markers establish ownership.
 func removeSlashCommandFromDir(dir string) error {
-	for _, name := range []string{"rush.md", "crush.md"} {
+	var errs []error
+	for _, name := range claudeCommandFiles {
 		if err := removeFileIfOurs(dir, name); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	if err := removeLegacyClaudeCommands(dir); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
 }
 
-// removeFallbackCommandFromDir removes both rush-fallback.md and legacy
-// crush-fallback.md files from the directory if they contain our sentinel.
-func removeFallbackCommandFromDir(dir string) error {
-	for _, name := range []string{"rush-fallback.md", "crush-fallback.md"} {
+// removeLegacyClaudeCommands removes only pre-rename filenames after a
+// successful refresh installation.
+func removeLegacyClaudeCommands(dir string) error {
+	var errs []error
+	for _, name := range []string{"crush.md", "crush-fallback.md"} {
 		if err := removeFileIfOurs(dir, name); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
-// removeWrushCommandFromDir removes wrush.md from the directory if it
-// contains our sentinel. No legacy pre-rename name: /wrush postdates the
-// crush->rush rename.
-func removeWrushCommandFromDir(dir string) error {
-	return removeFileIfOurs(dir, "wrush.md")
-}
-
-// removeWcrushCommandFromDir removes wcrush.md from the directory if it
-// contains our sentinel. No legacy pre-rename name: /wcrush postdates the
-// crush->rush rename.
-func removeWcrushCommandFromDir(dir string) error {
-	return removeFileIfOurs(dir, "wcrush.md")
-}
-
-// removeFileIfOurs deletes the file at dir/name if it contains either the
-// new rush-slash-command sentinel or the legacy crush-slash-command sentinel.
-// If the file exists but doesn't contain either sentinel, it's left alone
-// with a warning. Missing file is a no-op.
+// removeFileIfOurs deletes dir/name only when its marker establishes ownership.
+// Foreign files are left alone with a warning; missing files are a no-op.
 func removeFileIfOurs(dir, name string) error {
 	path := filepath.Join(dir, name)
 	data, err := os.ReadFile(path)

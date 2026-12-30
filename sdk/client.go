@@ -224,7 +224,7 @@ func openApplication(ctx context.Context, o Options) (*Client, error) {
 		}
 		return nil, fmt.Errorf("sdk: failed to acquire MCP owner: %w", err)
 	}
-	appOpts = append(appOpts, app.WithMCPOwner(mcpOwner))
+	appOpts = append(appOpts, app.WithMCPOwner(mcpOwner), app.OwnHeartbeat(false))
 
 	application, err := app.New(ctx, conn, store, appOpts...)
 	if err != nil {

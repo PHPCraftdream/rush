@@ -434,11 +434,12 @@ var runCmd = &cobra.Command{
 			// with no prompt text continues the unfinished turn with the
 			// built-in continuation prompt; an unknown or absent session id
 			// keeps today's error.
-			if requestedSession != "" && sessionResolved {
+			// The session of --worktree defaults to the slug and counts too.
+			if sessionResolved && (requestedSession != "" || worktreeSlug != "") {
 				prompt = apprun.ContinueUnfinishedPrompt
 				fmt.Fprintf(os.Stderr, "rush run: no prompt given; continuing session %s with the built-in continuation\n", sessionID)
 			} else {
-				return fmt.Errorf("no prompt provided")
+				return noPromptError(role, resumePlace(cmd, worktreeSlug), requestedSession)
 			}
 		}
 
@@ -478,6 +479,7 @@ var runCmd = &cobra.Command{
 			RoleSmart:                   roleSmart,
 			RequestedRole:               runfinish.RequestedRunRole(role),
 			ModelRole:                   modelType,
+			ResumePlace:                 resumePlace(cmd, worktreeSlug),
 			DisableSubAgents:            agentsDisable,
 			MaxAgentDepth:               &maxAgentDepth,
 			StripJSONFences:             formatFlag == "json" || strings.HasPrefix(formatFlag, "json-schema:"),
@@ -524,7 +526,7 @@ var runCmd = &cobra.Command{
 					if !runFlags.UntilReviewPass {
 						return a.RunNonInteractiveWithResult(ctx, out, prompt, overrides, hideSpinner, mode, sessionID, useLast)
 					}
-					return runopts.RunUntilPass(ctx, runopts.PassConfig{Output: out, Mode: mode, Prompt: prompt, SessionID: sessionID, UseLast: useLast, Role: role, MaxAttempts: runFlags.MaxAttempts, MaxCost: overrides.MaxCost, Hook: passHook, Canceled: runopts.TakeCancel(a.Sessions), Spent: func(c context.Context, id string) (float64, bool) {
+					return runopts.RunUntilPass(ctx, runopts.PassConfig{Output: out, Mode: mode, Prompt: prompt, SessionID: sessionID, UseLast: useLast, Role: role, ResumePlace: overrides.ResumePlace, MaxAttempts: runFlags.MaxAttempts, MaxCost: overrides.MaxCost, Hook: passHook, Canceled: runopts.TakeCancel(a.Sessions), Spent: func(c context.Context, id string) (float64, bool) {
 						spent, spendErr := a.Sessions.SubtreeBudget(c, id)
 						return spent, spendErr == nil
 					}, StopCheck: func() error { return checkQuietStop(cmd, a.Config().Options.DataDirectory) }, Run: func(c context.Context, w io.Writer, p, id string, ul bool, m app.RunMode) (*app.RunResult, error) {

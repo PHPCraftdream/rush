@@ -9,3 +9,5 @@ export * from "./ws/queue-backend";
 export * from "./ws/send-mock-ws-message";
 export * from "./ws/wait-for-ws-send";
 export * from "./ws/setup-queue-v1-mock";
+export * from "./ws/close-mock-socket";
+export * from "./ws/mock-socket-is-open";

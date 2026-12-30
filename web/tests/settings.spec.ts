@@ -3,7 +3,13 @@ import { setupMockWS } from "./helpers";
 import { sendMockWSMessage } from "./helpers";
 import { waitForWSSend } from "./helpers";
 import { makeConfig } from "./helpers";
-import { fulfillAuthOk } from "./helpers";
+import { fulfillAuthOk, closeMockSocket, mockSocketIsOpen } from "./helpers";
+
+/** Counts sent frames matching a message type. */
+function countWSSends(type: string): number {
+  const frames = (window as unknown as { __wsSent: Array<{ type: string }> }).__wsSent ?? [];
+  return frames.filter((frame) => frame.type === type).length;
+}
 
 test.beforeEach(async ({ page }) => {
   await setupMockWS(page);
@@ -91,6 +97,53 @@ test("Removing a context path sends remove_context_path command", async ({ page 
   expect((msg.payload as Record<string, unknown>).path).toBe("docs/arch.md");
 });
 
+test("Offline context path add keeps its draft and reports the failed send", async ({ page }) => {
+  // Breaking edit: clear the draft in PathList.add without the send result.
+  await page.goto("/");
+  await sendMockWSMessage(page, { type: "config", payload: makeConfig() });
+  await openMoreMenu(page);
+  await page.getByTestId("header-settings-button").click();
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now() + 60_000));
+  await page.evaluate(closeMockSocket);
+  const input = page.getByTestId("settings-context-paths-input");
+  await input.fill("docs/offline.md");
+  await input.press("Enter");
+  await expect(input).toHaveValue("docs/offline.md");
+  await expect(page.getByTestId("settings-context-paths-error")).toContainText("Path was not changed");
+  await page.clock.runFor(1_050);
+  await page.clock.resume();
+  await page.waitForFunction(mockSocketIsOpen, null, { timeout: 5000 });
+  await input.press("Enter");
+  await waitForWSSend(page, "add_context_path");
+  expect(await page.evaluate(countWSSends, "add_context_path")).toBe(1);
+  await sendMockWSMessage(page, { type: "config", payload: makeConfig({ contextPaths: ["docs/offline.md"] }) });
+  await expect(page.getByTestId("settings-context-paths").getByText("docs/offline.md")).toHaveCount(1);
+  await expect(input).toHaveValue("");
+});
+
+test("Offline context path removal keeps the configured path and reports the failed send", async ({ page }) => {
+  // Breaking edit: ignore the result in PathList.onRemove.
+  await page.goto("/");
+  await sendMockWSMessage(page, { type: "config", payload: makeConfig({ contextPaths: ["docs/keep.md"] }) });
+  await openMoreMenu(page);
+  await page.getByTestId("header-settings-button").click();
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now() + 60_000));
+  await page.evaluate(closeMockSocket);
+  await page.getByTestId("settings-context-paths-remove-0").click();
+  await expect(page.getByTestId("settings-context-paths-item-0")).toContainText("docs/keep.md");
+  await expect(page.getByTestId("settings-context-paths-error")).toContainText("Path was not changed");
+  await page.clock.runFor(1_050);
+  await page.clock.resume();
+  await page.waitForFunction(mockSocketIsOpen, null, { timeout: 5000 });
+  await page.getByTestId("settings-context-paths-remove-0").click();
+  await waitForWSSend(page, "remove_context_path");
+  expect(await page.evaluate(countWSSends, "remove_context_path")).toBe(1);
+  await sendMockWSMessage(page, { type: "config", payload: makeConfig({ contextPaths: [] }) });
+  await expect(page.getByTestId("settings-context-paths-item-0")).toHaveCount(0);
+});
+
 // ── Skills paths ──────────────────────────────────────────────────────────
 
 test("Skills Paths section shows existing paths", async ({ page }) => {
@@ -114,6 +167,53 @@ test("Adding a skills path sends add_skills_path command", async ({ page }) => {
   await page.getByTestId("settings-skills-paths-input").press("Enter");
   const msg = await waitForWSSend(page, "add_skills_path");
   expect((msg.payload as Record<string, unknown>).path).toBe("./new-skills");
+});
+
+test("Offline skills path add keeps its draft and reports the failed send", async ({ page }) => {
+  // Breaking edit: clear the draft in PathList.add without the send result.
+  await page.goto("/");
+  await sendMockWSMessage(page, { type: "config", payload: makeConfig() });
+  await openMoreMenu(page);
+  await page.getByTestId("header-settings-button").click();
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now() + 60_000));
+  await page.evaluate(closeMockSocket);
+  const input = page.getByTestId("settings-skills-paths-input");
+  await input.fill("./offline-skills");
+  await input.press("Enter");
+  await expect(input).toHaveValue("./offline-skills");
+  await expect(page.getByTestId("settings-skills-paths-error")).toContainText("Path was not changed");
+  await page.clock.runFor(1_050);
+  await page.clock.resume();
+  await page.waitForFunction(mockSocketIsOpen, null, { timeout: 5000 });
+  await input.press("Enter");
+  await waitForWSSend(page, "add_skills_path");
+  expect(await page.evaluate(countWSSends, "add_skills_path")).toBe(1);
+  await sendMockWSMessage(page, { type: "config", payload: makeConfig({ skillsPaths: ["./offline-skills"] }) });
+  await expect(page.getByTestId("settings-skills-paths").getByText("./offline-skills")).toHaveCount(1);
+  await expect(input).toHaveValue("");
+});
+
+test("Offline skills path removal keeps the configured path and reports the failed send", async ({ page }) => {
+  // Breaking edit: ignore the result in PathList.onRemove.
+  await page.goto("/");
+  await sendMockWSMessage(page, { type: "config", payload: makeConfig({ skillsPaths: ["./keep-skills"] }) });
+  await openMoreMenu(page);
+  await page.getByTestId("header-settings-button").click();
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now() + 60_000));
+  await page.evaluate(closeMockSocket);
+  await page.getByTestId("settings-skills-paths-remove-0").click();
+  await expect(page.getByTestId("settings-skills-paths-item-0")).toContainText("./keep-skills");
+  await expect(page.getByTestId("settings-skills-paths-error")).toContainText("Path was not changed");
+  await page.clock.runFor(1_050);
+  await page.clock.resume();
+  await page.waitForFunction(mockSocketIsOpen, null, { timeout: 5000 });
+  await page.getByTestId("settings-skills-paths-remove-0").click();
+  await waitForWSSend(page, "remove_skills_path");
+  expect(await page.evaluate(countWSSends, "remove_skills_path")).toBe(1);
+  await sendMockWSMessage(page, { type: "config", payload: makeConfig({ skillsPaths: [] }) });
+  await expect(page.getByTestId("settings-skills-paths-item-0")).toHaveCount(0);
 });
 
 // ── Project initialization ────────────────────────────────────────────────
@@ -216,6 +316,43 @@ test("Providers modal - remove custom provider sends command", async ({ page }) 
   await page.getByTestId("provider-remove-global").click();
   const msg = await waitForWSSend(page, "remove_custom_provider");
   expect((msg.payload as Record<string, unknown>).id).toBe("ollama");
+});
+
+test("Offline provider removal keeps its scope prompt and reports the failed send", async ({ page }) => {
+  // Breaking edit: close the prompt in ProviderRow.removeGlobal without the send result.
+  await page.goto("/");
+  await sendMockWSMessage(page, {
+    type: "config",
+    payload: makeConfig({
+      providers: {
+        ollama: {
+          name: "Ollama",
+          enabled: true,
+          isCustom: true,
+          baseUrl: "http://localhost:11434/v1/",
+          type: "openai-compat",
+          models: [],
+        },
+      },
+    }),
+  });
+  await openMoreMenu(page);
+  await page.getByTestId("header-providers-button").click();
+  await page.getByTitle("Remove provider").click();
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now() + 60_000));
+  await page.evaluate(closeMockSocket);
+  await page.getByTestId("provider-remove-global").click();
+  await expect(page.getByTestId("provider-remove-global")).toBeVisible();
+  await expect(page.getByRole("alert")).toContainText("Provider was not removed");
+  await page.clock.runFor(1_050);
+  await page.clock.resume();
+  await page.waitForFunction(mockSocketIsOpen, null, { timeout: 5000 });
+  await page.getByTestId("provider-remove-global").click();
+  await waitForWSSend(page, "remove_custom_provider");
+  expect(await page.evaluate(countWSSends, "remove_custom_provider")).toBe(1);
+  await sendMockWSMessage(page, { type: "config", payload: makeConfig({ providers: {} }) });
+  await expect(page.getByTitle("Remove provider")).toHaveCount(0);
 });
 
 // ── File attachments ──────────────────────────────────────────────────────

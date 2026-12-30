@@ -135,7 +135,9 @@ exact id — handy for CI where the build matrix maps to a stable key.
 --session <existing id> with no prompt text (no args, no stdin) continues
 the unfinished turn with the fixed continuation prompt
 "Continue from where you stopped. Do not redo finished work." — an unknown
-id with no prompt still fails. --wait-quota-reset waits out a hard
+id with no prompt still fails. --worktree <slug> without --session does the
+same for the session named after the slug; from the main checkout a session
+of a worktree is continued with --worktree. --wait-quota-reset waits out a hard
 provider quota whose reset instant is known and inside the run's remaining
 total cap with no provider calls, then continues the same session with
 that same continuation prompt; a quota without a known reset instant, a
