@@ -12,6 +12,7 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/tools/mcp"
+	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
 	"github.com/PHPCraftdream/rush/internal/config"
 	modelmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/require"
@@ -118,6 +119,135 @@ func TestMCPToolInfoInlinesSchemaRefs(t *testing.T) {
 	require.Contains(t, string(original), "#/$defs/User", "the server schema must not be changed")
 }
 
+// Fails if the target is not prepended to sibling allOf assertions.
+func TestMCPToolInfoConjoinsRefAssertionSiblings(t *testing.T) {
+	schema := map[string]any{
+		"properties": map[string]any{
+			"subject": map[string]any{
+				"$ref":                  "#/$defs/Base",
+				"type":                  "object",
+				"required":              []any{"right"},
+				"properties":            map[string]any{"right": map[string]any{"type": "integer"}},
+				"unevaluatedProperties": false,
+				"description":           "sibling annotation",
+				"allOf":                 []any{map[string]any{"minimum": 2}},
+			},
+			"documented":   map[string]any{"$ref": "#/$defs/Label", "description": "label"},
+			"propertyOnly": map[string]any{"$ref": "#/$defs/Props", "properties": map[string]any{"sibling": map[string]any{"type": "boolean"}}},
+			"enumOnly":     map[string]any{"$ref": "#/$defs/Label", "enum": []any{"ok", "no"}},
+			"formatted":    map[string]any{"$ref": "#/$defs/Label", "format": "date"},
+			"plain": map[string]any{
+				"type":  "array",
+				"items": map[string]any{"type": "string"},
+			},
+		},
+		"$defs": map[string]any{
+			"Label": map[string]any{"type": "string", "format": "uuid"},
+			"Props": map[string]any{"type": "object", "properties": map[string]any{"base": map[string]any{"type": "string"}}},
+			"Base": map[string]any{
+				"type":       "object",
+				"required":   []any{"left"},
+				"properties": map[string]any{"left": map[string]any{"type": "string"}},
+			},
+		},
+	}
+	plainBytes, err := json.Marshal(schema["properties"].(map[string]any)["plain"])
+	require.NoError(t, err)
+
+	info := (&Tool{mcpName: "refs", tool: &mcp.Tool{Name: "call", InputSchema: schema}}).Info()
+	require.Equal(t, map[string]any{
+		"type":                  "object",
+		"required":              []any{"right"},
+		"properties":            map[string]any{"right": map[string]any{"type": "integer"}},
+		"unevaluatedProperties": false,
+		"description":           "sibling annotation",
+		"allOf": []any{
+			map[string]any{
+				"type":       "object",
+				"required":   []any{"left"},
+				"properties": map[string]any{"left": map[string]any{"type": "string"}},
+			},
+			map[string]any{"minimum": 2},
+		},
+	}, info.Parameters["subject"])
+	require.Equal(t, map[string]any{
+		"type": "string", "format": "uuid", "description": "label",
+	}, info.Parameters["documented"])
+	require.Equal(t, map[string]any{
+		"allOf":      []any{map[string]any{"type": "object", "properties": map[string]any{"base": map[string]any{"type": "string"}}}},
+		"properties": map[string]any{"sibling": map[string]any{"type": "boolean"}},
+	}, info.Parameters["propertyOnly"])
+	require.Equal(t, map[string]any{
+		"type": "string", "format": "uuid", "enum": []any{"ok", "no"},
+	}, info.Parameters["enumOnly"])
+	require.Equal(t, map[string]any{
+		"allOf":  []any{map[string]any{"type": "string", "format": "uuid"}},
+		"format": "date",
+	}, info.Parameters["formatted"])
+	gotPlain, err := json.Marshal(info.Parameters["plain"])
+	require.NoError(t, err)
+	require.Equal(t, string(plainBytes), string(gotPlain))
+}
+
+// Fails if refInliner.kind takes a target that is not an object for a plain object.
+func TestMCPToolInfoKeepsSatisfiableRefs(t *testing.T) {
+	info := (&Tool{mcpName: "refs", tool: &mcp.Tool{Name: "call", InputSchema: map[string]any{
+		"properties": map[string]any{
+			"any":     map[string]any{"$ref": "#/$defs/Anything", "type": "string"},
+			"never":   map[string]any{"$ref": "#/$defs/Nothing"},
+			"missing": map[string]any{"$ref": "#/$defs/Missing", "type": "string"},
+			"json":    map[string]any{"$ref": "#/$defs/JSON"},
+			"list":    map[string]any{"$ref": "#/$defs/List"},
+		},
+		"$defs": map[string]any{
+			"Anything": true,
+			"Nothing":  false,
+			"JSON": map[string]any{"anyOf": []any{
+				map[string]any{"type": "string"},
+				map[string]any{"type": "array", "items": map[string]any{"$ref": "#/$defs/JSON"}},
+			}},
+			"List": map[string]any{"type": "array", "items": map[string]any{"$ref": "#/$defs/List"}},
+		},
+	}}}).Info()
+	encoded, err := json.Marshal(info.Parameters)
+	require.NoError(t, err)
+	require.JSONEq(t, `{
+		"any": {"type": "string"},
+		"never": {"not": {}},
+		"missing": {"type": "string"},
+		"json": {"anyOf": [{"type": "string"}, {"type": "array", "items": {}}]},
+		"list": {"type": "array", "items": {"type": "array", "items": {}}}
+	}`, string(encoded))
+}
+
+// Fails if refInliner.kind does not follow a reference to another reference.
+func TestMCPToolInfoKeepsKindsOverTheRefBudget(t *testing.T) {
+	props := map[string]any{}
+	for i := range toolcore.MaxInlinedRefs {
+		props[fmt.Sprintf("p%04d", i)] = map[string]any{"$ref": "#/$defs/Alias"}
+	}
+	props["q-list"] = map[string]any{"$ref": "#/$defs/List"}
+	props["q-loop"] = map[string]any{"$ref": "#/$defs/Loop"}
+	props["q-union"] = map[string]any{"$ref": "#/$defs/Union"}
+	info := (&Tool{mcpName: "refs", tool: &mcp.Tool{Name: "call", InputSchema: map[string]any{
+		"properties": props,
+		"$defs": map[string]any{
+			"Alias":  map[string]any{"$ref": "#/$defs/String"},
+			"String": map[string]any{"type": "string"},
+			"List":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			"Loop":   map[string]any{"$ref": "#/$defs/Loop"},
+			"Union":  map[string]any{"anyOf": []any{map[string]any{"type": "string"}, map[string]any{"type": "null"}}},
+		},
+	}}}).Info()
+	for i := range toolcore.MaxInlinedRefs {
+		name := fmt.Sprintf("p%04d", i)
+		require.Equal(t, map[string]any{"type": "string"}, info.Parameters[name], name)
+	}
+	require.Equal(t, map[string]any{"type": "array", "items": map[string]any{}}, info.Parameters["q-list"])
+	require.Equal(t, map[string]any{}, info.Parameters["q-loop"])
+	require.Equal(t, map[string]any{}, info.Parameters["q-union"])
+}
+
 // Fails if refInliner.target walks objects only: "copy" is then an object.
 func TestMCPToolInfoFollowsARefIntoAList(t *testing.T) {
 	schema := map[string]any{"properties": map[string]any{
@@ -130,18 +260,36 @@ func TestMCPToolInfoFollowsARefIntoAList(t *testing.T) {
 	require.Equal(t, map[string]any{"type": "object"}, info.Parameters["beyond"])
 }
 
-// Fails if refInliner.named ranges over the map: another property then runs out of
-// the budget each time, and the provider's prompt cache is lost.
+// Fails if refInliner.target returns a plain object when the budget is used up.
 func TestMCPToolInfoIsStableOverTheRefBudget(t *testing.T) {
-	props := map[string]any{"base": map[string]any{"type": "string"}}
-	for i := range maxInlinedRefs + 20 {
-		props[fmt.Sprintf("p%04d", i)] = map[string]any{"$ref": "#/properties/base"}
+	props := make(map[string]any, toolcore.MaxInlinedRefs+1)
+	required := make([]any, 0, toolcore.MaxInlinedRefs+1)
+	for i := range toolcore.MaxInlinedRefs + 1 {
+		name := fmt.Sprintf("p%04d", i)
+		props[name] = map[string]any{"$ref": "#/$defs/String"}
+		required = append(required, name)
 	}
-	tool := &Tool{mcpName: "refs", tool: &mcp.Tool{Name: "call", InputSchema: map[string]any{"properties": props}}}
-	first := tool.Info().Parameters
-	require.Equal(t, map[string]any{"type": "object"}, first[fmt.Sprintf("p%04d", maxInlinedRefs+19)])
+	tool := &Tool{mcpName: "refs", tool: &mcp.Tool{Name: "call", InputSchema: map[string]any{
+		"properties": props,
+		"required":   required,
+		"$defs":      map[string]any{"String": map[string]any{"type": "string", "minLength": 3, "allOf": []any{map[string]any{"pattern": "x"}}}},
+	}}}
+	first := tool.Info()
+	require.Equal(t, map[string]any{
+		"type": "string", "minLength": 3,
+		"allOf": []any{map[string]any{"pattern": "x"}},
+	}, first.Parameters["p0000"])
+	require.Equal(t, map[string]any{"type": "string"}, first.Parameters[fmt.Sprintf("p%04d", toolcore.MaxInlinedRefs)])
+	require.Len(t, first.Required, toolcore.MaxInlinedRefs+1)
+	for _, requiredName := range required {
+		name, ok := requiredName.(string)
+		require.True(t, ok)
+		property, ok := first.Parameters[name].(map[string]any)
+		require.True(t, ok, name)
+		require.Equal(t, "string", property["type"], name)
+	}
 	for range 5 {
-		require.Equal(t, first, tool.Info().Parameters)
+		require.Equal(t, first, tool.Info())
 	}
 }
 

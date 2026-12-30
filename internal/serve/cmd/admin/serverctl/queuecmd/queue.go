@@ -282,7 +282,7 @@ var queueShowCmd = &cobra.Command{
 		}
 		fmt.Printf("Role:        %s\n", t.Role)
 		fmt.Printf("Prompt:      %s\n", cliout.Truncate(t.Prompt, 200))
-		fmt.Printf("Max Cost:    %.4f\n", t.MaxCost)
+		fmt.Printf("Max Cost:    %s\n", formatQueueMaxCost(t.MaxCost))
 		fmt.Printf("Max Tokens:  %d\n", t.MaxTokens)
 		fmt.Printf("Timeout:     %ds\n", t.TimeoutSec)
 		fmt.Printf("Cost:        $%.4f\n", t.Cost)
@@ -703,7 +703,7 @@ func runQueueTaskOutcome(ctx context.Context, cwd, dataDir string, task queue.Ta
 	}
 	cmdArgs = appendWorktreeTaskArgs(cmdArgs, task)
 	if task.MaxCost > 0 {
-		cmdArgs = append(cmdArgs, "--max-cost", fmt.Sprintf("%.4f", task.MaxCost))
+		cmdArgs = append(cmdArgs, "--max-cost", formatQueueMaxCost(task.MaxCost))
 	}
 	if task.MaxTokens > 0 {
 		cmdArgs = append(cmdArgs, "--max-tokens", fmt.Sprintf("%d", task.MaxTokens))

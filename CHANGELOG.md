@@ -8,6 +8,14 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- `rush sessions cost --by day` and `--by session` use the time of the whole session tree; the queue keeps small `--max-cost` limits exactly; `rush sessions gc` and `--since` refuse an age that is out of range.
+
+- MCP tools: large integers in the arguments reach the server exactly; a schema keeps the conditions that stand next to a `$ref`, and a property whose reference is not expanded keeps its type instead of becoming an object.
+
+- `rush cli-refresh` also refreshes `/wrush` and `/wcrush`, keeps the installed `/rush` when an update fails, goes on with the other tools and exits with 1. The installers no longer overwrite or delete a document of yours that only quotes the marker of rush.
+
+- `rush run`: no paid start after an expired `--slot-wait`; a stop also replaces the old `--out` file; `--until-review-pass` reports why it ended before the next attempt, and with `--continue` respects an exhausted `--max-cost` at once.
+
 - `rush lock run`: a busy command is no longer stopped as stuck where its progress cannot be measured (for example a small Linux container without `ps`); after a cancel the next waiter starts only when the whole command has stopped; on Windows `--on-stuck=release` really leaves the command running after rush exits.
 
 - REST API: `rush api permissions list` works again and filters by session and run; paused runs no longer fill the run registry until new runs are refused; the OpenAPI document describes the model and permission lists as arrays and names the 503 answers.

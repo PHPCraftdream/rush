@@ -329,6 +329,121 @@ func TestRunCmdRunELateStopRefusesBeforeProviderRequest(t *testing.T) {
 	require.Zero(t, sent, "a stop set after the early check must prevent every provider request")
 }
 
+// Breaking edit: call refuseNewWork instead of refuseEarlyNewWork in CheckNewWork.
+func TestRunCmdEarlyStopWritesOutBeforeSetup(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		previous bool
+	}{
+		{name: "archives prior output", previous: true},
+		{name: "creates missing output"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newSlotFixture(t, nil)
+			t.Setenv("RUSH_MAX_RUNS", "1")
+			end := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+			require.NoError(t, stopctl.Write(fx.dataDir, stopctl.Stop{
+				End: end, Reason: "early maintenance", CreatedAt: time.Now().UTC().Truncate(time.Second), Scope: "local",
+			}))
+
+			out := filepath.Join(t.TempDir(), "result.json")
+			previous := []byte(`{"exit_reason":"old result"}`)
+			if tc.previous {
+				require.NoError(t, os.WriteFile(out, previous, 0o600))
+			}
+			stdout, runErr := fx.runSlotOnce(t, []string{"--out", out}, nil, "must not run")
+
+			var refusal StopError
+			require.ErrorAs(t, runErr, &refusal)
+			require.Equal(t, 75, refusal.ExitCode())
+			require.True(t, refusal.JSON)
+			require.Equal(t, 1, strings.Count(stdout, "\n"))
+			var envelope struct {
+				ExitReason string `json:"exit_reason"`
+				Error      string `json:"error"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(stdout), &envelope))
+			require.Equal(t, "stopped", envelope.ExitReason)
+			require.Contains(t, envelope.Error, "early maintenance")
+
+			saved, err := os.ReadFile(out)
+			require.NoError(t, err)
+			require.Equal(t, stdout, string(saved), "custom Cobra stdout and --out must match exactly")
+			entries, err := os.ReadDir(filepath.Dir(out))
+			require.NoError(t, err)
+			archives := 0
+			for _, entry := range entries {
+				if entry.Name() != filepath.Base(out) && strings.HasPrefix(entry.Name(), "result.") && strings.HasSuffix(entry.Name(), ".json") {
+					archives++
+					archived, readErr := os.ReadFile(filepath.Join(filepath.Dir(out), entry.Name()))
+					require.NoError(t, readErr)
+					require.Equal(t, previous, archived)
+				}
+			}
+			if tc.previous {
+				require.Equal(t, 1, archives)
+			} else {
+				require.Zero(t, archives)
+			}
+			require.Zero(t, fx.requests(), "early stop must not reach a provider")
+			_, err = os.Stat(fx.gateDir)
+			require.ErrorIs(t, err, os.ErrNotExist, "early stop must not acquire or create the run-slot gate")
+			_, err = os.Stat(filepath.Join(fx.workspace, "worktrees"))
+			require.ErrorIs(t, err, os.ErrNotExist)
+		})
+	}
+
+	// Breaking edit: archive before the file is opened for writing in WriteEarlyStop.
+	t.Run("read-only output leaves no archive", func(t *testing.T) {
+		fx := newSlotFixture(t, nil)
+		require.NoError(t, stopctl.Write(fx.dataDir, stopctl.Stop{
+			End: time.Now().Add(time.Hour).UTC().Truncate(time.Second), Reason: "early maintenance",
+			CreatedAt: time.Now().UTC().Truncate(time.Second), Scope: "local",
+		}))
+		out := filepath.Join(t.TempDir(), "result.json")
+		require.NoError(t, os.WriteFile(out, []byte("old"), 0o400))
+		t.Cleanup(func() { _ = os.Chmod(out, 0o600) })
+		if f, err := os.OpenFile(out, os.O_WRONLY, 0); err == nil {
+			_ = f.Close()
+			t.Skip("this user can write a read-only file")
+		}
+		stdout, runErr := fx.runSlotOnce(t, []string{"--out", out}, nil, "must not run")
+		require.Error(t, runErr)
+		require.Empty(t, stdout)
+		entries, err := os.ReadDir(filepath.Dir(out))
+		require.NoError(t, err)
+		require.Len(t, entries, 1)
+	})
+
+	t.Run("invalid path leaves output unchanged", func(t *testing.T) {
+		fx := newSlotFixture(t, nil)
+		t.Setenv("RUSH_MAX_RUNS", "1")
+		end := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+		require.NoError(t, stopctl.Write(fx.dataDir, stopctl.Stop{
+			End: end, Reason: "early maintenance", CreatedAt: time.Now().UTC().Truncate(time.Second), Scope: "local",
+		}))
+		outDir := t.TempDir()
+		const sentinel = "existing.json"
+		previous := []byte(`{"exit_reason":"old result"}`)
+		require.NoError(t, os.WriteFile(filepath.Join(outDir, sentinel), previous, 0o600))
+		stdout, runErr := fx.runSlotOnce(t, []string{"--out", outDir}, nil, "must not run")
+		require.Error(t, runErr)
+		require.Empty(t, stdout)
+		saved, err := os.ReadFile(filepath.Join(outDir, sentinel))
+		require.NoError(t, err)
+		require.Equal(t, previous, saved)
+		entries, err := os.ReadDir(outDir)
+		require.NoError(t, err)
+		require.Len(t, entries, 1)
+		require.Equal(t, sentinel, entries[0].Name())
+		require.Zero(t, fx.requests(), "early stop must not reach a provider")
+		_, err = os.Stat(fx.gateDir)
+		require.ErrorIs(t, err, os.ErrNotExist, "early stop must not acquire or create the run-slot gate")
+		_, err = os.Stat(filepath.Join(fx.workspace, "worktrees"))
+		require.ErrorIs(t, err, os.ErrNotExist)
+	})
+}
+
 func TestRunCmdRunELateStopDuringProviderStream(t *testing.T) {
 	// The provider yields a partial text response, then holds the stream open
 	// until RunE's stop watcher cancels the request.

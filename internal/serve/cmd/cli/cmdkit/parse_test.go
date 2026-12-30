@@ -84,3 +84,17 @@ func TestParsePlainInt_RequiresTheWholeString(t *testing.T) {
 			"%q is not a bare integer; accepting it makes --since off by orders of magnitude", in)
 	}
 }
+
+// Breaking edit: return the product in wholeDays without the bounds check.
+func TestParseSinceDuration_RefusesOverflow(t *testing.T) {
+	for _, in := range []string{"106752d", "106752", "213504d", "213504", "-213503d", "-213503"} {
+		if got, err := ParseSinceDuration(in); err == nil {
+			t.Errorf("ParseSinceDuration(%q) = %v, want an error", in, got)
+		}
+	}
+	for _, in := range []string{"106751d", "106751"} {
+		if got, err := ParseSinceDuration(in); err != nil || got != 106751*24*time.Hour {
+			t.Errorf("ParseSinceDuration(%q) = %v, %v", in, got, err)
+		}
+	}
+}
