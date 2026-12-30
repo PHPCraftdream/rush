@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -166,6 +167,46 @@ func ResolveOutFiles(cmd *cobra.Command) (*OutFiles, error) {
 		return nil, fmt.Errorf("--out and --err must not name the same file (%s): both streams would interleave into the same file and the synthesized empty-stdout envelope could not leave stderr intact", o.outPath)
 	}
 	return o, nil
+}
+
+// WriteEarlyStop writes a pre-run JSON stop envelope to --out and stdout.
+func (o *OutFiles) WriteEarlyStop(data []byte, stdout io.Writer) error {
+	if o == nil || o.outPath == "" {
+		return fmt.Errorf("--out is not configured")
+	}
+	_, err := os.Stat(o.outPath)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("stat --out %s: %w", o.outPath, err)
+	}
+	existed := err == nil
+	// Opened before the archive: a file that cannot be written leaves no archive.
+	f, err := o.openOutFile(o.outPath, existed)
+	if err != nil {
+		return fmt.Errorf("open --out %s: %w", o.outPath, err)
+	}
+	if existed {
+		if err := o.archivePreviousOut(o.outPath); err != nil {
+			_ = f.Close()
+			return err
+		}
+	}
+	writeErr := f.Truncate(0)
+	if writeErr == nil {
+		writeErr = writeEarlyStopRecord(f, data)
+	}
+	closeErr := f.Close()
+	if writeErr != nil {
+		return fmt.Errorf("write --out %s: %w", o.outPath, writeErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close --out %s: %w", o.outPath, closeErr)
+	}
+	return writeEarlyStopRecord(stdout, data)
+}
+
+func writeEarlyStopRecord(w io.Writer, data []byte) error {
+	_, err := w.Write(append(slices.Clone(data), '\n'))
+	return err
 }
 
 // openOutFile opens one mirror file with O_CREATE|O_WRONLY (no trunc),
