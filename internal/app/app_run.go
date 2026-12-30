@@ -17,6 +17,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
+	"github.com/PHPCraftdream/rush/internal/agent/timeoutsummary"
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
 	"github.com/PHPCraftdream/rush/internal/app/apprun"
 	"github.com/PHPCraftdream/rush/internal/app/apprun/review"
@@ -38,6 +39,7 @@ func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunRes
 	sessionID := req.ContinueSessionID
 	defer func() {
 		result, runErr = classifyRunTimeout(runCtx, result, runErr, sessionID, runRoleName(req.Overrides))
+		timeoutsummary.TurnDone(runCtx, sessionID, runErr == nil)
 	}()
 	mode := req.Mode
 	continueSessionID := req.ContinueSessionID

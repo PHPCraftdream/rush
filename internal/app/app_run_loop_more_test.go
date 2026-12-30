@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/agent/timeoutsummary"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/session"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
@@ -416,4 +417,142 @@ ORDER BY t.ordinal LIMIT 1`, liveSession.Load().(string)).Scan(&id)
 		}
 	}
 	require.True(t, parentNotice, "the parent's selected delegation notice carries the child's actual retried reaction")
+}
+
+// Revert-check: skipping the due timeout-summary step omits its request from the next provider prompt.
+func TestRunNonInteractive_TimeoutSummaryAfterSynchronousToolCall(t *testing.T) {
+	trigger := time.Unix(1_800_000_000, 0)
+	var clockNanos atomic.Int64
+	clockNanos.Store(trigger.Add(-time.Second).UnixNano())
+	var summaryRequests atomic.Int32
+	h := newLoopHarness(t, func(_ *loopHarness, w http.ResponseWriter, body []byte, _ bool, n int) {
+		if n == 1 {
+			clockNanos.Store(trigger.Add(time.Second).UnixNano())
+			admissionWriteSSE(w, []string{
+				admissionSSEToolCall("todo", "call-todos", "todos", `{"todos":[{"content":"finish task","status":"completed","active_form":"Finishing task"}]}`),
+				admissionSSEStop("todo", "tool_calls"),
+			})
+			return
+		}
+		if n == 2 {
+			summaryRequests.Store(int32(strings.Count(string(body), "TIMEOUT SUMMARY REQUEST:")))
+			loopText(w, "summary", "completed before deadline", 11, 3)
+			return
+		}
+		http.Error(w, "unexpected provider request", http.StatusBadRequest)
+	})
+	ctx := timeoutsummary.WithTrigger(loopCtx(t), trigger)
+	ctx = timeoutsummary.WithClock(ctx, func() time.Time { return time.Unix(0, clockNanos.Load()) })
+
+	var out syncBuffer
+	res, err := h.app.RunNonInteractiveWithResult(ctx, &out, "finish the task", RunOverrides{Origin: message.OriginCLI}, true, RunModeJSON, h.sessionID, false)
+
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.Equal(t, "end_turn", res.ExitReason)
+	require.Equal(t, "completed before deadline", res.FinalText)
+	require.EqualValues(t, 1, summaryRequests.Load(), "the due summary request appears exactly once in the next provider prompt")
+	require.EqualValues(t, 2, h.requests.Load())
+	require.NoError(t, ctx.Err())
+}
+
+// Revert-check: accepting an interrupted second request as a completed answer suppresses the plain timeout fallback.
+func TestRunNonInteractive_TimeoutSummaryFallbackWhenSecondRequestHangs(t *testing.T) {
+	trigger := time.Unix(1_800_000_000, 0)
+	var clockNanos atomic.Int64
+	clockNanos.Store(trigger.Add(-time.Second).UnixNano())
+	secondRequest := make(chan []byte, 1)
+	var h *loopHarness
+	h = newLoopHarness(t, func(_ *loopHarness, w http.ResponseWriter, body []byte, _ bool, n int) {
+		if n == 1 {
+			clockNanos.Store(trigger.Add(time.Second).UnixNano())
+			admissionWriteSSE(w, []string{
+				admissionSSEToolCall("todo", "call-todos", "todos", `{"todos":[{"content":"finish task","status":"completed","active_form":"Finishing task"}]}`),
+				admissionSSEStop("todo", "tool_calls"),
+			})
+			return
+		}
+		if n == 2 {
+			secondRequest <- append([]byte(nil), body...)
+			<-h.lastRequestContext().Done()
+			return
+		}
+		h.t.Errorf("unexpected provider request %d", n)
+		http.Error(w, "unexpected provider request", http.StatusBadRequest)
+	})
+	cause := &agent.RunTimeoutCause{Duration: time.Minute, Source: "--timeout"}
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	ctx = timeoutsummary.WithTrigger(ctx, trigger)
+	ctx = timeoutsummary.WithClock(ctx, func() time.Time { return time.Unix(0, clockNanos.Load()) })
+
+	type runResult struct {
+		result *RunResult
+		output string
+		err    error
+	}
+	runDone := make(chan runResult, 1)
+	go func() {
+		result, output, err := h.run(ctx, RunOverrides{})
+		runDone <- runResult{result: result, output: output, err: err}
+	}()
+
+	var body []byte
+	select {
+	case body = <-secondRequest:
+	case <-t.Context().Done():
+		t.Fatal("second provider request did not start")
+	}
+	require.Contains(t, string(body), "TIMEOUT SUMMARY REQUEST:")
+	cancel(cause)
+
+	var got runResult
+	select {
+	case got = <-runDone:
+	case <-t.Context().Done():
+		t.Fatal("run did not return after its owned timeout")
+	}
+	var timeoutErr *RunTimeoutError
+	require.ErrorAs(t, got.err, &timeoutErr)
+	require.Same(t, cause, timeoutErr.Cause)
+	require.NotNil(t, got.result)
+	require.Equal(t, "timeout", got.result.ExitReason)
+	require.Contains(t, got.output, `"exit_reason":"timeout"`)
+	require.Equal(t, "The run reached its time limit and there is no final summary.", got.result.FinalText)
+}
+
+// Revert-check: skipping the max-cost precheck lets the due timeout summary consume its trigger instead of exiting before another request.
+func TestRunNonInteractive_MaxCostPreventsTimeoutSummary(t *testing.T) {
+	trigger := time.Unix(1_800_000_000, 0)
+	var clockNanos atomic.Int64
+	clockNanos.Store(trigger.Add(-time.Second).UnixNano())
+	h, release := newDelegatingCostHarness(t)
+	ctx := timeoutsummary.WithClock(timeoutsummary.WithTrigger(loopCtx(t), trigger), func() time.Time {
+		return time.Unix(0, clockNanos.Load())
+	})
+	events := h.app.Sessions.Subscribe(ctx)
+	h.afterFirstTurn(func() {
+		release()
+		for { // the request may become due only after the child has paid
+			children, err := h.app.Sessions.ListSubSessions(ctx, h.sessionID)
+			if err != nil || len(children) == 1 && children[0].OwnCost >= r4ChildCost {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-events:
+			}
+		}
+		clockNanos.Store(trigger.Add(time.Second).UnixNano())
+	})
+
+	res, _, err := h.run(ctx, RunOverrides{MaxCost: 0.5})
+
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "exceeds max")
+	require.NotNil(t, res)
+	require.Equal(t, "error", res.ExitReason)
+	require.GreaterOrEqual(t, res.Usage.DeltaCostUSD, r4ChildCost)
+	require.False(t, timeoutsummary.Asked(ctx), "the crossed cap ends the run before the request")
 }

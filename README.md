@@ -386,6 +386,18 @@ For a non-terminal pipe that remains open without producing any bytes for 3 seco
   Ctrl-C, caller cancellation and parent deadlines still report `canceled`. An
   inner provider/reviewer deadline while the run context is live is not a run
   timeout.
+- **`--timeout-summary-lead <duration>`** (default `5m`) — asks the root run
+  for one final summary before the total timeout. The requested lead is capped
+  at 10% of the effective timeout, so a 1-minute run gets a 6-second lead;
+  positive leads under one minute are valid, while totals under one minute
+  disable the request. `0` disables it. `RUSH_RUN_TIMEOUT_SUMMARY_LEAD` can
+  set the lead when the flag is not explicitly supplied; otherwise
+  `options.run_timeout_summary_lead_seconds` supplies the config value before
+  the built-in default. Flag > environment > config > default precedence
+  preserves an explicit config `0` as off. The summary request is one-shot
+  and shared across automatic review retries. When the root does not answer it
+  in time, `final_text` keeps an earlier answer, if any, and adds that there is
+  no summary and what the unfinished sub-agents said last; the timeout reason and exit code do not change.
 - **`--worktree <slug>`** (+ `--base`/`--branch`/`--fetch`) — run inside an
   isolated git worktree under `<main>/worktrees/<slug>` instead of the
   current checkout. Creation is idempotent (an existing matching

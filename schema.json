@@ -677,6 +677,14 @@
             900
           ]
         },
+        "run_timeout_summary_lead_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Seconds before the total rush run timeout to request one final root-session summary. Omit for the 300-second default; 0 disables. Positive values under 60 are valid and the effective lead is capped at 10% of the total timeout.",
+          "examples": [
+            60
+          ]
+        },
         "stream_tool_timeout_seconds": {
           "type": "integer",
           "description": "Max seconds a single tool may run while the stream watchdog is paused before it force-cancels the turn (never-freeze backstop). Omit to use the built-in default (2700s = 45m). Raise for very long synchronous tools.",

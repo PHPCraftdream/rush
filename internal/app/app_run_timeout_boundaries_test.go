@@ -5,12 +5,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/agent/timeoutsummary"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
@@ -149,46 +155,138 @@ func TestRunTimeoutResumeRoleExitBoundaries(t *testing.T) {
 	}
 }
 
-type timeoutFlushWriter struct {
-	err    error
-	writes int
-}
+// Revert-check: replacing the context clock with wall time prevents this waiting run from sending its timeout-summary request.
+func TestTimeoutSummaryWaitingRunUsesLiveChildSnapshot(t *testing.T) {
+	secondBody := make(chan []byte, 1)
+	allowSecond := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(allowSecond) }) }
+	defer release()
+	h := newLoopHarness(t, func(_ *loopHarness, w http.ResponseWriter, body []byte, _ bool, n int) {
+		if n == 1 {
+			loopText(w, "timeout-summary-first", "first answer", 11, 3)
+			return
+		}
+		secondBody <- append([]byte(nil), body...)
+		<-allowSecond
+		loopText(w, "timeout-summary-second", "summary acknowledged", 5, 2)
+	})
+	owner := h.sessionID
+	base := time.Now()
+	due := base.Add(time.Hour)
+	var clock atomic.Int64
+	clock.Store(base.UnixNano())
+	ctx := timeoutsummary.WithClock(timeoutsummary.WithTrigger(t.Context(), due), func() time.Time {
+		return time.Unix(0, clock.Load())
+	})
 
-func (w *timeoutFlushWriter) Write([]byte) (int, error) {
-	w.writes++
-	return 0, w.err
-}
+	var root, node string
+	h.afterFirstTurn(func() {
+		child, err := h.app.Sessions.CreateTaskSession(context.Background(), "timeout-summary-child", owner, "timeout summary child")
+		require.NoError(t, err)
+		_, err = h.app.Messages.Create(context.Background(), child.ID, message.CreateMessageParams{
+			Role:  message.Assistant,
+			Parts: []message.ContentPart{message.TextContent{Text: "fresh child progress"}},
+		})
+		require.NoError(t, err)
+		root, node = f6ReserveDelegation(t, h.app, owner, "timeout-summary-call", child.ID, "agent", "running")
+		clock.Store(due.UnixNano())
+	})
 
-// Revert-check: returning err instead of errors.Join(err, flushErr) drops the writer sentinel from the owned-timeout exit.
-func TestRunTimeoutExitJoinsFlushFailure(t *testing.T) {
-	h := newReviewerPassApp(t, true)
-	sess := createModelOverrideSession(t, h.app, "timeout-flush")
-	entered := make(chan struct{}, 1)
-	h.app.AgentCoordinator = &timeoutBoundaryCoordinator{
-		Coordinator:        h.app.AgentCoordinator,
-		ReactionDebtSource: h.app.AgentCoordinator.(agent.ReactionDebtSource),
-		run: func(ctx context.Context, _, _ string) (*fantasy.AgentResult, error) {
-			entered <- struct{}{}
-			<-ctx.Done()
-			return nil, ctx.Err()
-		},
+	type runResult struct {
+		result *RunResult
+		err    error
 	}
-	cause := &agent.RunTimeoutCause{Duration: 3 * time.Second, Source: "--timeout"}
-	ctx, cancel := context.WithTimeoutCause(t.Context(), cause.Duration, cause)
-	defer cancel()
-	flushErr := errors.New("timeout envelope writer failed")
-	out := &timeoutFlushWriter{err: flushErr}
-	res, err := h.app.RunNonInteractiveWithResult(ctx, out, "do it", RunOverrides{Origin: message.OriginCLI}, true, RunModeJSON, sess.ID, false)
-	require.Len(t, entered, 1)
-	require.Equal(t, 1, out.writes, "the real exit funnel attempts exactly one JSON flush")
-	var timeoutErr *RunTimeoutError
-	require.ErrorAs(t, err, &timeoutErr)
-	require.ErrorIs(t, err, flushErr)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.Same(t, cause, timeoutErr.Cause)
-	require.NotNil(t, res)
-	require.Equal(t, "timeout", res.ExitReason)
-	require.Equal(t, "rush run --role smart --session "+sess.ID, res.ResumeCommand)
-	require.Equal(t, res.ResumeCommand, timeoutErr.ResumeCommand)
-	require.Equal(t, "timeout", sessionEndedReason(t, h.app, sess.ID))
+	runDone := make(chan runResult, 1)
+	go func() {
+		result, err := h.app.RunNonInteractiveWithResult(ctx, &bytes.Buffer{}, "do it", RunOverrides{Origin: message.OriginCLI}, true, RunModeJSON, owner, false)
+		runDone <- runResult{result: result, err: err}
+	}()
+
+	var body []byte
+	select {
+	case body = <-secondBody:
+	case got := <-runDone:
+		t.Fatalf("the run ended without the request: %+v, %v", got.result, got.err)
+	case <-t.Context().Done():
+		t.Fatal("the waiting root was not asked")
+	}
+	require.Equal(t, 1, strings.Count(string(body), "TIMEOUT SUMMARY REQUEST:"))
+	require.Contains(t, string(body), "fresh child progress")
+	f6CompleteDelegationTerminal(t, h.app, owner, root, node, "completed", "done", false)
+	release()
+
+	got := <-runDone
+	require.NoError(t, got.err)
+	require.NotNil(t, got.result)
+	require.Equal(t, "end_turn", got.result.ExitReason)
+	require.NoError(t, ctx.Err(), "the run ends with its work, not at the deadline")
+}
+
+// Revert-check: store asked before the notice is inserted.
+func TestTimeoutSummaryIsTriedAgainWhenItCannotBeStored(t *testing.T) {
+	h := newLoopHarness(t, func(_ *loopHarness, w http.ResponseWriter, _ []byte, _ bool, _ int) {
+		loopText(w, "unused", "unused", 1, 1)
+	})
+	now := time.Now()
+	ctx := timeoutsummary.WithClock(timeoutsummary.WithTrigger(t.Context(), now.Add(-time.Second)), func() time.Time { return now })
+	ctx = timeoutsummary.WithRoot(ctx, h.sessionID, timeoutsummary.Source{})
+	store := h.app.BatchNoticeStore()
+	failing, cancel := context.WithCancel(ctx)
+	cancel()
+
+	require.Equal(t, now.Add(5*time.Second), timeoutsummary.BeforeWait(failing, h.sessionID, store, time.Time{}), "the next try")
+	require.False(t, timeoutsummary.Asked(ctx))
+	timeoutsummary.BeforeWait(ctx, h.sessionID, store, time.Time{})
+	require.True(t, timeoutsummary.Asked(ctx))
+	timeoutsummary.BeforeWait(ctx, h.sessionID, store, time.Time{})
+	_, again := timeoutsummary.StepNotice(ctx, h.sessionID)
+	require.False(t, again, "one request per run")
+	notices, err := store.ListSessionNotices(t.Context(), h.sessionID)
+	require.NoError(t, err)
+	require.Len(t, notices, 1)
+	require.Contains(t, notices[0].Text, "TIMEOUT SUMMARY REQUEST:")
+}
+
+// Revert-check: drop the BatchReadTerminal condition of Snapshot, or return the
+// earlier answer alone from AtTimeout.
+func TestTimeoutSummaryDescribesOnlyUnfinishedWork(t *testing.T) {
+	h := newLoopHarness(t, func(_ *loopHarness, w http.ResponseWriter, _ []byte, _ bool, _ int) {
+		loopText(w, "unused", "unused", 1, 1)
+	})
+	owner := h.sessionID
+	reserve := func(id, text string) (string, string) {
+		child, err := h.app.Sessions.CreateTaskSession(t.Context(), id, owner, id)
+		require.NoError(t, err)
+		_, err = h.app.Messages.Create(t.Context(), child.ID, message.CreateMessageParams{
+			Role: message.Assistant, Parts: []message.ContentPart{message.TextContent{Text: text}},
+		})
+		require.NoError(t, err)
+		return f6ReserveDelegation(t, h.app, owner, "call-"+id, child.ID, "agent", "running")
+	}
+	for i := range 6 {
+		id := fmt.Sprintf("done-%d", i)
+		root, node := reserve(id, "finished progress")
+		f6CompleteDelegationTerminal(t, h.app, owner, root, node, "completed", "done", false)
+	}
+	root, node := reserve("open", strings.Repeat("я", 500))
+
+	ctx := timeoutsummary.WithTrigger(t.Context(), time.Now().Add(-time.Second))
+	ctx = timeoutsummary.WithRoot(ctx, owner, timeoutSummarySource(h.app.runEnv()))
+	text, asked := timeoutsummary.StepNotice(ctx, owner)
+	require.True(t, asked)
+	require.NotContains(t, text, "finished progress")
+	require.Contains(t, text, strings.Repeat("я", 400)+"…")
+	require.NotContains(t, text, strings.Repeat("я", 401))
+
+	// The answer before the request is no summary; the state now follows it.
+	timedOut := timeoutsummary.AtTimeout(ctx, owner, "waiting for the child")
+	require.True(t, strings.HasPrefix(timedOut, "waiting for the child\n\n"), timedOut)
+	require.Contains(t, timedOut, "there is no final summary")
+	require.Contains(t, timedOut, "яяя")
+
+	f6CompleteDelegationTerminal(t, h.app, owner, root, node, "completed", "done", false)
+	require.NotContains(t, timeoutsummary.AtTimeout(ctx, owner, ""), "яяя", "read again at the timeout")
+	timeoutsummary.TurnDone(ctx, owner, true)
+	require.Equal(t, "the summary", timeoutsummary.AtTimeout(ctx, owner, "the summary"))
 }

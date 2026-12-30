@@ -9,6 +9,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/tools/mcp"
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/session"
 	runq "github.com/PHPCraftdream/rush/internal/session/run/sessionrun"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	sessionfacts "github.com/PHPCraftdream/rush/internal/session/state/sessionfacts"
@@ -66,6 +67,7 @@ type RunEnv struct {
 	BatchCutoverWriter func() *sql.DB
 	BatchCutoverReader func(writer *sql.DB) *sql.DB
 	BatchFinishedWork  func(ctx context.Context, sessionID string) ([]appbatch.QuotaWorkRow, bool, error)
+	NoticeStore        func() *session.SessionNoticeStore
 }
 
 // The session activity reader (plan R-ACT): collects the ActivityFacts the
