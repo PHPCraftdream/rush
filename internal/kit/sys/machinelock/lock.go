@@ -316,7 +316,13 @@ func RunWithOptions(ctx context.Context, name string, record Record, options Opt
 	if err != nil {
 		return 1, err
 	}
+	clearOwner := false // set once the supervision ends while the command may live on
 	defer h.Release()
+	defer func() {
+		if clearOwner {
+			_ = updateRecord(h, func(r *Record) { r.OwnerPID, r.OwnerStartKey = 0, "" })
+		}
+	}()
 	if options.AfterAcquire != nil {
 		if err := options.AfterAcquire(); err != nil {
 			return 1, err
@@ -334,11 +340,12 @@ func RunWithOptions(ctx context.Context, name string, record Record, options Opt
 		return 1, err
 	}
 	defer proctrack.TrackCommandGroup(cmd.Process.Pid)()
-	_ = updateRecord(h, func(r *Record) { recordChildPID(r, cmd.Process.Pid) })
+	_ = h.Retarget(cmd.Process.Pid)
 	started := time.Now()
 	result := make(chan error, 1)
 	go func() { result <- cmd.Wait() }()
-	idle := newProgressTracker(started, firstProgressSample(cmd.Process.Pid), options.Idle)
+	initialProgress, sampleAvailable := processProgressSample(cmd.Process.Pid)
+	idle := newProgressIdleTracker(started, initialProgress, sampleAvailable, options.Idle)
 	warned := time.Time{}
 	diagnosed := false
 	var timeoutAt time.Time
@@ -351,11 +358,18 @@ func RunWithOptions(ctx context.Context, name string, record Record, options Opt
 			return commandExit(err)
 		default:
 		}
-		progress := currentProgressSample(cmd.Process.Pid, &idle)
-		stuck := idle.expired(time.Now(), progress) || (!timeoutAt.IsZero() && time.Now().After(timeoutAt))
+		progress, available := processProgressSample(cmd.Process.Pid)
+		now := time.Now()
+		rootAlive := false
+		if !available {
+			rootAlive = progressRootAlive(cmd.Process.Pid)
+		}
+		idleExpired := idle.expired(now, progress, available, rootAlive)
+		stuck := idleExpired || progressTimedOut(now, timeoutAt)
 		if stuck {
 			if !diagnosed {
 				diagnosed = true
+				clearOwner = true
 				snapshot := diagnosticSnapshot(cmd.Process.Pid, record, started)
 				_ = updateRecord(h, func(r *Record) { r.Stuck, r.Snapshot = true, snapshot })
 				fmt.Fprintf(stderr, "Lock holder appears stuck; process evidence follows (exit evidence is lost once anything is killed):\n%s\nUse `rush lock list`; opt in with --on-stuck=release or --on-stuck=stop. You may terminate PID %d yourself.\n", snapshot, cmd.Process.Pid)
@@ -368,7 +382,15 @@ func RunWithOptions(ctx context.Context, name string, record Record, options Opt
 					}
 				}
 				if options.OnStuck == StuckRelease {
-					_ = quarantineRecord(h)
+					// The quarantined copy must not name this process: the command outlives it.
+					_ = updateRecord(h, func(r *Record) { r.OwnerPID, r.OwnerStartKey = 0, "" })
+					// The job lets the tree go only once the queue really moves on.
+					if err := quarantineRecord(h); err != nil {
+						return 1, err
+					}
+					if err := releaseProcessJob(stderr); err != nil {
+						return 1, err
+					}
 					return 0, nil
 				}
 			}
@@ -389,6 +411,7 @@ func RunWithOptions(ctx context.Context, name string, record Record, options Opt
 		case err := <-result:
 			return commandExit(err)
 		case <-ctx.Done():
+			clearOwner = true
 			stopCancelled(h, cmd, result, options.Grace)
 			return 1, ctx.Err()
 		case <-time.After(pollInterval):
@@ -532,24 +555,61 @@ func readJSON(path string, v any) error {
 // processProgress reports CPU/I/O activity where supported; unsupported systems return a stable value.
 func processProgress(pid int) uint64 { return processCounters(pid) }
 
-// firstProgressSample returns the initial sample, or a zero sample when the
-// tree cannot be sampled (the tracker then treats the tree as stable).
-func firstProgressSample(pid int) progressSample {
-	sample, ok := processProgressSample(pid)
-	if !ok {
-		return progressSample{}
-	}
-	return sample
+func progressTimedOut(now, timeoutAt time.Time) bool {
+	return !timeoutAt.IsZero() && now.After(timeoutAt)
 }
 
-// currentProgressSample returns the latest sample; a failed sample keeps the
-// previous one so a vanished tree counts as stable, never as progress.
-func currentProgressSample(pid int, tracker *progressTracker) progressSample {
-	sample, ok := processProgressSample(pid)
-	if !ok {
-		return tracker.last
+func progressRootAliveForProbe(alive, known bool) bool {
+	return alive || !known
+}
+
+func progressRootAlive(pid int) bool {
+	alive, _, known := procinfo.Probe(pid)
+	return progressRootAliveForProbe(alive, known)
+}
+
+// progressIdleTracker is progressTracker that knows about failed samples: they
+// never count as idle while the root lives, and a vanished tree gets one window.
+type progressIdleTracker struct {
+	tracker         progressTracker
+	sampleAvailable bool
+	goneSince       time.Time
+}
+
+func newProgressIdleTracker(started time.Time, initial progressSample, available bool, window time.Duration) progressIdleTracker {
+	return progressIdleTracker{
+		tracker:         newProgressTracker(started, initial, window),
+		sampleAvailable: available,
 	}
-	return sample
+}
+
+func (tracker *progressIdleTracker) expired(now time.Time, sample progressSample, available, rootAlive bool) bool {
+	if available {
+		if !tracker.sampleAvailable {
+			tracker.tracker = newProgressTracker(now, sample, tracker.tracker.window)
+		}
+		tracker.sampleAvailable = true
+		tracker.goneSince = time.Time{}
+		return tracker.tracker.expired(now, sample)
+	}
+
+	if rootAlive {
+		tracker.sampleAvailable = false
+		tracker.tracker.since = now
+		tracker.goneSince = time.Time{}
+		return false
+	}
+
+	if tracker.sampleAvailable {
+		tracker.sampleAvailable = false
+		tracker.goneSince = now
+		return tracker.tracker.expired(now, tracker.tracker.last)
+	}
+	if tracker.goneSince.IsZero() {
+		tracker.tracker.since = now
+		tracker.goneSince = now
+	}
+	return tracker.tracker.expired(now, tracker.tracker.last)
 }
 
 func diagnosticSnapshot(pid int, record Record, started time.Time) string {

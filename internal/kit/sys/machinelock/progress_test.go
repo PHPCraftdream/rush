@@ -55,6 +55,65 @@ func TestProgressTrackerTable(t *testing.T) {
 	}
 }
 
+// Breaks if confirmed-gone handling stops setting `tracker.goneSince = now`.
+func TestProgressIdleUnavailableSamples(t *testing.T) {
+	started := time.Date(2026, time.December, 30, 0, 0, 0, 0, time.UTC)
+	tracker := newProgressIdleTracker(started, progressSample{}, false, 10*time.Second)
+
+	if tracker.expired(started.Add(time.Hour), progressSample{}, false, true) {
+		t.Fatal("an unavailable sample for a live tree must not count toward idle")
+	}
+	if tracker.expired(started.Add(2*time.Hour), progressSample{}, false, false) {
+		t.Fatal("the gone-tree window starts when the tree is first confirmed gone")
+	}
+	if !tracker.expired(started.Add(2*time.Hour+10*time.Second), progressSample{}, false, false) {
+		t.Fatal("a confirmed-gone tree must expire at the idle boundary")
+	}
+}
+
+// Breaks if unavailable-to-available recovery stops calling `newProgressTracker(now, sample, tracker.tracker.window)`.
+func TestProgressIdleResumesAfterUnavailableSample(t *testing.T) {
+	started := time.Date(2026, time.December, 30, 0, 0, 0, 0, time.UTC)
+	sample := progressSample{childKey: "42"} // equal samples: only the recovery may move the window
+	tracker := newProgressIdleTracker(started, sample, false, 10*time.Second)
+
+	if tracker.expired(started.Add(time.Hour), sample, true, true) {
+		t.Fatal("the first available sample after unavailable observations must start a new window")
+	}
+	if !tracker.expired(started.Add(time.Hour+10*time.Second), sample, true, true) {
+		t.Fatal("confirmed idle after a fresh sample must expire at its boundary")
+	}
+}
+
+// Breaks if `progressTimedOut` changes `now.After(timeoutAt)` to `!now.Before(timeoutAt)`.
+func TestProgressTimeoutBoundary(t *testing.T) {
+	started := time.Date(2026, time.December, 30, 0, 0, 0, 0, time.UTC)
+	deadline := started.Add(time.Second)
+
+	if progressTimedOut(deadline.Add(-time.Nanosecond), deadline) {
+		t.Fatal("an explicit timeout must not fire before its deadline")
+	}
+	if progressTimedOut(deadline, deadline) {
+		t.Fatal("an explicit timeout must not fire before the deadline passes")
+	}
+	if !progressTimedOut(deadline.Add(time.Nanosecond), deadline) {
+		t.Fatal("an explicit timeout must fire after its deadline")
+	}
+	if progressTimedOut(started, time.Time{}) {
+		t.Fatal("a zero timeout must remain disabled")
+	}
+}
+
+// Breaks if `progressRootAliveForProbe` returns only `alive`, treating unknown as gone.
+func TestProgressRootAliveKeepsUnknownProcessesAlive(t *testing.T) {
+	if !progressRootAliveForProbe(false, false) {
+		t.Fatal("unknown process state must remain conservatively alive")
+	}
+	if progressRootAliveForProbe(false, true) {
+		t.Fatal("known-dead process must be considered gone")
+	}
+}
+
 func TestTreeChildKeyTable(t *testing.T) {
 	t.Parallel()
 	cases := []struct {

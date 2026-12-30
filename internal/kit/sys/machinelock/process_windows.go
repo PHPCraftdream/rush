@@ -5,6 +5,7 @@ package machinelock
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"strconv"
 	"sync"
@@ -71,6 +72,19 @@ func processAlive(pid int) bool {
 }
 
 func configureProcess(cmd *exec.Cmd) {}
+
+func releaseProcessJob(stderr *os.File) error {
+	externalJob, externalJobKnown, err := platform.ClearKillOnJobClose()
+	if err != nil {
+		return err
+	}
+	if !externalJobKnown {
+		fmt.Fprintln(stderr, "Warning: could not determine whether rush is in an external Windows job; that job may still terminate the released process tree.")
+	} else if externalJob {
+		fmt.Fprintln(stderr, "Warning: rush was already in an external Windows job; that job may still terminate the released process tree.")
+	}
+	return nil
+}
 
 func rootCounterValue(pid int) uint64 {
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))

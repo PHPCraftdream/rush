@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/stretchr/testify/require"
 )
 
@@ -407,4 +410,152 @@ func TestLegacyRecordWithoutStartKey(t *testing.T) {
 	}
 	require.True(t, found, "a legacy live holder is listed")
 	require.True(t, legacyWaiterListed, "a legacy live waiter is listed")
+}
+
+// Breaking mutation: replace h.Retarget with recordChildPID.
+func TestRunWithOptionsRetargetKeepsDescendantLockOnCancellation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix process-group regression")
+	}
+	isolateLockEnv(t)
+	shortenPoll(t)
+	name := "startkey-descendant-" + uniqueSuffix(t)
+	dir := t.TempDir()
+	readyPath := filepath.Join(dir, "ready")
+	pidsPath := filepath.Join(dir, "pids")
+	gatePath := filepath.Join(dir, "gate")
+	orderPath := filepath.Join(dir, "order")
+	script := `trap 'exit 0' TERM
+mkfifo "$1/gate"
+sh -c 'trap "" TERM
+: > "$1/ready"
+IFS= read -r ignored < "$1/gate"
+printf "late\n" >> "$1/order"' sh "$1" &
+child=$!
+printf "%s %s\n" "$$" "$child" > "$1/pids"
+wait "$child"`
+
+	ctx, cancel := context.WithCancel(context.Background())
+	firstDone := make(chan struct{})
+	var firstCode int
+	var firstErr error
+	go func() {
+		firstCode, firstErr = RunWithOptions(ctx, name, Record{Command: "gated descendant"}, Options{
+			Wait: time.Second, Grace: 5 * time.Second,
+		}, []string{"sh", "-c", script, "sh", dir}, os.Stdout, os.Stderr)
+		close(firstDone)
+	}()
+	var leaderPID, descendantPID int
+	var secondDone chan struct{}
+	t.Cleanup(func() {
+		cancel()
+		timer := time.NewTimer(7 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-firstDone:
+		case <-timer.C:
+			if leaderPID > 0 {
+				forceStopPID(leaderPID)
+			}
+			<-firstDone
+		}
+		if secondDone != nil {
+			select {
+			case <-secondDone:
+			case <-time.After(7 * time.Second):
+			}
+		}
+	})
+	waitFor := func(timeout time.Duration, condition func() bool, event string) {
+		t.Helper()
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			if condition() {
+				return
+			}
+			select {
+			case <-ticker.C:
+			case <-timer.C:
+				t.Fatalf("timed out waiting for %s", event)
+			}
+		}
+	}
+	waitFor(5*time.Second, func() bool {
+		if _, err := os.Stat(readyPath); err != nil {
+			return false
+		}
+		raw, err := os.ReadFile(pidsPath)
+		if err != nil {
+			return false
+		}
+		_, err = fmt.Sscanf(string(raw), "%d %d", &leaderPID, &descendantPID)
+		return err == nil && leaderPID > 0 && descendantPID > 0
+	}, "the descendant ready event")
+	require.True(t, processAlive(descendantPID), "the gated descendant must still be alive")
+
+	cancel()
+	waitFor(3*time.Second, func() bool { return !processAlive(leaderPID) }, "the cancelled shell leader to exit")
+
+	secondDone = make(chan struct{})
+	var secondCode int
+	var secondErr error
+	go func() {
+		secondCode, secondErr = RunWithOptions(context.Background(), name, Record{Command: "second contender"}, Options{Wait: 12 * time.Second},
+			[]string{"sh", "-c", `printf "second\n" >> "$1/order"`, "sh", dir}, os.Stdout, os.Stderr)
+		close(secondDone)
+	}()
+	waitFor(2*time.Second, func() bool {
+		select {
+		case <-secondDone:
+			return true
+		default:
+		}
+		entries, listErr := List()
+		if listErr != nil {
+			return false
+		}
+		for _, entry := range entries {
+			if entry.Name == filepath.Base(lockDir(name)) && entry.Holder != nil && entry.Holder.PID == leaderPID && len(entry.Waiters) > 0 {
+				return true
+			}
+		}
+		return false
+	}, "the second contender to queue or finish")
+
+	gateWriter := platform.Command(t.Context(), "sh", "-c", `printf "go\n" > "$1"`, "sh", gatePath)
+	require.NoError(t, gateWriter.Start())
+	gateWriterDone := make(chan error, 1)
+	go func() { gateWriterDone <- gateWriter.Wait() }()
+	select {
+	case err := <-gateWriterDone:
+		require.NoError(t, err)
+	case <-time.After(3 * time.Second):
+		_ = gateWriter.Process.Kill()
+		<-gateWriterDone
+		t.Fatal("descendant did not open its FIFO gate")
+	}
+	waitFor(3*time.Second, func() bool {
+		contents, readErr := os.ReadFile(orderPath)
+		return readErr == nil && strings.HasPrefix(string(contents), "late\n")
+	}, "the descendant's late write")
+	select {
+	case <-firstDone:
+	case <-time.After(7 * time.Second):
+		t.Fatal("first RunWithOptions did not finish after the descendant exited")
+	}
+	select {
+	case <-secondDone:
+	case <-time.After(7 * time.Second):
+		t.Fatal("second RunWithOptions did not finish after the lock became free")
+	}
+	require.Equal(t, 1, firstCode)
+	require.ErrorIs(t, firstErr, context.Canceled)
+	require.NoError(t, secondErr)
+	require.Zero(t, secondCode)
+	contents, err := os.ReadFile(orderPath)
+	require.NoError(t, err)
+	require.Equal(t, "late\nsecond\n", string(contents), "real work must complete in lock order")
 }

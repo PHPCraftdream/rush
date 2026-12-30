@@ -4,7 +4,9 @@ package machinelock
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"testing"
 )
@@ -209,6 +211,40 @@ func TestLockProgressVersusCPUSample(t *testing.T) {
 	}
 	if want := uint64(3 + 4); cpuBefore != want {
 		t.Errorf("cpu sample = %d, want %d (whole seconds)", cpuBefore, want)
+	}
+}
+
+// Breaks if procTreePIDs stops walking parent links until no new descendants are found.
+func TestProcTreeProgressSampleFromProcfs(t *testing.T) {
+	root := t.TempDir()
+	writeFixture(t, root, 1, "1 (parent) S 0 1 1 0 -1 0 0 0 0 0 10 2 0 0 20 0 1 0 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0\n", "read_bytes: 100\nwrite_bytes: 10\n")
+	writeFixture(t, root, 2, "2 (child) S 1 2 2 0 -1 0 0 0 0 0 5 3 0 0 20 0 1 0 2 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0\n", "read_bytes: 200\nwrite_bytes: 20\n")
+	writeFixture(t, root, 3, "3 (grandchild) S 2 3 3 0 -1 0 0 0 0 0 7 4 0 0 20 0 1 0 3 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0\n", "read_bytes: 300\nwrite_bytes: 30\n")
+	writeFixture(t, root, 4, "4 (outsider) S 9 4 4 0 -1 0 0 0 0 0 100 100 0 0 20 0 1 0 4 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0\n", "read_bytes: 400\nwrite_bytes: 40\n")
+
+	sample, ok := procTreeProgressSample(root, 1)
+	if !ok {
+		t.Fatal("procfs tree sample unavailable")
+	}
+	if got, want := sample.childPIDs, []int{1, 2, 3}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("procfs tree PIDs = %v, want %v", got, want)
+	}
+	if sample.userCPU != 22 || sample.kernelCPU != 9 || sample.io != 660 {
+		t.Fatalf("procfs sample = %+v, want user=22 kernel=9 io=660", sample)
+	}
+}
+
+// Breaks if processProgressSample replaces procTreeProgressSample(procRoot, pid) with a ps-based sampler.
+func TestLinuxProcessProgressDoesNotNeedPS(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	if _, err := exec.LookPath("ps"); err == nil {
+		t.Fatal("ps unexpectedly found with an empty PATH")
+	}
+
+	pid := os.Getpid()
+	sample, ok := processProgressSample(pid)
+	if !ok || sample.childKey != strconv.Itoa(pid) {
+		t.Fatalf("procfs progress sample = (%+v, %v), want only the real PID", sample, ok)
 	}
 }
 
