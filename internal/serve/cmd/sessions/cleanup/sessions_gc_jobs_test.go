@@ -3,8 +3,10 @@ package sessclean
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -282,4 +284,49 @@ func TestParseDurationDaysRefusesAnOverflow(t *testing.T) {
 	age, err := parseDurationDays("36500d")
 	require.NoError(t, err)
 	require.Equal(t, 36500*24*time.Hour, age)
+}
+
+// BREAKING EDIT: removing the pre-multiplication positive-day guard revives wrapped cutoffs.
+func TestGcJobsOlderThanRejectsInvalidDayBoundsBeforeSetup(t *testing.T) {
+	for _, tt := range []struct {
+		age    string
+		reason string
+	}{
+		{age: "-213503d", reason: "must be positive"},
+		{age: "-1d", reason: "must be positive"},
+		{age: "0d", reason: "must be positive"},
+		{age: "106752d", reason: "too long"},
+		{age: "213504d", reason: "too long"},
+	} {
+		t.Run(tt.age, func(t *testing.T) {
+			setupCalls := 0
+			cmd := NewSessionsGcCmd(func(*cobra.Command) (*app.App, error) {
+				setupCalls++
+				return nil, errors.New("setup called")
+			})
+			require.NoError(t, cmd.Flags().Set("jobs-older-than", tt.age))
+
+			err := cmd.RunE(cmd, nil)
+			require.Error(t, err)
+			collapsed := strings.Join(strings.Fields(err.Error()), " ")
+			require.Contains(t, collapsed, "--jobs-older-than:")
+			require.Contains(t, collapsed, tt.reason)
+			require.Zero(t, setupCalls, "invalid age must be rejected before app/database setup")
+		})
+	}
+}
+
+// BREAKING EDIT: compare the upper bound with >= instead of >.
+func TestGcJobsOlderThanAcceptsLargestWholeDayDuration(t *testing.T) {
+	setupErr := errors.New("setup called")
+	setupCalls := 0
+	cmd := NewSessionsGcCmd(func(*cobra.Command) (*app.App, error) {
+		setupCalls++
+		return nil, setupErr
+	})
+	require.NoError(t, cmd.Flags().Set("jobs-older-than", "106751d"))
+
+	err := cmd.RunE(cmd, nil)
+	require.ErrorIs(t, err, setupErr)
+	require.Equal(t, 1, setupCalls, "largest in-range age must pass validation and reach setup")
 }

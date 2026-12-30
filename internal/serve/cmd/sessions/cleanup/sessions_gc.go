@@ -388,6 +388,9 @@ func parseDurationDays(s string) (time.Duration, error) {
 		if err != nil {
 			return 0, fmt.Errorf("invalid duration %q: %w", s, err)
 		}
+		if d <= 0 {
+			return 0, fmt.Errorf("invalid duration %q: must be positive", s)
+		}
 		if d > int(math.MaxInt64/(24*time.Hour)) {
 			return 0, fmt.Errorf("invalid duration %q: too long", s)
 		}
