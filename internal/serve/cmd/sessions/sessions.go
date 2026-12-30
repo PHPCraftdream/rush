@@ -50,7 +50,7 @@ var (
 	sessionsGrepCmd   = sessscan.NewSessionsGrepCmd(cmdkit.SetupApp)
 	sessionsAuditCmd  = sessaudit.NewSessionsAuditCmd()
 	sessionsLocksCmd  = sesslocks.NewSessionsLocksCmd(cmdkit.SetupApp)
-	sessionsKillCmd   = sesslocks.NewSessionsKillCmd(cmdkit.SetupApp, sessclean.PurgeQueuedWorkAfterStop, sessbatch.BatchKillLiveNote)
+	sessionsKillCmd   = sesslocks.NewSessionsKillCmd(cmdkit.SetupAppForStop, sessclean.PurgeQueuedWorkAfterStop, sessbatch.BatchKillLiveNote)
 	sessionsReapCmd   = sesslocks.NewSessionsReapCmd(cmdkit.SetupApp)
 	sessionsForkCmd   = sesslive.NewSessionsForkCmd(cmdkit.SetupApp)
 	sessionsListCmd   = sessscan.NewSessionsListCmd()

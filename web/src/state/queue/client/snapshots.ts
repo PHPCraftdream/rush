@@ -17,6 +17,8 @@ export interface PageBuffer {
   items: QueueItem[];
   /** Appended item ids, so a repeated page never appends twice. */
   seen: Set<string>;
+  /** Canceled queue rows specifically retired by a session stop. */
+  sessionStoppedCount: number;
   pageToken?: string;
   donePageToken?: string;
 }
@@ -38,6 +40,7 @@ export type PageAction =
       items: QueueItem[];
       revision: number;
       epoch: number;
+      sessionStoppedCount: number;
       activeTarget?: string;
     };
 
@@ -99,6 +102,7 @@ export class SnapshotPager {
       epoch: p.snapshotEpoch,
       items: [],
       seen: new Set<string>(),
+      sessionStoppedCount: 0,
     };
   }
 
@@ -143,6 +147,7 @@ export class SnapshotPager {
       items: page.items,
       revision: page.revision,
       epoch: page.epoch,
+      sessionStoppedCount: page.sessionStoppedCount,
       activeTarget: p.activeTarget,
     };
   }
@@ -166,16 +171,20 @@ export class SnapshotPager {
   }
 
   /**
-   * Appends one page's rows, filtering canceled rows and duplicate ids.
+   * Appends one page's rows, counting session-stop cancellations while filtering
+   * all canceled rows and deduping item ids.
    *
    * @param page - the open buffer
    * @param items - the page rows
    */
   private append(page: PageBuffer, items: readonly QueueItem[]): void {
     for (const item of items ?? []) {
-      if (item.state === "canceled") continue;
       if (page.seen.has(item.id)) continue;
       page.seen.add(item.id);
+      if (item.state === "canceled") {
+        if (item.lastError === "session_stopped") page.sessionStoppedCount += 1;
+        continue;
+      }
       page.items.push(item);
     }
   }
