@@ -325,7 +325,8 @@ type Options struct {
 	AutoPurgeEnabled bool         `json:"auto_purge_enabled,omitempty" jsonschema:"description=Reserved; automatic session-tree cleanup is not currently triggered. Off by default.,default=false"`
 	AutoPurgeMaxAge  string       `json:"auto_purge_max_age,omitempty" jsonschema:"Reserved for future automatic cleanup; minimum 1d.,default=30d,example=45d"`
 	// ReviewerSessionMode isolates automatic reviews in a child session by default; "legacy" restores in-session review.
-	ReviewerSessionMode string `json:"reviewer_session_mode,omitempty" jsonschema:"description=Automatic reviewer session isolation mode,enum=fresh,enum=legacy,default=fresh"`
+	ReviewerSessionMode        string `json:"reviewer_session_mode,omitempty" jsonschema:"description=Automatic reviewer session isolation mode,enum=fresh,enum=legacy,default=fresh"`
+	ReviewerAllowReducedOutput bool   `json:"reviewer_allow_reduced_output,omitempty" jsonschema:"description=Allow reviewer runs to reduce models.reviewer.max_tokens to the selected model's maximum output when required. Off by default.,default=false"`
 
 	ContextPaths         []string    `json:"context_paths,omitempty" jsonschema:"description=Paths to files containing context information for the AI,example=.cursorrules,example=RUSH.md"`
 	GlobalContextPaths   []string    `json:"global_context_paths,omitempty" jsonschema:"description=Paths to files containing global context information for the AI,default=~/.config/rush/RUSH.md,default=~/.config/AGENTS.md"`

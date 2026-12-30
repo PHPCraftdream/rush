@@ -74,9 +74,10 @@ slot changed after this process started), per-call (call-site source), or
 session-override.
 
 By default only live rows are shown, plus rows that stopped within the
-last 10 minutes; --all also shows stopped and stale rows. --json emits
-entries, a per-model summary, and the current slots. --watch redraws
-every 2 seconds until Ctrl+C.
+last 10 minutes; --all also shows stopped and stale rows. Snapshots are
+read newest first; without --all, old snapshots of ended processes are not
+read, only counted. --json emits entries, a per-model summary, and the
+current slots. --watch redraws every 2 seconds until Ctrl+C.
 
 This command reads only the global heartbeat directory and the global
 settings file; it never opens the sessions DB or requires a workspace.
@@ -188,11 +189,12 @@ func psLoadFrame(ctx context.Context, hb, sl *psSource, showAll bool, modelFilte
 type psSourceOut struct {
 	entries        []heartbeat.Entry
 	slots          psSlots
-	requestWaiters map[int][]string
 	skipped        int
 	hidden         int
 	rowCapOver     int
+	uninspected    int
 	err            error
+	requestWaiters map[int][]string
 }
 
 type psAttempt struct {
@@ -258,7 +260,7 @@ func psScanSource(showAll bool, modelFilter string) func(ctx context.Context, se
 		sub := strings.ToLower(strings.TrimSpace(modelFilter))
 		out := psSourceOut{entries: []heartbeat.Entry{}}
 		set(out)
-		err := psScanFunc(ctx, psHeartbeatDir(), func(e heartbeat.Entry) {
+		err := psScanFunc(ctx, psHeartbeatDir(), showAll, func(e heartbeat.Entry) {
 			if !showAll && !psRowVisibleByDefault(psRowState(e, now), e, now) {
 				out.hidden++
 			} else if sub == "" || psRowMatchesModel(e, sub) {
@@ -280,6 +282,9 @@ func psScanSource(showAll bool, modelFilter string) func(ctx context.Context, se
 			set(out)
 		}, func() {
 			out.skipped++
+			set(out)
+		}, func() {
+			out.uninspected++
 			set(out)
 		})
 		switch {
@@ -305,12 +310,13 @@ func psSlotsSource() func(ctx context.Context, set func(psSourceOut)) {
 type psFrame struct {
 	rows           []psRow
 	hidden         int
+	unread         int // old snapshots of ended processes, not in hidden
 	slots          psSlots
 	warnings       []string
 	skips          []psJSONSkip
-	requestWaiters map[int][]string
 	hbPartial      bool
 	at             time.Time
+	requestWaiters map[int][]string
 }
 
 func psBuildFrame(hb, sl psSourceOut, showAll bool, modelFilter string) psFrame {
@@ -322,12 +328,13 @@ func psBuildFrame(hb, sl psSourceOut, showAll bool, modelFilter string) psFrame 
 	return psFrame{
 		rows:           visible,
 		hidden:         hidden,
+		unread:         hb.uninspected,
 		slots:          slots,
 		warnings:       psCollectWarnings(hb, sl),
 		skips:          psCollectSkips(hb, sl),
-		requestWaiters: sl.requestWaiters,
 		hbPartial:      hb.err != nil || hb.skipped > 0 || hb.rowCapOver > 0,
 		at:             now,
+		requestWaiters: sl.requestWaiters,
 	}
 }
 
@@ -357,6 +364,12 @@ func psCollectSkips(hb, sl psSourceOut) []psJSONSkip {
 		out = append(out, psJSONSkip{
 			Source: "heartbeat",
 			Reason: fmt.Sprintf("%d snapshot file(s) skipped: unreadable, oversized, or malformed", hb.skipped),
+		})
+	}
+	if hb.uninspected > 0 {
+		out = append(out, psJSONSkip{
+			Source: "heartbeat",
+			Reason: fmt.Sprintf("%d old snapshot(s) of ended processes not read and not in the hidden count; --all reads them", hb.uninspected),
 		})
 	}
 	if hb.rowCapOver > 0 {

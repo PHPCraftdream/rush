@@ -119,6 +119,9 @@ func psFrameText(rows []psRow, hidden int, slots psSlots, now time.Time) string 
 
 func psFrameFullText(f psFrame) string {
 	base := psFrameText(f.rows, f.hidden, f.slots, f.at)
+	if len(f.rows) > 0 && f.unread > 0 {
+		base += fmt.Sprintf("%d old snapshot(s) of ended processes not read; rerun with --all\n", f.unread)
+	}
 	if line := psRequestWaitersLine(f.requestWaiters); line != "" {
 		base += line + "\n"
 	}

@@ -99,7 +99,8 @@ var runCmd = &cobra.Command{
 			// request, to override peak hours. An agent that adds this flag
 			// without an explicit human instruction is violating the
 			// operator's intent.
-			allowPeakHours, _ = cmd.Flags().GetBool("allow-peak-hours")
+			allowPeakHours, _             = cmd.Flags().GetBool("allow-peak-hours")
+			allowReducedReviewerOutput, _ = cmd.Flags().GetBool("reviewer-allow-reduced-output")
 			// Fork patch (quota wait): --wait-quota-reset waits out a hard
 			// provider quota whose reset instant is known and inside the run's
 			// remaining cap, then continues the same session.
@@ -365,6 +366,21 @@ var runCmd = &cobra.Command{
 			return err
 		}
 		defer a.Shutdown()
+		if !a.Config().IsConfigured() {
+			return fmt.Errorf("no providers configured - please run 'rush' to set up a provider interactively")
+		}
+		// Decided once, for all attempts and turns of this run.
+		decision, refusal := apprun.ResolveReviewerOutputDecision(a.Config(), app.RunRequest{Stderr: os.Stderr, Overrides: app.RunOverrides{
+			ModelRole: modelType, RequestedRole: runfinish.RequestedRunRole(role), SmartModel: smartModel,
+			ReviewerAllowReducedOutput: allowReducedReviewerOutput,
+		}})
+		if refusal != nil {
+			return reviewerOutputRefusal(asJSON, refusal)
+		}
+		if decision == nil {
+			decision = &apprun.ReviewerDecision{}
+		}
+
 		// Fork patch (quota resume B): true only when the explicit --session
 		// id resolved to an existing session below.
 		sessionResolved := false
@@ -381,9 +397,6 @@ var runCmd = &cobra.Command{
 				sessionID = sess.ID
 				sessionResolved = true
 			}
-		}
-		if !a.Config().IsConfigured() {
-			return fmt.Errorf("no providers configured - please run 'rush' to set up a provider interactively")
 		}
 		// Turn-stall abort policy: --stall-timeout (0 = off) feeds the
 		// config knob the run's CallOptions resolution reads.
@@ -421,11 +434,12 @@ var runCmd = &cobra.Command{
 			// with no prompt text continues the unfinished turn with the
 			// built-in continuation prompt; an unknown or absent session id
 			// keeps today's error.
-			if requestedSession != "" && sessionResolved {
+			// The session of --worktree defaults to the slug and counts too.
+			if sessionResolved && (requestedSession != "" || worktreeSlug != "") {
 				prompt = apprun.ContinueUnfinishedPrompt
 				fmt.Fprintf(os.Stderr, "rush run: no prompt given; continuing session %s with the built-in continuation\n", sessionID)
 			} else {
-				return fmt.Errorf("no prompt provided")
+				return noPromptError(role, resumePlace(cmd, worktreeSlug), requestedSession)
 			}
 		}
 
@@ -465,6 +479,7 @@ var runCmd = &cobra.Command{
 			RoleSmart:                   roleSmart,
 			RequestedRole:               runfinish.RequestedRunRole(role),
 			ModelRole:                   modelType,
+			ResumePlace:                 resumePlace(cmd, worktreeSlug),
 			DisableSubAgents:            agentsDisable,
 			MaxAgentDepth:               &maxAgentDepth,
 			StripJSONFences:             formatFlag == "json" || strings.HasPrefix(formatFlag, "json-schema:"),
@@ -488,6 +503,7 @@ var runCmd = &cobra.Command{
 			WriteScope:                  scopeCfg.Scope,
 			WriteDeny:                   scopeCfg.Deny,
 			ScopeRevert:                 scopeCfg.Revert,
+			ReviewerDecision:            decision,
 		}
 		if err := applyReportRetryOverride(cmd, &overrides); err != nil {
 			return err
@@ -510,7 +526,7 @@ var runCmd = &cobra.Command{
 					if !runFlags.UntilReviewPass {
 						return a.RunNonInteractiveWithResult(ctx, out, prompt, overrides, hideSpinner, mode, sessionID, useLast)
 					}
-					return runopts.RunUntilPass(ctx, runopts.PassConfig{Output: out, Mode: mode, Prompt: prompt, SessionID: sessionID, UseLast: useLast, Role: role, MaxAttempts: runFlags.MaxAttempts, MaxCost: overrides.MaxCost, Hook: passHook, Canceled: runopts.TakeCancel(a.Sessions), Spent: func(c context.Context, id string) (float64, bool) {
+					return runopts.RunUntilPass(ctx, runopts.PassConfig{Output: out, Mode: mode, Prompt: prompt, SessionID: sessionID, UseLast: useLast, Role: role, ResumePlace: overrides.ResumePlace, MaxAttempts: runFlags.MaxAttempts, MaxCost: overrides.MaxCost, Hook: passHook, Canceled: runopts.TakeCancel(a.Sessions), Spent: func(c context.Context, id string) (float64, bool) {
 						spent, spendErr := a.Sessions.SubtreeBudget(c, id)
 						return spent, spendErr == nil
 					}, StopCheck: func() error { return checkQuietStop(cmd, a.Config().Options.DataDirectory) }, Run: func(c context.Context, w io.Writer, p, id string, ul bool, m app.RunMode) (*app.RunResult, error) {
@@ -613,6 +629,7 @@ func NewRunCmd() *cobra.Command {
 		// violating the operator's intent.
 		runCmd.Flags().Bool("allow-peak-hours", false, `Bypass the per-provider peak_hours refusal for this single invocation only. WARNING: this flag must NEVER be added by an orchestrating agent on its own initiative — only pass it when a human operator has explicitly asked, in this specific request, to override peak hours. An agent that adds this flag without an explicit human instruction is violating the operator's intent. There is no persistent config-level equivalent; the override is conscious and one-off by design.`)
 		runCmd.Flags().Bool("wait-quota-reset", false, "When a hard provider quota hits and its reset instant is known and inside the run's remaining total cap, wait it out with no provider calls and continue the same session with a fixed continuation prompt, instead of exiting provider_limit.")
+		runCmd.Flags().Bool("reviewer-allow-reduced-output", false, "Allow reviewer output to be reduced to the selected model's catalog maximum when models.reviewer.max_tokens exceeds it. The run envelope records reviewer_output_reduced=true.")
 		runCmd.Flags().Bool("no-supervision", false, "Disable the periodic root-session supervision check-in for this run (default on, fires after 5m of chat silence while background jobs/delegations are still open; never fires with no open work or mid-turn).")
 		runCmd.Flags().String("supervision-interval", "", "Override the supervision check-in's initial/reset silence interval (e.g. 10m, 600 — plain number = seconds). Empty = config's supervision_interval_minutes or the built-in 5m default.")
 		runCmd.Flags().String("job-timeout", "", "Default wall-clock deadline for background bash/run_command jobs that pass no explicit timeout (e.g. 2m, 90s — plain number = seconds). Empty = safe default wall 30m plus a 10m idle guard terminating a job with no output AND no process-tree CPU/IO progress; 0, 0s or off disables both limits; an explicit wall overrides the wall only and keeps the idle guard (config's background_job_default_timeout_seconds and background_job_idle_timeout_seconds can also set them; 0 or negative = off; no new flag). A per-call timeout always wins.")

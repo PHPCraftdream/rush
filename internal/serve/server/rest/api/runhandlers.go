@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"sort"
 	"strconv"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/app/apprun"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/serve/server/wire"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
@@ -92,11 +94,23 @@ func APIRunCreateHandlerWithSnapshot(store APIWriteStore, backend APIRunBackend,
 				WriteAPIProblem(w, r, http.StatusServiceUnavailable, "Service Unavailable", "role configuration unavailable", "", snapshotErr)
 				return
 			}
-			if _, err := ValidateAPIRunSelection(cfg, payload.Role, payload.Model); err != nil {
+			roleType, err := ValidateAPIRunSelection(cfg, payload.Role, payload.Model)
+			if err != nil {
 				WriteAPIProblem(w, r, http.StatusBadRequest, "Bad Request", err.Error(), "", nil)
 				return
 			}
 			selection = &APIRunSelection{Config: cfg}
+			// The API starts no automatic review, only the reviewer role itself.
+			if roleType == config.SelectedModelTypeReviewer && payload.Model == "" {
+				decision := apprun.ReviewerOutputDecision(cfg, roleType, false)
+				if decision.Err != nil {
+					WriteAPIProblem(w, r, http.StatusBadRequest, "Bad Request", decision.Err.Error(), "", nil)
+					return
+				}
+				if decision.Warning != "" {
+					slog.Warn("API run: reviewer output reduced", "warning", decision.Warning)
+				}
+			}
 			if payload.Role != "" {
 				if parsed, roleErr := apiRunRole(payload.Role); roleErr == nil && parsed == "" {
 					selection.Contract, roleErr = agent.ResolveRoleContract(cfg, payload.Role, nil)

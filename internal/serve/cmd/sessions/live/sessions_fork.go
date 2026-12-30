@@ -3,7 +3,6 @@ package sesslive
 import (
 	"context"
 	"fmt"
-	"os"
 	"sync"
 
 	"github.com/spf13/cobra"
@@ -78,23 +77,30 @@ func sessionsForkCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Com
 		return err
 	}
 
+	// Snapshot is populated from the same transaction used by this fork.
+	snapshot := core.ForkSnapshot{}
 	fork, msgCount, err := forkSessionCLI(ctx, a.Sessions, source.ID, forkOptions{
-		atN:     atN,
-		newID:   newID,
-		title:   title,
-		asChild: asChild,
+		atN:      atN,
+		newID:    newID,
+		title:    title,
+		asChild:  asChild,
+		snapshot: &snapshot,
 	})
 	if err != nil {
 		return err
 	}
 
-	writeForkResult(cmd, source.ID, fork.ID, msgCount)
+	writeForkResult(cmd, source.ID, fork.ID, msgCount, snapshot.SourceMessageCount)
 	return nil
 }
 
-func writeForkResult(cmd *cobra.Command, sourceID, forkID string, msgCount int) {
+func writeForkResult(cmd *cobra.Command, sourceID, forkID string, msgCount, sourceCount int) {
 	fmt.Fprintln(cmd.OutOrStdout(), forkID)
-	fmt.Fprintf(os.Stderr, "forked session %s -> %s (copied %d messages)\n", sourceID, forkID, msgCount)
+	if msgCount < sourceCount {
+		fmt.Fprintf(cmd.ErrOrStderr(), "forked session %s -> %s (copied %d messages; started with an empty todo list)\n", sourceID, forkID, msgCount)
+		return
+	}
+	fmt.Fprintf(cmd.ErrOrStderr(), "forked session %s -> %s (copied %d messages)\n", sourceID, forkID, msgCount)
 }
 
 // forkOptions carries the CLI-specific fork knobs (--at / --session / --title
@@ -106,10 +112,11 @@ func writeForkResult(cmd *cobra.Command, sourceID, forkID string, msgCount int) 
 // forkSessionCLI maps these onto core.ForkOptions and calls the shared
 // core.Service.ForkSessionTx.
 type forkOptions struct {
-	atN     int
-	newID   string
-	title   string
-	asChild bool
+	atN      int
+	newID    string
+	title    string
+	asChild  bool
+	snapshot *core.ForkSnapshot
 }
 
 // forkSessionCLI performs the CLI fork's create-session-then-copy-messages
@@ -134,6 +141,7 @@ func forkSessionCLI(ctx context.Context, svc core.Service, srcID string, opts fo
 		Title:     opts.title,
 		ParentID:  parentIDFor(opts, srcID),
 		LimitMsgs: opts.atN,
+		Snapshot:  opts.snapshot,
 	})
 	if err != nil {
 		return core.Session{}, 0, err

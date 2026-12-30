@@ -523,6 +523,11 @@
           "description": "Automatic reviewer session isolation mode",
           "default": "fresh"
         },
+        "reviewer_allow_reduced_output": {
+          "type": "boolean",
+          "description": "Allow reviewer runs to reduce models.reviewer.max_tokens to the selected model's maximum output when required. Off by default.",
+          "default": false
+        },
         "context_paths": {
           "items": {
             "type": "string",

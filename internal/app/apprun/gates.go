@@ -214,46 +214,92 @@ func ShouldRunReviewerPass(role config.SelectedModelType, cfg *config.Config) bo
 	return ok && reviewerModelCfg.Model != ""
 }
 
-// ReviewerOutputLimitWarning returns the one-line run-start warning for a
-// reviewer whose OPERATOR-CONFIGURED max_tokens (cfg.Models[
-// SelectedModelTypeReviewer].MaxTokens) exceeds the model's catalog
-// maximum output — i.e. the value the runtime clamp (agent.
-// MaxOutputTokensFor) reduces before every provider request. The clamp is
-// the single cap authority: the warning derives the reduced value from the
-// SAME function the requests use, so it can only fire when a reduction is
-// really happening, and never re-derives the cap itself. Empty when no
-// reviewer is configured, no model entry is known, no max_tokens is set,
-// or the configured value is already within the cap. Pure read: never
-// mutates config.
-func ReviewerOutputLimitWarning(cfg *config.Config) string {
-	if cfg == nil {
-		return ""
+// ReviewerDecision is the result of one reviewer output-limit admission check.
+type ReviewerDecision struct {
+	Err     error
+	Warning string
+}
+
+// ReviewerOutputDecision compares the operator's models.reviewer.max_tokens
+// with the limit of the model. The clamp of the requests
+// (agent.MaxOutputTokensFor) is the single cap authority, so a decision
+// exists only when a reduction would really happen. It never changes config.
+func ReviewerOutputDecision(cfg *config.Config, role config.SelectedModelType, allow bool) ReviewerDecision {
+	if cfg == nil || (role != config.SelectedModelTypeReviewer && role != config.SelectedModelTypeSmart) {
+		return ReviewerDecision{}
 	}
-	reviewerModelCfg, ok := cfg.Models[config.SelectedModelTypeReviewer]
-	if !ok || reviewerModelCfg.Model == "" || reviewerModelCfg.MaxTokens <= 0 {
-		return ""
+	reviewer, ok := cfg.Models[config.SelectedModelTypeReviewer]
+	if !ok || reviewer.Model == "" || reviewer.MaxTokens <= 0 || cfg.Providers == nil {
+		return ReviewerDecision{}
 	}
-	providerCfg, ok := cfg.Providers.Get(reviewerModelCfg.Provider)
+	provider, ok := cfg.Providers.Get(reviewer.Provider)
 	if !ok {
-		return ""
+		return ReviewerDecision{}
 	}
 	var entry *catwalk.Model
-	for i := range providerCfg.Models {
-		if providerCfg.Models[i].ID == reviewerModelCfg.Model {
-			entry = &providerCfg.Models[i]
+	for i := range provider.Models {
+		if provider.Models[i].ID == reviewer.Model {
+			entry = &provider.Models[i]
 			break
 		}
 	}
 	if entry == nil {
-		return ""
+		return ReviewerDecision{}
 	}
-	limit := agent.MaxOutputTokensFor(*entry, reviewerModelCfg.MaxTokens)
-	if limit >= reviewerModelCfg.MaxTokens {
-		return ""
+	limit := agent.MaxOutputTokensFor(*entry, reviewer.MaxTokens)
+	if limit >= reviewer.MaxTokens {
+		return ReviewerDecision{}
 	}
-	return fmt.Sprintf(
-		"rush run: reviewer output limit reduced from %d to %d (the %s/%s catalog maximum output)",
-		reviewerModelCfg.MaxTokens, limit, reviewerModelCfg.Provider, reviewerModelCfg.Model)
+	if cfg.Options != nil && cfg.Options.ReviewerAllowReducedOutput {
+		allow = true
+	}
+	if !allow {
+		return ReviewerDecision{Err: fmt.Errorf(
+			"reviewer_output_limit: models.reviewer.max_tokens=%d exceeds %s/%s maximum output %d; set models.reviewer.max_tokens to %d or set options.reviewer_allow_reduced_output=true to explicitly accept reduced reviewer output",
+			reviewer.MaxTokens, reviewer.Provider, reviewer.Model, limit, limit)}
+	}
+	return ReviewerDecision{Warning: fmt.Sprintf(
+		"rush run: reviewer output limit reduced from %d to %d for %s/%s",
+		reviewer.MaxTokens, limit, reviewer.Provider, reviewer.Model)}
+}
+
+// ResolveReviewerOutputDecision reuses a supplied decision or checks an undecided request, printing only its warning.
+func ResolveReviewerOutputDecision(cfg *config.Config, req RunRequest) (*ReviewerDecision, error) {
+	if req.Overrides.ReviewerDecision != nil {
+		decision := req.Overrides.ReviewerDecision
+		return decision, decision.Err
+	}
+	decision := ReviewerOutputAdmission(cfg, req)
+	if decision == nil {
+		return nil, nil
+	}
+	if decision.Err == nil && decision.Warning != "" && req.Stderr != nil {
+		fmt.Fprintln(req.Stderr, decision.Warning)
+	}
+	return decision, decision.Err
+}
+
+// ReviewerOutputAdmission decides for a run that will use the configured
+// reviewer; nil means that the question does not arise: a follow-up turn, a
+// custom role, credentials of the caller (no automatic review), or a reviewer
+// run on a model named explicitly.
+func ReviewerOutputAdmission(cfg *config.Config, req RunRequest) *ReviewerDecision {
+	controls, o := req.LoopControls(), req.Overrides
+	followUp := controls.DrainTurn || controls.ReviewerConfig || controls.ReviewerTurn || controls.NudgeTurn ||
+		controls.ReportTurn || controls.DeferReviewer || o.AutomaticReviewerPass
+	otherModel := o.ModelRole == config.SelectedModelTypeReviewer && o.SmartModel != ""
+	if followUp || otherModel || o.RequestedRole != "" || req.Credentials != nil {
+		return nil
+	}
+	decision := ReviewerOutputDecision(cfg, o.ModelRole, o.ReviewerAllowReducedOutput)
+	return &decision
+}
+
+// ApplyReviewerOutputResult marks the final envelope when reduction was accepted.
+func ApplyReviewerOutputResult(result **review.RunResult, decision *ReviewerDecision) {
+	if decision != nil && decision.Warning != "" && *result != nil {
+		(*result).ReviewerOutputReduced = true
+	}
 }
 
 // ReviewerScopeOpenRetries bounds how many times ReviewerPassBlocked

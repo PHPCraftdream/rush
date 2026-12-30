@@ -1,6 +1,9 @@
 package run
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/PHPCraftdream/rush/internal/app"
@@ -16,6 +19,28 @@ func TestRunReportRetryFlagIsWired(t *testing.T) {
 	var overrides app.RunOverrides
 	require.NoError(t, applyReportRetryOverride(cmd, &overrides))
 	require.Zero(t, overrides.ReportRetries, "the CLI flag value passed into RunOverrides must be zero")
+}
+
+func TestRunReviewerOutputLimitRefusalUsesSlotHarness(t *testing.T) {
+	// Removing admission must leave the provider untouched.
+	fx := newSlotFixture(t, nil)
+	path := filepath.Join(fx.dataDir, "rush.json")
+	body, err := os.ReadFile(path)
+	require.NoError(t, err)
+	const modelSlot = `"models":{"smart"`
+	require.Contains(t, string(body), modelSlot)
+	body = []byte(strings.Replace(string(body), modelSlot, `"models":{"reviewer":{"provider":"local","model":"m","max_tokens":2000},"smart"`, 1))
+	require.NoError(t, os.WriteFile(path, body, 0o600))
+	outPath := filepath.Join(fx.workspace, "refusal.json")
+	stdout, err := fx.runSlotOnce(t, []string{"--role", "reviewer", "--out", outPath}, nil, "hello")
+	require.ErrorContains(t, err, "reviewer_output_limit")
+	outBytes, err := os.ReadFile(outPath)
+	require.NoError(t, err)
+	stdoutEnvelope := lastEnvelope(t, stdout)
+	outEnvelope := lastEnvelope(t, string(outBytes))
+	require.Equal(t, "reviewer_output_limit", stdoutEnvelope["exit_reason"])
+	require.Equal(t, "reviewer_output_limit", outEnvelope["exit_reason"])
+	require.Zero(t, fx.requests())
 }
 
 // TestRunPermissionFlagsRemoved pins the removal of the rush run permission

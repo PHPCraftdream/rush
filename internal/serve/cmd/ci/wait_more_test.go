@@ -18,9 +18,8 @@ func TestWaitRunIDNotAcquiredNoRerunIsNotAPass(t *testing.T) {
 			fakeCheck{ID: 41, Name: "unit", Status: "completed", Conclusion: "success"},
 			fakeCheck{ID: 40, Name: "lint", Status: "completed", Conclusion: "failure", HTMLURL: "https://x/lint"},
 			fakeCheck{ID: 42, Name: "macos", Status: "completed", Conclusion: "cancelled", HTMLURL: "https://x/macos"}))
-	job := `{"id":42,"run_id":777,"status":"completed","conclusion":"cancelled","runner_id":null,"runner_name":null,` +
-		`"steps":[{"name":"Set up job","status":"queued","started_at":null}]}`
-	annotations := `[{"message":"The job was not acquired by Runner of type hosted even after multiple attempts"}]`
+	job := `{"id":42,"run_id":777,"status":"completed","conclusion":"cancelled","runner_id":0,"runner_name":"","steps":[],"needs":null}`
+	annotations := `[{"level":"failure","title":"","message":"The job was not acquired by Runner of type hosted even after multiple attempts"}]`
 	f := installFakeGh(t, authOK,
 		fakeGhResp{Exit: 1, Stderr: "gh: Not Found (HTTP 404)"},
 		fakeGhResp{Stdout: runResp(t, sha)},
@@ -75,8 +74,9 @@ func TestWaitCancelledWithRunnerIsFailure(t *testing.T) {
 	require.Len(t, res.Failed, 1)
 	require.Equal(t, "macos", res.Failed[0].Name)
 	require.Equal(t, "cancelled", res.Failed[0].Conclusion)
-	require.Equal(t, outcomeFailed, res.Failed[0].Outcome)
-	require.Len(t, res.NotAcquired, 0)
+	// Without a reason from GitHub the outcome is unknown; it was "failed" before.
+	require.Equal(t, outcomeUnknown, res.Failed[0].Outcome)
+	require.Empty(t, res.NotAcquired)
 }
 
 func TestWaitRerunUnacquiredBudgetContinues(t *testing.T) {
@@ -89,7 +89,7 @@ func TestWaitRerunUnacquiredBudgetContinues(t *testing.T) {
 			fakeCheck{ID: 50, Name: "macos", Status: "completed", Conclusion: "success"}))
 	job := `{"id":50,"run_id":555,"status":"completed","conclusion":"cancelled","runner_id":null,"runner_name":null,` +
 		`"steps":[{"name":"Set up job","status":"queued","started_at":null}]}`
-	annotations := `[{"message":"The job was not acquired by Runner of type hosted even after multiple attempts"}]`
+	annotations := `[{"level":"failure","title":"","message":"The job was not acquired by Runner of type hosted even after multiple attempts"}]`
 	f := installFakeGh(t, authOK,
 		fakeGhResp{Stdout: poll1},
 		fakeGhResp{Stdout: job},
@@ -136,7 +136,7 @@ func TestWaitRerunFailureFinalizesAndReports(t *testing.T) {
 			fakeCheck{ID: 51, Name: "macos", Status: "completed", Conclusion: "cancelled"}))
 	job := `{"id":51,"run_id":555,"status":"completed","conclusion":"cancelled","runner_id":null,"runner_name":null,` +
 		`"steps":[{"name":"Set up job","status":"queued","started_at":null}]}`
-	annotations := `[{"message":"The job was not acquired by Runner of type hosted even after multiple attempts"}]`
+	annotations := `[{"level":"failure","title":"","message":"The job was not acquired by Runner of type hosted even after multiple attempts"}]`
 	f := installFakeGh(t, authOK,
 		fakeGhResp{Stdout: poll},
 		fakeGhResp{Stdout: job},
@@ -347,4 +347,183 @@ func TestWaitSurvivesTransientPollErrors(t *testing.T) {
 	installFakeGh(t, responses...)
 	_, _, err = runWaitCLI(t, newFakeClock().runtime(), "wait", sha)
 	require.ErrorContains(t, err, "error connecting", "a lasting outage ends the wait")
+}
+
+// Revert-check: do not copy actors[class.runID] into the other jobs of the run.
+func TestWaitManualCancellationVetoesSiblingAndUnknownFails(t *testing.T) {
+	sha := strings.Repeat("af", 20)
+	poll := includeResponse("200 OK", nil, checkRunsBody(t, 5,
+		fakeCheck{ID: 71, Name: "queued", Status: "completed", Conclusion: "cancelled"},
+		fakeCheck{ID: 72, Name: "manual", Status: "completed", Conclusion: "cancelled"},
+		fakeCheck{ID: 73, Name: "unknown", Status: "completed", Conclusion: "cancelled"},
+		fakeCheck{ID: 74, Name: "queued-manual", Status: "completed", Conclusion: "cancelled"},
+		fakeCheck{ID: 75, Name: "null-needs", Status: "completed", Conclusion: "cancelled"}))
+	queuedJob := `{"id":71,"run_id":777,"status":"completed","conclusion":"cancelled","runner_id":0,"runner_name":"","steps":[]}`
+	queuedAnnotations := `[{"level":"failure","title":"","message":"The job was not acquired by Runner of type hosted even after multiple attempts"}]`
+	manualJob := `{"id":72,"run_id":777,"status":"completed","conclusion":"cancelled","runner_id":99,"runner_name":"runner-x",` +
+		`"steps":[{"name":"Run tests","status":"completed","conclusion":"cancelled","started_at":"2026-01-01T00:00:00Z"}]}`
+	manualAnnotations := `[{"level":"failure","title":"","message":"The run was canceled by @imaginary-lane-123."},` +
+		`{"level":"failure","title":"","message":"The operation was canceled."}]`
+	unknownJob := `{"id":73,"run_id":888,"status":"completed","conclusion":"cancelled","runner_id":null,"runner_name":null,"steps":[]}`
+	queuedManualJob := `{"id":74,"run_id":999,"status":"completed","conclusion":"cancelled","runner_id":0,"runner_name":"","steps":[],"needs":[]}`
+	queuedManualAnnotations := `[{"level":"failure","title":"","message":"The run was canceled by @imaginary-lane-123."}]`
+	nullNeedsJob := `{"id":75,"run_id":999,"status":"completed","conclusion":"cancelled","runner_id":null,"runner_name":null,"steps":[],"needs":null}`
+	f := installFakeGh(t, authOK,
+		fakeGhResp{Stdout: poll},
+		fakeGhResp{Stdout: queuedJob},
+		fakeGhResp{Stdout: queuedAnnotations},
+		fakeGhResp{Stdout: manualJob},
+		fakeGhResp{Stdout: manualAnnotations},
+		fakeGhResp{Stdout: unknownJob},
+		fakeGhResp{Stdout: `[]`},
+		fakeGhResp{Stdout: queuedManualJob},
+		fakeGhResp{Stdout: queuedManualAnnotations},
+		fakeGhResp{Stdout: nullNeedsJob},
+		fakeGhResp{Stdout: `[]`})
+	stdout, stderr, err := runWaitCLI(t, newFakeClock().runtime(), "wait", sha, "--rerun-unacquired", "1", "--json")
+	require.Equal(t, 1, exitCodeOf(t, err))
+	var res waitResult
+	require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(stdout)), &res))
+	require.Equal(t, "fail", res.Result)
+	require.Len(t, res.Failed, 5)
+	outcomes := make(map[string]resultCheck, len(res.Checks))
+	for _, check := range res.Checks {
+		outcomes[check.Name] = check
+	}
+	require.Equal(t, outcomeCancelled, outcomes["queued"].Outcome)
+	require.Equal(t, "@imaginary-lane-123", outcomes["queued"].CancelledBy)
+	require.Equal(t, outcomeCancelled, outcomes["manual"].Outcome)
+	require.Equal(t, "@imaginary-lane-123", outcomes["manual"].CancelledBy)
+	require.Equal(t, outcomeUnknown, outcomes["unknown"].Outcome)
+	require.Equal(t, outcomeCancelled, outcomes["queued-manual"].Outcome)
+	require.Equal(t, "@imaginary-lane-123", outcomes["queued-manual"].CancelledBy)
+	require.Equal(t, outcomeCancelled, outcomes["null-needs"].Outcome)
+	require.Equal(t, "@imaginary-lane-123", outcomes["null-needs"].CancelledBy)
+	require.Equal(t, 1, strings.Count(strings.Join(strings.Fields(stderr), " "), "run 777 is not rerun: cancelled by @imaginary-lane-123"))
+	require.Equal(t, 1, strings.Count(strings.Join(strings.Fields(stderr), " "), "run 888 is not rerun: it is not known why it was cancelled"))
+	require.Equal(t, 1, strings.Count(strings.Join(strings.Fields(stderr), " "), "run 999 is not rerun: cancelled by @imaginary-lane-123"))
+	for _, call := range f.calls(t) {
+		require.False(t, len(call) > 1 && call[0] == "run" && call[1] == "rerun", call)
+	}
+}
+
+// Revert-check: reuse the checked cache entry after the rerun.
+func TestWaitRerunSameCheckCanBecomeUnknown(t *testing.T) {
+	sha := strings.Repeat("b0", 20)
+	cancelled := func() string {
+		return includeResponse("200 OK", nil,
+			checkRunsBody(t, 1, fakeCheck{ID: 74, Name: "macos", Status: "completed", Conclusion: "cancelled"}))
+	}
+	job := `{"id":74,"run_id":889,"status":"completed","conclusion":"cancelled","runner_id":null,"runner_name":null,"steps":[]}`
+	proof := `[{"level":"failure","title":"","message":"The job was not acquired by Runner of type hosted even after multiple attempts"}]`
+	f := installFakeGh(t, authOK,
+		fakeGhResp{Stdout: cancelled()},
+		fakeGhResp{Stdout: job},
+		fakeGhResp{Stdout: proof},
+		fakeGhResp{Exit: 0},
+		fakeGhResp{Stdout: cancelled()},
+		fakeGhResp{Stdout: job},
+		fakeGhResp{Exit: 1, Stderr: "annotations unavailable"})
+	clock := newFakeClock()
+	stdout, stderr, err := runWaitCLI(t, clock.runtime(), "wait", sha, "--rerun-unacquired", "1", "--json")
+	require.Equal(t, 1, exitCodeOf(t, err))
+	var res waitResult
+	require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(stdout)), &res))
+	require.Equal(t, "fail", res.Result)
+	require.Len(t, res.Failed, 1)
+	require.Equal(t, outcomeUnknown, res.Failed[0].Outcome)
+	require.Len(t, res.Reruns, 1)
+	require.True(t, res.Reruns[0].OK)
+	require.Equal(t, []time.Duration{300 * time.Second}, clock.sleeps)
+	require.Contains(t, stderr, "rerun 1/1: run 889")
+	calls := f.calls(t)
+	var reruns int
+	for _, call := range calls {
+		if len(call) > 1 && call[0] == "run" && call[1] == "rerun" {
+			reruns++
+		}
+	}
+	require.Equal(t, 1, reruns)
+}
+
+const notAcquiredAnnotation = `[{"level":"failure","title":"","message":"The job was not acquired by Runner of type hosted even after multiple attempts"}]`
+
+// One job of the run has the proof, a job that was not cancelled decides against it.
+// Revert-check: drop unreadable[runID] = true for the jobs that were not cancelled.
+func TestWaitSiblingOfAnotherConclusionBlocksRerun(t *testing.T) {
+	const jobLink = "https://github.com/o/r/actions/runs/777/job/"
+	for _, tc := range []struct {
+		name    string
+		sibling fakeGhResp
+		outcome string
+		reason  string
+	}{
+		{"unreadable", fakeGhResp{Exit: 1, Stderr: "gh: Server Error (HTTP 502)"}, outcomeUnknown, "it is not known why it was cancelled"},
+		{"missing", fakeGhResp{Exit: 1, Stderr: "gh: Not Found (HTTP 404)"}, outcomeUnknown, "it is not known why it was cancelled"},
+		{"cancelled by a person", fakeGhResp{Stdout: `[{"level":"failure","title":"","message":"The run was canceled by @made-up-login."}]`}, outcomeCancelled, "cancelled by @made-up-login"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sha := strings.Repeat("c1", 20)
+			f := installFakeGh(t, authOK,
+				fakeGhResp{Stdout: includeResponse("200 OK", nil, checkRunsBody(t, 2,
+					fakeCheck{ID: 81, Name: "macos", Status: "completed", Conclusion: "cancelled", HTMLURL: jobLink + "81"},
+					fakeCheck{ID: 82, Name: "unit", Status: "completed", Conclusion: "success", HTMLURL: jobLink + "82"}))},
+				fakeGhResp{Stdout: `{"id":81,"run_id":777}`},
+				fakeGhResp{Stdout: notAcquiredAnnotation},
+				tc.sibling)
+			stdout, stderr, err := runWaitCLI(t, newFakeClock().runtime(), "wait", sha, "--rerun-unacquired", "1", "--json")
+			require.Equal(t, 1, exitCodeOf(t, err))
+			var res waitResult
+			require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(stdout)), &res))
+			require.Equal(t, "fail", res.Result)
+			require.Len(t, res.Failed, 1)
+			require.Equal(t, tc.outcome, res.Failed[0].Outcome)
+			require.Empty(t, res.NotAcquired)
+			require.Empty(t, res.Reruns)
+			require.Contains(t, strings.Join(strings.Fields(stderr), " "), "run 777 is not rerun: "+tc.reason)
+			for _, call := range f.calls(t) {
+				require.NotContains(t, strings.Join(call, " "), "run rerun")
+			}
+		})
+	}
+}
+
+// Revert-check: keep jobCache after a successful rerun.
+func TestWaitTimeoutAfterRerunForgetsThePreviousAttempt(t *testing.T) {
+	sha := strings.Repeat("c2", 20)
+	cancelled := fakeCheck{ID: 84, Name: "macos", Status: "completed", Conclusion: "cancelled"}
+	installFakeGh(t, authOK,
+		fakeGhResp{Stdout: includeResponse("200 OK", nil, checkRunsBody(t, 1, cancelled))},
+		fakeGhResp{Stdout: `{"id":84,"run_id":778}`},
+		fakeGhResp{Stdout: notAcquiredAnnotation},
+		fakeGhResp{},
+		fakeGhResp{Stdout: includeResponse("200 OK", nil, checkRunsBody(t, 2, cancelled,
+			fakeCheck{ID: 85, Name: "unit", Status: "in_progress"}))})
+	stdout, _, err := runWaitCLI(t, newFakeClock().runtime(), "wait", sha, "--rerun-unacquired", "1", "--timeout", "400s", "--json")
+	require.Equal(t, 124, exitCodeOf(t, err))
+	var res waitResult
+	require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(stdout)), &res))
+	require.Equal(t, "timeout", res.Result)
+	require.Len(t, res.Reruns, 1)
+	require.Empty(t, res.NotAcquired, "the proof belongs to the attempt before the rerun")
+	require.Len(t, res.Failed, 1)
+	require.Equal(t, outcomeUnknown, res.Failed[0].Outcome)
+}
+
+// Revert-check: test cancelledBy before allowFail in checkOutcome.
+func TestWaitAllowFailCoversACancelledCheck(t *testing.T) {
+	sha := strings.Repeat("c3", 20)
+	installFakeGh(t, authOK,
+		fakeGhResp{Stdout: includeResponse("200 OK", nil, checkRunsBody(t, 1,
+			fakeCheck{ID: 86, Name: "macos", Status: "completed", Conclusion: "cancelled"}))},
+		fakeGhResp{Stdout: `{"id":86,"run_id":779}`},
+		fakeGhResp{Stdout: `[{"level":"failure","title":"","message":"The run was canceled by @made-up-login."}]`})
+	stdout, _, err := runWaitCLI(t, newFakeClock().runtime(), "wait", sha, "--allow-fail", "macos", "--json")
+	require.NoError(t, err)
+	var res waitResult
+	require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(stdout)), &res))
+	require.Equal(t, "pass", res.Result)
+	require.Len(t, res.AllowedFailures, 1)
+	require.Equal(t, outcomeAllowedFailure, res.AllowedFailures[0].Outcome)
+	require.Equal(t, "@made-up-login", res.AllowedFailures[0].CancelledBy)
 }

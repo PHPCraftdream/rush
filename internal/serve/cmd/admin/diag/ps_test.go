@@ -263,6 +263,25 @@ func TestPsOneLiveRow(t *testing.T) {
 	assert.NotContains(t, out, "slot@start")
 }
 
+// Revert-check: pass showAll=true to psScanFunc.
+func TestPsCountsOldSnapshotsOfEndedProcesses(t *testing.T) {
+	hbDir, _ := psIsolateEnv(t)
+	psSeedLiveRow(t, hbDir, "ps-t-live2", "prov", "m-live", "", heartbeat.PurposeTurn)
+	old := time.Now().Add(-time.Hour)
+	for i := range 3 {
+		path := filepath.Join(hbDir, fmt.Sprintf("dir-12345678--old%d-12345678--4000000000.json", i))
+		require.NoError(t, os.WriteFile(path, []byte(`{"pid":4000000000,"last_beat":"2026-01-01T00:00:00Z"}`), 0o600))
+		require.NoError(t, os.Chtimes(path, old, old))
+	}
+	out, err := runPsCmd(t)
+	require.NoError(t, err)
+	require.Contains(t, out, "m-live")
+	require.Contains(t, out, "3 old snapshot(s) of ended processes not read; rerun with --all")
+	out, err = runPsCmd(t, "--all")
+	require.NoError(t, err)
+	require.NotContains(t, out, "not read")
+}
+
 func TestPsStoppedAndStaleHiddenByDefault(t *testing.T) {
 	hbDir, _ := psIsolateEnv(t)
 	psSeedLiveRow(t, hbDir, "ps-t-a-live", "prov", "m-alpha", "", heartbeat.PurposeTurn)
@@ -565,6 +584,7 @@ func TestPsStaleModelCauseSlotAtStart(t *testing.T) {
 func TestPsHelp_ScopeAndCrossStorePointer(t *testing.T) {
 	t.Parallel()
 	help := psCmd.Long
+	require.Contains(t, help, "last 10 minutes")
 	require.Contains(t, help, "heartbeat", "help must state the heartbeat scope")
 	require.Contains(t, help, "sessions list --all-stores",
 		"help must point at the cross-store session listing")
@@ -843,7 +863,7 @@ func TestPsScanSourceRetentionCompactTable(t *testing.T) {
 	saved := psScanFunc
 	t.Cleanup(func() { psScanFunc = saved })
 	var entries []heartbeat.Entry
-	psScanFunc = func(ctx context.Context, dir string, visit func(heartbeat.Entry), skip func()) error {
+	psScanFunc = func(ctx context.Context, dir string, showAll bool, visit func(heartbeat.Entry), skip, hidden func()) error {
 		for _, e := range entries {
 			visit(e)
 		}

@@ -119,7 +119,7 @@ func (e *ResponsesWSError) Error() string {
 	if errors.Is(e.cause, context.DeadlineExceeded) {
 		return fmt.Sprintf("responses websocket: %s deadline exceeded (%s)", e.stage, e.state)
 	}
-	return fmt.Sprintf("responses websocket: %s failed (%s)", e.stage, e.state)
+	return fmt.Sprintf("responses websocket: %s failed (%s); see Rush log for details", e.stage, e.state)
 }
 
 // ResponsesWSNoReplay hides provider/network retry classifications after send.

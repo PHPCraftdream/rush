@@ -499,7 +499,7 @@ func TestScanForPS_SkipsMalformedThenVisitsValid(t *testing.T) {
 	}
 	var visited []Entry
 	skips := 0
-	e := ScanForPS(context.Background(), d, func(en Entry) { visited = append(visited, en) }, func() { skips++ })
+	e := ScanForPS(context.Background(), d, true, func(en Entry) { visited = append(visited, en) }, func() { skips++ }, nil)
 	if e != nil || skips != 1 || len(visited) != 1 || visited[0].File != "b_ok.json" || visited[0].State != "idle" || !visited[0].Alive {
 		t.Fatalf("e=%v skips=%d visited=%+v", e, skips, visited)
 	}
@@ -524,7 +524,7 @@ func TestScanForPS_StoppedNotProbed(t *testing.T) {
 	}
 	var visited []Entry
 	skips := 0
-	e := ScanForPS(context.Background(), d, func(en Entry) { visited = append(visited, en) }, func() { skips++ })
+	e := ScanForPS(context.Background(), d, true, func(en Entry) { visited = append(visited, en) }, func() { skips++ }, nil)
 	if e != nil || probes != 0 || skips != 0 || len(visited) != 1 {
 		t.Fatalf("e=%v probes=%d skips=%d visited=%+v", e, probes, skips, visited)
 	}
@@ -545,7 +545,7 @@ func TestScanForPS_OversizedSkipped(t *testing.T) {
 		t.Fatal(err)
 	}
 	visited, skips := 0, 0
-	e := ScanForPS(context.Background(), d, func(Entry) { visited++ }, func() { skips++ })
+	e := ScanForPS(context.Background(), d, true, func(Entry) { visited++ }, func() { skips++ }, nil)
 	if e != nil || visited != 0 || skips != 1 {
 		t.Fatalf("e=%v visited=%d skips=%d", e, visited, skips)
 	}
@@ -568,7 +568,7 @@ func TestScanForPS_NonregularSkipped(t *testing.T) {
 		want = 2
 	}
 	visited, skips := 0, 0
-	e := ScanForPS(context.Background(), d, func(Entry) { visited++ }, func() { skips++ })
+	e := ScanForPS(context.Background(), d, true, func(Entry) { visited++ }, func() { skips++ }, nil)
 	if e != nil || visited != 0 || skips != want {
 		t.Fatalf("e=%v visited=%d skips=%d want=%d", e, visited, skips, want)
 	}

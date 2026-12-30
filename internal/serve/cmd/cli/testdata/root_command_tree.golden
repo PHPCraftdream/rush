@@ -274,6 +274,7 @@ projects du|du
 projects ls|--all||bool|false
 projects ls|--json||bool|false
 projects ls|ls
+projects prune|--data||bool|false
 projects prune|--yes||bool|false
 projects prune|prune
 projects purge|--yes||bool|false
@@ -455,6 +456,7 @@ run|--out||string|
 run|--prompt-file||stringArray|[]
 run|--quiet|q|bool|false
 run|--report-retry||int|1
+run|--reviewer-allow-reduced-output||bool|false
 run|--role||string|
 run|--scope-revert||bool|false
 run|--session|s|string|

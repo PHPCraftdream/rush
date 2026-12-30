@@ -49,7 +49,7 @@ type TurnFailureHost struct {
 	// CodexContextRejected is agent-package codexContextRejectedBeforeOutput.
 	CodexContextRejected func(err error) bool
 	// AwaitingAnswerFinishText is agent-package awaitingAnswerStoppedFinishText.
-	AwaitingAnswerFinishText func(err error, role string) (msg, details string)
+	AwaitingAnswerFinishText func(err error, role, place string) (msg, details string)
 	// BatchReactionStore is the batch cutover reaction store (may be nil).
 	BatchReactionStore func() *session.BatchStore
 }
@@ -214,8 +214,10 @@ func (f *TurnFailureHandler) HandleStreamFailure(
 	defer flushCancel()
 	// Turn-stall abort threshold for finish/tool-result wording (nil-safe).
 	var stallTimeout time.Duration
+	resumePlace := ""
 	if f.Call.CallOptions != nil {
 		stallTimeout = f.Call.CallOptions.TurnStallTimeout
+		resumePlace = f.Call.CallOptions.ResumePlace
 	}
 	// Ensure we finish thinking on error to close the reasoning state.
 	// From here to the final flush below, currentAssistant's Parts are
@@ -312,12 +314,12 @@ func (f *TurnFailureHandler) HandleStreamFailure(
 			stallTimeout,
 			f.SmartModel.ModelCfg.Provider,
 		)
-		body := watchdog.ComposeFinishBody(f.Call.SessionID, cause, f.ToolMaxDuration, f.TimeoutHardCap, f.IdleTimeout, stallTimeout, f.SmartModel.ModelCfg.Provider)
+		body := watchdog.ComposeFinishBody(f.Call.SessionID, cause, f.ToolMaxDuration, f.TimeoutHardCap, f.IdleTimeout, stallTimeout, f.SmartModel.ModelCfg.Provider, resumePlace)
 		(*f.Assistant).AddFinish(message.FinishReasonError, title, body)
 	} else if isCancelErr {
 		(*f.Assistant).AddFinish(message.FinishReasonCanceled, "User canceled request", "")
 	} else if isRunTimeout {
-		title, details := watchdog.RunTimeoutFinishText(context.Cause(f.GenCtx), f.Call.SessionID)
+		title, details := watchdog.RunTimeoutFinishText(context.Cause(f.GenCtx), f.Call.SessionID, resumePlace)
 		(*f.Assistant).AddFinish(message.FinishReasonError, title, details)
 	} else if isStopped {
 		(*f.Assistant).AddFinish(message.FinishReasonError, "Rush stopped", stoppedErr.Error())
@@ -368,7 +370,7 @@ func (f *TurnFailureHandler) HandleStreamFailure(
 		// without this branch the generic `else` below would
 		// overwrite the useful message with a bare "Provider Error:
 		// <terse text>" that drops the resume-time guidance entirely.
-		peakMsg, peakDetails := usagepolicy.PeakHoursStoppedFinishText(err)
+		peakMsg, peakDetails := usagepolicy.PeakHoursStoppedFinishText(err, resumePlace)
 		(*f.Assistant).AddFinish(message.FinishReasonError, peakMsg, peakDetails)
 	} else if errors.As(err, &admissionErr) {
 		// Consent admission denial is TERMINAL (plan A.2-5/A.4-4): it
@@ -385,7 +387,7 @@ func (f *TurnFailureHandler) HandleStreamFailure(
 		if f.Call.CallOptions != nil {
 			role = string(f.Call.CallOptions.ModelRole)
 		}
-		awaitingMsg, awaitingDetails := f.Host.AwaitingAnswerFinishText(err, role)
+		awaitingMsg, awaitingDetails := f.Host.AwaitingAnswerFinishText(err, role, resumePlace)
 		(*f.Assistant).AddFinish(message.FinishReasonError, awaitingMsg, awaitingDetails)
 	} else {
 		// R2-5: this generic finish is the diagnostic path that persists

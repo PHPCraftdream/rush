@@ -65,19 +65,20 @@ const renderModelChip = (m: TReadonly<WireModel>) => (
 interface IProviderRowProps {
   id: string;
   info: TReadonly<ProviderInfo>;
-  onRemove: (id: string, scope: ConfigScope) => void;
+  onRemove: (id: string, scope: ConfigScope) => boolean;
 }
 
 /** Local state of one provider row. */
 interface IProviderRowState {
   expanded: boolean;
   confirmRemove: boolean;
+  removeError: string | null;
   editing: boolean;
 }
 
 /** One provider of the list: summary, edit, and (for custom providers) remove. */
 export class ProviderRow extends AntiHookComponent<IProviderRowProps, IProviderRowState> {
-  public state: IProviderRowState = { expanded: false, confirmRemove: false, editing: false };
+  public state: IProviderRowState = { expanded: false, confirmRemove: false, removeError: null, editing: false };
 
   /** Expands or collapses the model list, when there are models. */
   @bind
@@ -100,27 +101,29 @@ export class ProviderRow extends AntiHookComponent<IProviderRowProps, IProviderR
   /** Asks which scope to remove from. */
   @bind
   protected askRemove(): void {
-    this.setState({ confirmRemove: true });
+    this.setState({ confirmRemove: true, removeError: null });
   }
 
   /** Dismisses the remove prompt. */
   @bind
   protected cancelRemove(): void {
-    this.setState({ confirmRemove: false });
+    this.setState({ confirmRemove: false, removeError: null });
   }
 
   /** Removes the global override. */
   @bind
   protected removeGlobal(): void {
-    this.props.onRemove(this.props.id, "global");
-    this.setState({ confirmRemove: false });
+    if (!this.props.onRemove(this.props.id, "global")) {
+      this.setState({ removeError: "Not connected. Provider was not removed; reconnect and retry." });
+    } else this.setState({ confirmRemove: false, removeError: null });
   }
 
   /** Removes the local override. */
   @bind
   protected removeLocal(): void {
-    this.props.onRemove(this.props.id, "local");
-    this.setState({ confirmRemove: false });
+    if (!this.props.onRemove(this.props.id, "local")) {
+      this.setState({ removeError: "Not connected. Provider was not removed; reconnect and retry." });
+    } else this.setState({ confirmRemove: false, removeError: null });
   }
 
   /**
@@ -150,6 +153,7 @@ export class ProviderRow extends AntiHookComponent<IProviderRowProps, IProviderR
       return (
         <div className="flex items-center gap-1 ml-1">
           <span className="text-xs text-text-subtle">Remove from:</span>
+          {this.state.removeError && <span role="alert" className="text-xs text-red">{this.state.removeError}</span>}
           <button
             onClick={this.removeGlobal}
             title="Remove the global (~/.local/share/rush) override"

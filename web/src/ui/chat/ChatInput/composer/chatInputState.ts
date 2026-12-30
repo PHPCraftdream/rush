@@ -102,8 +102,9 @@ export const flipHistoryOpen = (s: IChatInputState): Pick<IChatInputState, "hist
  *
  * @param s - the composer state
  */
-export const stepHistoryNewer = (s: IChatInputState): Pick<IChatInputState, "histIdx"> => ({
+export const stepHistoryNewer = (s: IChatInputState): Pick<IChatInputState, "histIdx" | "stash"> => ({
   histIdx: Math.max(s.histIdx - 1, 0),
+  stash: s.histIdx === -1 ? s.text : s.stash,
 });
 
 /**
