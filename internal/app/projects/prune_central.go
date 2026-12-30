@@ -104,7 +104,7 @@ func PruneCentralStores(candidates []CentralStorePrune, busy func(string) (strin
 	defer cancel()
 	lock, err := filelock.AcquireFileLockContext(ctx, path+".lock")
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to lock projects file %q: %w", path, err)
+		return nil, nil, fmt.Errorf("failed to lock projects file %s: %w", path, err)
 	}
 	defer lock.Release()
 	mu.Lock()
@@ -333,7 +333,7 @@ func validatePruneRegistration(project Project, registered []Project, original, 
 			return "", statErr
 		}
 		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-			return "", fmt.Errorf("central store %q is not a regular directory", store)
+			return "", fmt.Errorf("central store %s is not a regular directory", store)
 		}
 		entries, readErr := os.ReadDir(store)
 		if readErr != nil {
@@ -350,17 +350,17 @@ func validatePruneRegistration(project Project, registered []Project, original, 
 			continue
 		}
 		if pruneCanonicalPath(other.Path) == pruneCanonicalPath(project.Path) {
-			return fmt.Sprintf("duplicate or aliased registration %q", other.Path), nil
+			return fmt.Sprintf("duplicate or aliased registration %s", other.Path), nil
 		}
 		for _, target := range []string{original, store} {
 			if other.DataDir != "" && prunePathsOverlap(other.DataDir, target) {
-				return fmt.Sprintf("store is shared with registration %q", other.Path), nil
+				return fmt.Sprintf("store is shared with registration %s", other.Path), nil
 			}
 		}
 		pointed, err := datadir.ResolveProjectPointer(other.Path)
 		for _, target := range []string{original, store} {
 			if pointed != "" && prunePathsOverlap(pointed, target) {
-				return fmt.Sprintf("store is pointed to by registration %q", other.Path), nil
+				return fmt.Sprintf("store is pointed to by registration %s", other.Path), nil
 			}
 		}
 		// A pointer to a store that is gone names its target and was compared above.
@@ -452,7 +452,7 @@ func pruneTreeBytes(root string) (int64, error) {
 		return 0, err
 	}
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return 0, fmt.Errorf("store %q is not a regular directory", root)
+		return 0, fmt.Errorf("store %s is not a regular directory", root)
 	}
 	var total int64
 	err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
@@ -460,7 +460,7 @@ func pruneTreeBytes(root string) (int64, error) {
 			return walkErr
 		}
 		if entry.Type()&os.ModeSymlink != 0 {
-			return fmt.Errorf("store contains link %q", path)
+			return fmt.Errorf("store contains link %s", path)
 		}
 		if entry.IsDir() {
 			return nil
@@ -470,7 +470,7 @@ func pruneTreeBytes(root string) (int64, error) {
 			return err
 		}
 		if !info.Mode().IsRegular() {
-			return fmt.Errorf("store contains non-regular file %q", path)
+			return fmt.Errorf("store contains non-regular file %s", path)
 		}
 		total += info.Size()
 		return nil

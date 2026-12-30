@@ -290,7 +290,7 @@ var ErrRelinked = errors.New("project store was relinked")
 // the common folder, neither of them a link, with the project.json of mainRoot.
 func ValidateCentralStore(mainRoot, store string) error {
 	if !filepath.IsAbs(store) || filepath.Clean(store) != store {
-		return fmt.Errorf("central store path %q is not absolute and clean", store)
+		return fmt.Errorf("central store path %s is not absolute and clean", store)
 	}
 	want, err := StorePrunePath(mainRoot)
 	if err != nil {
@@ -298,7 +298,7 @@ func ValidateCentralStore(mainRoot, store string) error {
 	}
 	removing := filepath.Join(filepath.Dir(want), ".removing-"+filepath.Base(want))
 	if !samePrunePath(store, want) && !samePrunePath(store, removing) {
-		return fmt.Errorf("registered data directory %q is not the central store for %q", store, mainRoot)
+		return fmt.Errorf("registered data directory %s is not the central store for %s", store, mainRoot)
 	}
 	for _, dir := range []string{filepath.Dir(store), store} {
 		info, err := os.Lstat(dir)
@@ -306,11 +306,11 @@ func ValidateCentralStore(mainRoot, store string) error {
 			return err
 		}
 		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("central store path contains a link or non-directory at %q", dir)
+			return fmt.Errorf("central store path contains a link or non-directory at %s", dir)
 		}
 	}
 	if !filepath.IsAbs(mainRoot) || filepath.Clean(mainRoot) != mainRoot {
-		return fmt.Errorf("project root %q is not absolute and clean", mainRoot)
+		return fmt.Errorf("project root %s is not absolute and clean", mainRoot)
 	}
 	metadataPath := filepath.Join(store, "project.json")
 	metaInfo, err := os.Lstat(metadataPath)
@@ -318,7 +318,7 @@ func ValidateCentralStore(mainRoot, store string) error {
 		return err
 	}
 	if !metaInfo.Mode().IsRegular() {
-		return fmt.Errorf("central store metadata %q is not a regular file", metadataPath)
+		return fmt.Errorf("central store metadata %s is not a regular file", metadataPath)
 	}
 	data, err := os.ReadFile(metadataPath)
 	if err != nil {
@@ -326,10 +326,10 @@ func ValidateCentralStore(mainRoot, store string) error {
 	}
 	var metadata projectStoreMetadata
 	if err := json.Unmarshal(data, &metadata); err != nil {
-		return fmt.Errorf("read central store metadata %q: %w", metadataPath, err)
+		return fmt.Errorf("read central store metadata %s: %w", metadataPath, err)
 	}
 	if !filepath.IsAbs(metadata.MainRoot) || filepath.Clean(metadata.MainRoot) != metadata.MainRoot || !samePrunePath(canonicalConfigPath(metadata.MainRoot), canonicalConfigPath(mainRoot)) {
-		return fmt.Errorf("central store %q has mismatched project metadata", store)
+		return fmt.Errorf("central store %s has mismatched project metadata", store)
 	}
 	if _, err := os.Lstat(filepath.Join(store, relinkedMarker)); err == nil {
 		return ErrRelinked
