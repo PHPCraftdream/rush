@@ -65,8 +65,6 @@ func TestInstalledRushTemplatesPreserveLivenessAndCallerPolicyContract(t *testin
 		{name: "claude", taskPlaceholder: "$ARGUMENTS", body: func(t *testing.T, root string) string {
 			dir := filepath.Join(root, ".claude", "commands")
 			require.NoError(t, installClaudeCommands(dir))
-			require.NoError(t, writeWrushCommandToDir(dir))
-			require.NoError(t, writeWcrushCommandToDir(dir))
 			wrush := readTemplateFixture(t, filepath.Join(dir, "wrush.md"))
 			wcrush := readTemplateFixture(t, filepath.Join(dir, "wcrush.md"))
 			require.Contains(t, wrush, "absolute paths, subprocesses, other tools, or external workers may still access outside the worktree")
@@ -323,8 +321,7 @@ func TestInstalledWrushAndWcrushRespectParentOwnershipAndCIOnly(t *testing.T) {
 	t.Setenv("USERPROFILE", filepath.Join(temp, "userprofile"))
 
 	claudeDir := filepath.Join(temp, "claude", ".claude", "commands")
-	require.NoError(t, writeWrushCommandToDir(claudeDir))
-	require.NoError(t, writeWcrushCommandToDir(claudeDir))
+	require.NoError(t, installClaudeCommands(claudeDir))
 	wrush := readTemplateFixture(t, filepath.Join(claudeDir, "wrush.md"))
 	wcrush := readTemplateFixture(t, filepath.Join(claudeDir, "wcrush.md"))
 

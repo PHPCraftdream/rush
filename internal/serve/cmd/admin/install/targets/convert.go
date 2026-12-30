@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
 	"gopkg.in/yaml.v3"
 )
 
@@ -33,6 +34,35 @@ var (
 )
 
 const ClaudeSlashCommandSentinel = "<!-- rush-slash-command:v1 -->"
+
+// frontMatterKey matches the only kind of line our front matter ever had.
+var frontMatterKey = regexp.MustCompile(`^[A-Za-z][\w-]*:`)
+
+// IsOwned recognizes the marker only where a released version wrote it: on the
+// first line, or right after the front matter. Text that quotes it stays foreign.
+func IsOwned(data, sentinel string) bool {
+	lines := strings.Split(strings.ReplaceAll(data, "\r\n", "\n"), "\n")
+	switch sentinel {
+	case geminiSlashCommandSentinel:
+		return lines[0] == "# rush-slash-command:v1" || lines[0] == "# crush-slash-command:v1"
+	case ClaudeSlashCommandSentinel:
+	default:
+		return false
+	}
+	header := 0
+	if lines[0] == "---" {
+		header = 1
+		for header < len(lines) && frontMatterKey.MatchString(lines[header]) {
+			header++
+		}
+		if header == len(lines) || lines[header] != "---" {
+			return false
+		}
+		header++
+	}
+	return header < len(lines) &&
+		(lines[header] == ClaudeSlashCommandSentinel || lines[header] == "<!-- crush-slash-command:v1 -->")
+}
 
 // InjectSkillSources installs the canonical sources and the two claude
 // slash-command templates. Production caller: package install's init(), which
@@ -407,8 +437,11 @@ func toMarkdownWcrushCommandMD(target skillTarget, description, body string) (st
 // else's file with the same name). Creates parent directories as needed.
 func writeSentinelledFile(path, sentinelSubstring, content string) error {
 	if data, err := os.ReadFile(path); err == nil {
-		if !strings.Contains(string(data), sentinelSubstring) {
+		if !IsOwned(string(data), sentinelSubstring) {
 			fmt.Fprintf(os.Stderr, "warning: %s exists but does not contain our sentinel — skipping (someone else owns that file)\n", path)
+			return nil
+		}
+		if string(data) == content {
 			return nil
 		}
 	} else if !os.IsNotExist(err) {
@@ -417,7 +450,7 @@ func writeSentinelledFile(path, sentinelSubstring, content string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("mkdir %s: %w", filepath.Dir(path), err)
 	}
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+	if err := fsext.AtomicRewriteFile(path, []byte(content), 0o644); err != nil {
 		return fmt.Errorf("write %s: %w", path, err)
 	}
 	fmt.Fprintf(os.Stderr, "wrote %s\n", path)
@@ -434,7 +467,7 @@ func removeSentinelledFile(path, sentinelSubstring string) error {
 		}
 		return fmt.Errorf("read %s: %w", path, err)
 	}
-	if !strings.Contains(string(data), sentinelSubstring) {
+	if !IsOwned(string(data), sentinelSubstring) {
 		fmt.Fprintf(os.Stderr, "refusing to delete %s — does not look like ours (missing sentinel)\n", path)
 		return nil
 	}
