@@ -102,18 +102,18 @@ test("Offline MCP server toggle reports the failed send", async ({ page }) => {
   await page.clock.install();
   await page.clock.pauseAt(new Date(Date.now() + 60_000));
   await page.evaluate(closeMockSocket);
-  await page.getByTitle("Disable").click();
+  await page.getByTitle("Disable", { exact: true }).click();
   await expect(page.getByRole("alert")).toContainText("Server state was not changed");
   await page.clock.runFor(1_050);
   await page.clock.resume();
   await page.waitForFunction(mockSocketIsOpen, null, { timeout: 5000 });
-  await page.getByTitle("Disable").click();
+  await page.getByTitle("Disable", { exact: true }).click();
   await waitForWSSend(page, "set_mcp_disabled");
   await sendMockWSMessage(page, {
     type: "mcp_state",
     payload: { servers: [{ name: "local-tools", tools: [], disabled: true }] },
   });
-  await expect(page.getByTitle("Enable")).toBeVisible();
+  await expect(page.getByTitle("Enable", { exact: true })).toBeVisible();
 });
 
 // ── Open / close ─────────────────────────────────────────────────────────────
