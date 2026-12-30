@@ -5,6 +5,6 @@ import { ws } from "../../../backend/ws/client";
  *
  * @param path - directory path
  */
-export function removeSkillsPath(path: string): void {
-  ws.send("remove_skills_path", { path });
+export function removeSkillsPath(path: string): boolean {
+  return ws.send("remove_skills_path", { path });
 }
