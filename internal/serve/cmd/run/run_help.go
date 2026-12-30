@@ -182,12 +182,14 @@ Flags: --until-review-pass, --max-attempts
                         models.reviewer is unset. The TOTAL --timeout and
                         --max-cost bound ALL attempts: no attempt starts
                         once the deadline has passed or the session's cost
-                        has reached --max-cost. --on-finish runs once at
-                        the end with the last attempt's values, and
+                        has reached --max-cost. A later pre-attempt refusal
+                        overrides the final exit reason with canceled, timeout,
+                        or max_cost; attempts lists only started attempts.
+                        --on-finish runs once with the last started attempt's
+                        values and the final exit reason.
                         --fail-on-review applies to the last attempt's
                         verdict (exit code 3 when it is "fail"). The final
-                        --json envelope describes the LAST attempt and
-                        additionally carries attempts: [{attempt,
+                        --json envelope carries attempts: [{attempt,
                         exit_reason, review_verdict, duration_ms,
                         cost_usd}] (attempt is 1-based; duration_ms is the
                         attempt's wall clock; cost_usd is the attempt's
@@ -271,8 +273,9 @@ Output modes (mutually exclusive --stream / --json):
                      progress.
                      With --until-review-pass the envelope also carries
                      attempts: [{attempt, exit_reason, review_verdict,
-                     duration_ms, cost_usd}] and every top-level field
-                     describes the LAST attempt.
+                     duration_ms, cost_usd}]; the top-level fields
+                     describe the LAST attempt, except that exit_reason
+                     names what ended the loop before the next one.
 
 Shaping the model's output:
   --format <preset|string>  Appends an in-prompt hint that asks the model

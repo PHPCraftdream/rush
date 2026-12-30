@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -14,6 +17,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/watchdog"
 	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
+	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/stretchr/testify/require"
 )
 
@@ -37,6 +41,7 @@ type wireAttempt struct {
 type wireEnv struct {
 	SessionID     string        `json:"session_id"`
 	ExitReason    string        `json:"exit_reason"`
+	Error         string        `json:"error"`
 	FinalText     string        `json:"final_text"`
 	ReviewVerdict string        `json:"review_verdict"`
 	Attempts      []wireAttempt `json:"attempts"`
@@ -610,4 +615,92 @@ func TestRunUntilPassCancelBetweenAttemptsStops(t *testing.T) {
 	require.False(t, store.pending, "an honoured cancel is one-shot")
 	require.Contains(t, res.Error, "cancelled by user before attempt 2")
 	require.Contains(t, out.String(), "cancelled by user before attempt 2")
+}
+
+// Breaking edit: remove lastRes.ExitReason = preAttemptExitReason(err).
+func TestRunUntilPassPreAttemptRefusalUpdatesReasonOnce(t *testing.T) {
+	for _, reason := range []string{"canceled", "timeout", "max_cost"} {
+		t.Run(reason, func(t *testing.T) {
+			var out bytes.Buffer
+			marker := filepath.Join(t.TempDir(), "hook.txt")
+			hook := `printf '%s\n' "$RUSH_EXIT_REASON" >> ` + shellQuoteRunRole(marker)
+			if runtime.GOOS == "windows" {
+				hook = `echo %RUSH_EXIT_REASON%>> "` + marker + `"`
+			}
+			var cancel context.CancelCauseFunc
+			ctx := context.Background()
+			if reason == "timeout" {
+				ctx, cancel = context.WithCancelCause(ctx)
+				defer cancel(nil)
+			}
+			spentCalls := 0
+			runCalls := 0
+			var sessions coresession.Service
+			if reason == "canceled" {
+				conn, q := cmdtest.NewSessionFactsTestDB(t)
+				sessions = coresession.NewService(q, conn)
+				_, createErr := sessions.CreateWithID(context.Background(), "s-1", "title")
+				require.NoError(t, createErr)
+			}
+			var canceled func(context.Context, string) bool
+			if sessions != nil {
+				canceled = TakeCancel(sessions)
+			}
+			res, err := RunUntilPass(ctx, PassConfig{
+				Output:      &out,
+				Mode:        app.RunModeJSON,
+				Prompt:      "p",
+				SessionID:   "s-1",
+				MaxAttempts: 3,
+				MaxCost:     1,
+				Hook:        hook,
+				Canceled:    canceled,
+				Spent: func(context.Context, string) (float64, bool) {
+					spentCalls++
+					if reason == "max_cost" && spentCalls > 1 {
+						return 1.2, true
+					}
+					return 0.4, true
+				},
+				Run: func(_ context.Context, _ io.Writer, _, _ string, _ bool, _ app.RunMode) (*app.RunResult, error) {
+					runCalls++
+					if reason == "canceled" {
+						require.NoError(t, sessions.RequestCancel(context.Background(), "s-1"))
+					}
+					if cancel != nil {
+						cancel(&watchdog.RunTimeoutCause{Duration: time.Second, Source: "--timeout"})
+					}
+					return fakeResult("s-1", "end_turn", "fail", "r", nil, 0.4), nil
+				},
+			})
+
+			require.Error(t, err)
+			require.NotNil(t, res)
+			require.Equal(t, reason, res.ExitReason)
+			require.NotEmpty(t, res.Error)
+			require.Equal(t, 1, runCalls)
+			require.Len(t, res.Attempts, 1)
+			require.Equal(t, "end_turn", res.Attempts[0].ExitReason)
+			if reason == "canceled" {
+				require.NotNil(t, sessions)
+				pending, checkErr := sessions.IsCancelRequested(context.Background(), "s-1")
+				require.NoError(t, checkErr)
+				require.False(t, pending, "an honoured session cancel is one-shot")
+			}
+			if reason == "max_cost" {
+				require.Equal(t, 2, spentCalls)
+			}
+			if reason == "timeout" {
+				require.ErrorAs(t, err, new(*app.RunTimeoutError))
+			}
+			env := parseEnv(t, out.String())
+			require.Equal(t, reason, env.ExitReason)
+			require.NotEmpty(t, env.Error)
+			require.Len(t, env.Attempts, 1)
+			require.Equal(t, "end_turn", env.Attempts[0].ExitReason)
+			called, readErr := os.ReadFile(marker)
+			require.NoError(t, readErr)
+			require.Equal(t, []string{reason}, strings.Fields(string(called)))
+		})
+	}
 }

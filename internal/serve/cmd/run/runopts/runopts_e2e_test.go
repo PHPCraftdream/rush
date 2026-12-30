@@ -450,6 +450,95 @@ func TestE2EUntilReviewPassFailOnReviewExhausted(t *testing.T) {
 	require.Equal(t, 2, fx.count("m"))
 }
 
+// ---- Regression: --continue cost admission pins the session first ----
+
+// Breaking change: skipping early pinning lets a paid --continue session start another step.
+func TestE2EUntilReviewPassCostAdmissionPinsContinueAndSession(t *testing.T) {
+	fx := newProviderServer(t, func(_ int, _ string, _ []byte, w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, sseCompletion("a", "paid answer"))
+	})
+	workspace, dataDir := setupRunFixture(t, fx.server.URL, true)
+	configPath := filepath.Join(dataDir, "rush.json")
+	configBytes, err := os.ReadFile(configPath)
+	require.NoError(t, err)
+	priced := strings.ReplaceAll(string(configBytes), `"default_max_tokens":128`, `"default_max_tokens":128,"cost_per_1m_in":1000000,"cost_per_1m_out":1000000`)
+	require.Contains(t, priced, `"cost_per_1m_in":1000000`)
+	require.Contains(t, priced, `"cost_per_1m_out":1000000`)
+	require.NoError(t, os.WriteFile(configPath, []byte(priced), 0o600))
+
+	const sessionID = "paid-review-session"
+	_, err = runOne(t, workspace, dataDir, map[string][]string{
+		"role":    {"fast"},
+		"session": {sessionID},
+	}, []string{"create paid history"})
+	require.NoError(t, err)
+	before := fx.count("m")
+	require.Positive(t, before)
+
+	for _, tc := range []struct {
+		name  string
+		flags map[string][]string
+	}{
+		{"continue", map[string][]string{"continue": {"true"}}},
+		{"session", map[string][]string{"session": {sessionID}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flags := map[string][]string{
+				"role":              {"smart"},
+				"until-review-pass": {"true"},
+				"max-cost":          {"0.01"},
+			}
+			for name, values := range tc.flags {
+				flags[name] = values
+			}
+			stdout, runErr := runOne(t, workspace, dataDir, flags, []string{"continue paid work"})
+			require.Error(t, runErr)
+			collapsedErr := strings.Join(strings.Fields(runErr.Error()), " ")
+			require.Contains(t, collapsedErr, "cost budget exhausted")
+			require.Contains(t, collapsedErr, sessionID)
+			require.Empty(t, stdout)
+			require.Equal(t, before, fx.count("m"), "cost refusal must precede the next provider request")
+		})
+	}
+}
+
+// Breaking change: swallowing GetLast failure lets a nonexistent --continue reach admission.
+func TestE2EUntilReviewPassContinueWithoutSessionFailsClosed(t *testing.T) {
+	fx := newProviderServer(t, func(_ int, _ string, _ []byte, w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, sseCompletion("a", "unexpected"))
+	})
+	workspace, dataDir := setupRunFixture(t, fx.server.URL, true)
+
+	_, err := runOne(t, workspace, dataDir, map[string][]string{
+		"role":              {"smart"},
+		"continue":          {"true"},
+		"until-review-pass": {"true"},
+	}, []string{"continue missing session"})
+	require.Error(t, err)
+	require.Contains(t, strings.Join(strings.Fields(err.Error()), " "), "no sessions found to continue")
+	require.Zero(t, fx.count("m"), "failed session lookup must precede the provider")
+}
+
+// Breaking change: requiring a session on fresh runs rejects a valid new run.
+func TestE2EUntilReviewPassFreshRunStillStarts(t *testing.T) {
+	fx := newProviderServer(t, func(_ int, _ string, _ []byte, w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, sseCompletion("a", "fresh answer"))
+	})
+	workspace, dataDir := setupRunFixture(t, fx.server.URL, true)
+
+	stdout, runErr := runOne(t, workspace, dataDir, map[string][]string{
+		"role":              {"smart"},
+		"until-review-pass": {"true"},
+		"max-attempts":      {"1"},
+	}, []string{"fresh work"})
+	require.NoError(t, runErr)
+	require.NotEmpty(t, stdout)
+	require.Positive(t, fx.count("m"), "a run without --continue must still start")
+}
+
 // ---- Test 4: --system-prompt-include persists and is replaced on resume ----
 
 func TestE2ESystemPromptIncludePersistedAndReplacedOnResume(t *testing.T) {

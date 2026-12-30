@@ -29,6 +29,7 @@ import (
 	verifyrows "github.com/PHPCraftdream/rush/internal/serve/cmd/run/verifyrows"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtree"
 	"github.com/PHPCraftdream/rush/internal/store/message"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 )
 
 var runCmd = &cobra.Command{
@@ -393,6 +394,17 @@ var runCmd = &cobra.Command{
 		smartModel, sessionID, useLast, err = runfinish.FoldRoleModel(ctx, a, a.Config().Models, role, modelType, smartModel, sessionID, useLast)
 		if err != nil {
 			return err
+		}
+		// Pin --continue before review-loop cost admission.
+		if runFlags.UntilReviewPass && sessionID == "" && useLast {
+			last, lastErr := a.Sessions.GetLast(ctx)
+			if treestore.IsUnreadable(lastErr) {
+				return fmt.Errorf("cannot tell which session is the last: %w", lastErr)
+			}
+			if lastErr != nil {
+				return fmt.Errorf("no sessions found to continue")
+			}
+			sessionID, useLast = last.ID, false
 		}
 
 		if verbose {

@@ -13,17 +13,16 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config"
 	stopctl "github.com/PHPCraftdream/rush/internal/kit/fs/stopcontrol"
 	verifyrows "github.com/PHPCraftdream/rush/internal/serve/cmd/run/verifyrows"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtree"
 	"github.com/spf13/cobra"
 )
 
 // CheckNewWork refuses new work before commands initialize providers or sessions.
 func CheckNewWork(cmd *cobra.Command) error {
-	stopped, ok, err := stopctl.Check("")
-	if err != nil {
+	if err := checkStop("", func(stopped stopctl.Stop) error {
+		return refuseEarlyNewWork(cmd, stopped)
+	}); err != nil {
 		return err
-	}
-	if ok {
-		return refuseNewWork(cmd, stopped)
 	}
 	if flag := cmd.Flags().Lookup("worktree"); flag != nil && flag.Value.String() != "" {
 		return nil
@@ -33,7 +32,13 @@ func CheckNewWork(cmd *cobra.Command) error {
 	if err != nil {
 		return err
 	}
-	return CheckLocalStop(cmd, cwd, dataFlag(cmd))
+	dataDir, err := config.ResolveDataDirectory(cwd, dataFlag(cmd))
+	if err != nil {
+		return err
+	}
+	return checkStop(dataDir, func(stopped stopctl.Stop) error {
+		return refuseEarlyNewWork(cmd, stopped)
+	})
 }
 
 // CheckNewWorkForLock uses the configured workspace data directory and is checked before queueing.
@@ -148,6 +153,33 @@ func absoluteCwd(cmd *cobra.Command) (string, error) {
 		return "", fmt.Errorf("resolve current directory: %w", err)
 	}
 	return cwd, nil
+}
+
+func refuseEarlyNewWork(cmd *cobra.Command, stopped stopctl.Stop) error {
+	message := stopctl.Format(stopped)
+	jsonMode, _ := cmd.Flags().GetBool("json")
+	if !jsonMode {
+		return StopError{Message: message}
+	}
+	if flag := cmd.Flags().Lookup("out"); flag == nil || strings.TrimSpace(flag.Value.String()) == "" {
+		return writeStoppedEnvelope(cmd, message)
+	}
+	outFiles, err := wtree.ResolveOutFiles(cmd)
+	if err != nil {
+		return err
+	}
+	if outFiles == nil {
+		return writeStoppedEnvelope(cmd, message)
+	}
+	result := app.RunResult{ExitReason: "stopped", Error: message, ToolCalls: []app.ToolCallStat{}, Usage: app.UsageInfo{}}
+	b, err := json.Marshal(result)
+	if err != nil {
+		return err
+	}
+	if err := outFiles.WriteEarlyStop(b, cmd.OutOrStdout()); err != nil {
+		return err
+	}
+	return StopError{Message: message, JSON: true}
 }
 
 func refuseNewWork(cmd *cobra.Command, stopped stopctl.Stop) error {
