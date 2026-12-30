@@ -114,6 +114,64 @@ func TestBatchValuesRunPublishesAndReads(t *testing.T) {
 	require.Equal(t, "10", version(result.RootID+".3"))
 }
 
+// Breaking edit: remove SequentialStopOnFail from decisionOpen.
+func TestBatchValuesSequentialStopClosesLaterPredicates(t *testing.T) {
+	c := newDurableCLI(t, nil)
+	raw, err := json.Marshal(map[string]any{
+		"mode":    "sequential",
+		"on_fail": "stop",
+		"inputs":  map[string]any{"broken": "{"},
+		"items": []any{
+			matrixCommand(map[string]any{"id": "first_broken", "if": "fromJSON(inputs.broken) == true"}, "echo", "UNREACHABLE-FIRST"),
+			matrixCommand(map[string]any{"id": "later_false", "if": "false"}, "echo", "UNREACHABLE-FALSE"),
+			map[string]any{
+				"mode": "parallel",
+				"items": []any{
+					matrixCommand(map[string]any{"id": "nested_broken", "if": "fromJSON(inputs.broken) == true"}, "echo", "UNREACHABLE-NESTED"),
+				},
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	code, stdout, stderr := c.run(t, "", "batch", "run", "-f", c.writeSpec(t, "stop.json", string(raw)), "--json")
+	require.NotEqual(t, 0, code, "the first malformed predicate must fail the batch\nstdout: %s\nstderr: %s", stdout, stderr)
+	var result struct {
+		RootID string       `json:"root_id"`
+		State  string       `json:"state"`
+		Leaves []matrixLeaf `json:"leaves"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(strings.SplitN(stdout, "\n", 2)[0]), &result), "%s\n%s", stdout, stderr)
+	require.Equal(t, "failed", result.State)
+	require.Len(t, result.Leaves, 3)
+	leaves := map[string]matrixLeaf{}
+	for _, leaf := range result.Leaves {
+		leaves[strings.TrimPrefix(leaf.NodeID, result.RootID+".")] = leaf
+	}
+	require.Equal(t, "failed", leaves["1"].State)
+	require.Equal(t, "condition_error", leaves["1"].Code)
+	require.Equal(t, "skipped", leaves["2"].State)
+	require.Empty(t, leaves["2"].Code)
+	require.Equal(t, "skipped", leaves["3.1"].State)
+	require.Empty(t, leaves["3.1"].Code)
+	require.Contains(t, strings.Join(strings.Fields(stdout+"\n"+stderr), " "), "condition_error")
+
+	row := func(node string) string {
+		return c.query(t, `SELECT state || '|' || cause || '|' || outcome_code || '|' || attempts FROM batch_nodes WHERE node_id = ?`, result.RootID+"."+node)
+	}
+	decisionCount := func(node string) string {
+		return c.query(t, `SELECT count(*) FROM batch_logic_decisions WHERE node_id = ?`, result.RootID+"."+node)
+	}
+	require.Equal(t, "failed||condition_error|0", row("1"))
+	require.Equal(t, "skipped|stop_on_fail||0", row("2"))
+	require.Equal(t, "skipped|stop_on_fail||0", row("3.1"))
+	require.Equal(t, "1", decisionCount("1"))
+	require.Equal(t, "0", decisionCount("2"))
+	require.Equal(t, "0", decisionCount("3.1"))
+	require.Equal(t, "failed/condition_error", c.query(t,
+		`SELECT outcome_state || '/' || reason FROM batch_logic_decisions WHERE node_id = ?`, result.RootID+".1"))
+}
+
 // The value is produced in one process and read in the next: the output cache
 // of the producer is gone by then. Fails if the adopted root does not reload
 // the committed outputs (the resume is refused), or loses the root inputs (the

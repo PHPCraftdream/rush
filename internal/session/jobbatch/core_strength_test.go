@@ -268,6 +268,54 @@ func TestCoreSequentialOnFailContinueDoesNotGateLegacySiblings(t *testing.T) {
 	}
 }
 
+// Regression: removing SequentialStopOnFail lets a second broken fromJSON if evaluate in the same drain pass after the first one fails.
+func TestCoreSequentialDecisionErrorStopsSamePassSuccessors(t *testing.T) {
+	inputs, err := logic.ParseInputs([]byte(`{"broken":"{"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := coreTestBatch(ModeSequential, 0,
+		logicTestTaskIf("bad1", logicTestStrptr("fromJSON(inputs.broken) == true")),
+		logicTestTaskIf("bad2", logicTestStrptr("fromJSON(inputs.broken) == true")),
+		logicTestTaskIf("f", logicTestStrptr("false")),
+		coreTestBatch(ModeSequential, 0, logicTestTaskIf("nested", logicTestStrptr("false")), coreTestTask("")))
+	spec.Batch.OnFail, spec.Batch.Inputs = OnFailStop, inputs
+	e := coreTestEngine(t, 4)
+	evaluated := map[ID]int{}
+	e.decisions = &decisionInstrument{observe: func(id ID, _ logic.Outcome, _ string) { evaluated[id]++ }}
+	tr := coreTestSubmit(t, e, "S", spec)
+	if len(tr.Commands) != 0 || len(tr.Logic.Decisions) != 1 || tr.Logic.Decisions[0] != (LogicDecisionRecord{Root: "S", Node: "S.1", State: StateFailed, Reason: codeConditionError}) {
+		t.Fatalf("stop transition commands=%+v decisions=%+v", tr.Commands, tr.Logic.Decisions)
+	}
+	if evaluated["S.1"] != 1 || evaluated["S.2"] != 0 || evaluated["S.3"] != 0 || evaluated["S.4.1"] != 0 {
+		t.Fatalf("stop evaluations %+v", evaluated)
+	}
+	for _, id := range []ID{"S.2", "S.3", "S.4", "S.4.1", "S.4.2"} {
+		v, ok := e.View(id)
+		if !ok || v.State != StateSkipped || v.Cause != CauseStopOnFail || v.Attempts != 0 || v.Token != 0 || v.Outcome.Code != "" {
+			t.Fatalf("stop successor %s: %+v", id, v)
+		}
+	}
+	if v, _ := e.View("S.1"); v.State != StateFailed || v.Outcome.Code != codeConditionError || v.Attempts != 0 || v.Token != 0 {
+		t.Fatalf("unstarted decision error %+v", v)
+	}
+
+	// Continue mode evaluates both broken predicates and records each error.
+	continued := spec
+	continued.Batch = &BatchSpec{Mode: ModeSequential, OnFail: OnFailContinue, Items: spec.Batch.Items[:2], Inputs: spec.Batch.Inputs}
+	cont := coreTestEngine(t, 4)
+	contTr := coreTestSubmit(t, cont, "C", continued)
+	if len(contTr.Logic.Decisions) != 2 {
+		t.Fatalf("continue decisions %+v", contTr.Logic.Decisions)
+	}
+	for i, id := range []ID{"C.1", "C.2"} {
+		v, _ := cont.View(id)
+		if contTr.Logic.Decisions[i] != (LogicDecisionRecord{Root: "C", Node: id, State: StateFailed, Reason: codeConditionError}) || v.State != StateFailed || v.Outcome.Code != codeConditionError || v.Attempts != 0 {
+			t.Fatalf("continue decision %s: view=%+v record=%+v", id, v, contTr.Logic.Decisions[i])
+		}
+	}
+}
+
 // Host-close before a needs consumer is ready: the running first-position
 // producer is stopped, the pending consumer goes terminal host-caused with
 // no decision evaluation and no dispatch, and a later producer report never
