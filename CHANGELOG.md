@@ -8,6 +8,14 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- File tools: a file deleted and created again with `edit` in the same session no longer ends the run; a failure to save the file history is reported to the model instead of ending the run; `write` refuses an existing file it cannot read; the history keeps the original line endings.
+
+- Compacting a conversation no longer loses messages: a summary that was cut off, filtered or empty does not replace the history, and a message pinned while the summary is being written is kept.
+
+- If the folder with the data of a project is unavailable (a disconnected disk, a deleted folder), Rush stops and says how to go on instead of starting an empty history; `rush projects relink` keeps the history of a project that was moved more than once.
+
+- `rush sessions kill`, `cancel` and `reset --force` also cancel the requests of the session waiting in the web queue; before, the next rush process could start the stopped session again. The web UI says how many were canceled.
+
 - The data of a new project (sessions, logs, workspace settings) is kept in the user data directory, `projects/<name>-<hash>`, instead of `<project>/.rush`. Projects that already have data in `.rush` keep it there; nothing is moved. `rush projects store project` keeps a project's data in its own folder, `rush projects store user` undoes that, `rush projects store` shows the folder in use, and `RUSH_PROJECT_STORE=0` keeps the old default for all new projects.
 
 - `rush worktree list`, `remove`, `prune`, `merge` and the publishing commands see live runs of a project whose data is in the user folder; before, they looked only in `<main>/.rush` and could remove the worktree of a live run.
