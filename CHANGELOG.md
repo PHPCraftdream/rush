@@ -8,6 +8,16 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Codex and OpenAI over WebSocket: when the provider refuses a request after it began to answer, the run shows its reason (for example "Request blocked") instead of "protocol failed (streaming)". A policy refusal is never repeated by rush.
+
+- `rush ci wait --rerun-unacquired` never reruns a run that a person cancelled; such checks are reported as `cancelled`, and as `unknown` when GitHub gives no reason.
+
+- `rush ps` shows every live process although thousands of old snapshots lie in its directory; snapshots older than 7 days are removed in the background.
+
+- `rush run --worktree <slug>` without a prompt continues the session of that worktree; every printed resume command contains the flags that lead back to the worktree, its branch and its store.
+
+- `rush projects prune` also lists the data of projects whose folder is gone, with its size and last use; `--yes --data` deletes it. Data that is in use, shared or relinked is kept. `--yes` alone removes registrations only, as before.
+
 - A sequential batch with `on_fail: stop` skips every step after one whose condition cannot be evaluated; before, a later step could end as failed too.
 
 - `rush sessions fork --at N` starts with an empty todo list instead of the tasks that were created after message N.
