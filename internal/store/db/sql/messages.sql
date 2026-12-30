@@ -150,6 +150,16 @@ DELETE FROM messages
 WHERE id = ?
   AND (role != 'assistant' OR finished_at IS NOT NULL OR is_summary_message = 1);
 
+-- name: DeleteMessageForCompaction :execrows
+-- Compaction candidates may have been pinned after the caller selected them.
+-- Keep both the pin check and the existing terminal-write guard inside this
+-- DELETE so a late pin cannot be lost between a read and deletion.
+DELETE FROM messages
+WHERE id = ?
+  AND session_id = ?
+  AND pinned = 0
+  AND (role != 'assistant' OR finished_at IS NOT NULL OR is_summary_message = 1);
+
 -- name: DeleteSessionMessagesByIDs :many
 -- Rerun truncation (message.Service.DeleteTx): unconditional delete of an
 -- explicit id set inside the caller's transaction. RETURNING is the exact

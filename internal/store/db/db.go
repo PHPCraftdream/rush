@@ -309,6 +309,9 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.deleteMessageStmt, err = db.PrepareContext(ctx, deleteMessage); err != nil {
 		return nil, fmt.Errorf("error preparing query DeleteMessage: %w", err)
 	}
+	if q.deleteMessageForCompactionStmt, err = db.PrepareContext(ctx, deleteMessageForCompaction); err != nil {
+		return nil, fmt.Errorf("error preparing query DeleteMessageForCompaction: %w", err)
+	}
 	if q.deleteMessageIfTerminalStmt, err = db.PrepareContext(ctx, deleteMessageIfTerminal); err != nil {
 		return nil, fmt.Errorf("error preparing query DeleteMessageIfTerminal: %w", err)
 	}
@@ -1396,6 +1399,11 @@ func (q *Queries) Close() error {
 	if q.deleteMessageStmt != nil {
 		if cerr := q.deleteMessageStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing deleteMessageStmt: %w", cerr)
+		}
+	}
+	if q.deleteMessageForCompactionStmt != nil {
+		if cerr := q.deleteMessageForCompactionStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing deleteMessageForCompactionStmt: %w", cerr)
 		}
 	}
 	if q.deleteMessageIfTerminalStmt != nil {
@@ -2547,6 +2555,7 @@ type Queries struct {
 	deleteExpiredStagedWebQueueBlobsStmt                 *sql.Stmt
 	deleteFileStmt                                       *sql.Stmt
 	deleteMessageStmt                                    *sql.Stmt
+	deleteMessageForCompactionStmt                       *sql.Stmt
 	deleteMessageIfTerminalStmt                          *sql.Stmt
 	deleteOrphanOutboxEntryIfPendingStmt                 *sql.Stmt
 	deletePermissionStmt                                 *sql.Stmt
@@ -2851,6 +2860,7 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		deleteExpiredStagedWebQueueBlobsStmt:                 q.deleteExpiredStagedWebQueueBlobsStmt,
 		deleteFileStmt:                                       q.deleteFileStmt,
 		deleteMessageStmt:                                    q.deleteMessageStmt,
+		deleteMessageForCompactionStmt:                       q.deleteMessageForCompactionStmt,
 		deleteMessageIfTerminalStmt:                          q.deleteMessageIfTerminalStmt,
 		deleteOrphanOutboxEntryIfPendingStmt:                 q.deleteOrphanOutboxEntryIfPendingStmt,
 		deletePermissionStmt:                                 q.deletePermissionStmt,
