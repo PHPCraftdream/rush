@@ -2,6 +2,7 @@ package fs
 
 import (
 	"context"
+	"database/sql"
 	_ "embed"
 	"errors"
 	"fmt"
@@ -269,18 +270,9 @@ func ProcessMultiEditWithCreation(edit EditContext, params MultiEditParams, call
 			params.FilePath, err)), nil
 	}
 
-	// Update file history
-	_, err = edit.Files.Create(edit.Ctx, sessionID, params.FilePath, "")
-	if err != nil {
-		return fantasy.ToolResponse{}, fmt.Errorf("error creating file history: %w", err)
+	if resp := recordFileChangeHistory(edit.Ctx, edit.Files, edit.Filetracker, sessionID, params.FilePath, "", currentContent); resp.IsError {
+		return resp, nil
 	}
-
-	_, err = edit.Files.CreateVersion(edit.Ctx, sessionID, params.FilePath, currentContent)
-	if err != nil {
-		slog.Error("Error creating file history version", "error", err)
-	}
-
-	edit.Filetracker.RecordRead(edit.Ctx, sessionID, params.FilePath)
 
 	var message string
 	if len(failedEdits) > 0 {
@@ -378,7 +370,7 @@ func ProcessMultiEditExistingFile(edit EditContext, params MultiEditParams, call
 
 	writeContent := currentContent
 
-	if resp, err := commitFileChange(edit, sessionID, params.FilePath, oldContent, writeContent); err != nil {
+	if resp, err := commitFileChange(edit, sessionID, params.FilePath, raw, writeContent); err != nil {
 		return fantasy.ToolResponse{}, err
 	} else if resp.IsError {
 		return resp, nil
@@ -476,6 +468,31 @@ type WriteResponseMetadata struct {
 	Removals  int    `json:"removals"`
 }
 
+func recordFileChangeHistory(ctx context.Context, files history.Service, tracker filetracker.Service, sessionID, filePath, oldContent, newContent string) fantasy.ToolResponse {
+	tracker.RecordRead(ctx, sessionID, filePath)
+	file, err := files.GetByPathAndSession(ctx, filePath, sessionID)
+	if errors.Is(err, sql.ErrNoRows) {
+		file, err = files.Create(ctx, sessionID, filePath, oldContent)
+	}
+	if err != nil {
+		return historyWriteFailure(err)
+	}
+	if file.Content != oldContent {
+		if _, err := files.CreateVersion(ctx, sessionID, filePath, oldContent); err != nil {
+			return historyWriteFailure(err)
+		}
+	}
+	if _, err := files.CreateVersion(ctx, sessionID, filePath, newContent); err != nil {
+		return historyWriteFailure(err)
+	}
+	return fantasy.ToolResponse{}
+}
+
+func historyWriteFailure(err error) fantasy.ToolResponse {
+	slog.Error("File changed on disk, but history was not saved", "error", err)
+	return fantasy.NewTextErrorResponse(fmt.Sprintf("File changed on disk, but history was not saved: %v", err))
+}
+
 const WriteToolName = "write"
 
 func NewWriteTool(
@@ -510,6 +527,7 @@ func NewWriteTool(
 			}
 
 			fileInfo, err := os.Stat(filePath)
+			oldContent := ""
 			if err == nil {
 				if fileInfo.IsDir() {
 					return fantasy.NewTextErrorResponse(fmt.Sprintf("Path is a directory, not a file: %s", filePath)), nil
@@ -517,21 +535,26 @@ func NewWriteTool(
 				if resp, tooLarge := CheckEditFileSize(filePath, fileInfo.Size()); tooLarge {
 					return resp, nil
 				}
-
+				oldBytes, readErr := os.ReadFile(filePath)
+				if readErr != nil {
+					if regularopen.IsFatalOSFailure(readErr) {
+						return fantasy.ToolResponse{}, fmt.Errorf("error reading file: %w", readErr)
+					}
+					return fantasy.NewTextErrorResponse(fmt.Sprintf(
+						"Cannot read %s: %v. Nothing was written. Try again or use a different file.", filePath, readErr)), nil
+				}
+				oldContent = string(oldBytes)
+				if oldContent == params.Content {
+					return fantasy.NewTextErrorResponse(fmt.Sprintf("File %s already contains the exact content. No changes made.", filePath)), nil
+				}
+				if !params.AllowShrink && WriteWouldShrinkFile(len(oldBytes), len(params.Content)) {
+					return fantasy.NewTextErrorResponse(WriteShrinkRefusal(WriteToolName, "edit or multiedit", filePath, len(oldBytes), len(params.Content))), nil
+				}
 				modTime := fileInfo.ModTime().Truncate(time.Second)
 				lastRead := filetracker.LastReadTime(ctx, sessionID, filePath)
 				if modTime.After(lastRead) {
-					// File was modified externally since last read, update the read time to allow the write
 					slog.Warn("File was modified externally since last read, proceeding with write", "file", filePath, "mod_time", modTime.Format(time.RFC3339), "last_read", lastRead.Format(time.RFC3339))
 					filetracker.RecordRead(ctx, sessionID, filePath)
-				}
-
-				oldContent, readErr := os.ReadFile(filePath)
-				if readErr == nil && string(oldContent) == params.Content {
-					return fantasy.NewTextErrorResponse(fmt.Sprintf("File %s already contains the exact content. No changes made.", filePath)), nil
-				}
-				if readErr == nil && !params.AllowShrink && WriteWouldShrinkFile(len(oldContent), len(params.Content)) {
-					return fantasy.NewTextErrorResponse(WriteShrinkRefusal(WriteToolName, "edit or multiedit", filePath, len(oldContent), len(params.Content))), nil
 				}
 			} else if !os.IsNotExist(err) {
 				if regularopen.IsFatalOSFailure(err) {
@@ -543,15 +566,6 @@ func NewWriteTool(
 			}
 
 			dir := filepath.Dir(filePath)
-
-			oldContent := ""
-			if fileInfo != nil && !fileInfo.IsDir() {
-				oldBytes, readErr := os.ReadFile(filePath)
-				if readErr == nil {
-					oldContent = string(oldBytes)
-				}
-			}
-
 			diff, additions, removals := diff.GenerateDiff(
 				oldContent,
 				params.Content,
@@ -622,29 +636,9 @@ func NewWriteTool(
 					filePath, err)), nil
 			}
 
-			// Check if file exists in history
-			file, err := files.GetByPathAndSession(ctx, filePath, sessionID)
-			if err != nil {
-				_, err = files.Create(ctx, sessionID, filePath, oldContent)
-				if err != nil {
-					// Log error but don't fail the operation
-					return fantasy.ToolResponse{}, fmt.Errorf("error creating file history: %w", err)
-				}
+			if resp := recordFileChangeHistory(ctx, files, filetracker, sessionID, filePath, oldContent, params.Content); resp.IsError {
+				return resp, nil
 			}
-			if file.Content != oldContent {
-				// User manually changed the content; store an intermediate version
-				_, err = files.CreateVersion(ctx, sessionID, filePath, oldContent)
-				if err != nil {
-					slog.Error("Error creating file history version", "error", err)
-				}
-			}
-			// Store the new version
-			_, err = files.CreateVersion(ctx, sessionID, filePath, params.Content)
-			if err != nil {
-				slog.Error("Error creating file history version", "error", err)
-			}
-
-			filetracker.RecordRead(ctx, sessionID, filePath)
 
 			result := fmt.Sprintf("File successfully written: %s", filePath)
 			result = fmt.Sprintf("<result>\n%s\n</result>", result)

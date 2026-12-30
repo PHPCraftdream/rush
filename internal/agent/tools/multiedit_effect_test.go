@@ -91,10 +91,12 @@ func TestMultiEditChangedPartialWriteAndHistoryErrorRemainEffectful(t *testing.T
 			}
 			tool := NewMultiEditTool(&mockPermissionService{}, files, &mockEditFileTracker{lastRead: time.Now().Add(time.Hour)}, dir)
 			response, err := runMultiEditEffect(t, tool, path, []MultiEditOperation{{OldString: "alpha", NewString: "new"}, {OldString: "missing", NewString: "bad"}})
+			require.NoError(t, err)
 			if failHistory {
-				require.ErrorIs(t, err, failure)
+				require.True(t, response.IsError)
+				require.Contains(t, response.Content, "File changed on disk, but history was not saved")
+				require.Contains(t, response.Content, failure.Error())
 			} else {
-				require.NoError(t, err)
 				require.False(t, response.IsError)
 				var metadata MultiEditResponseMetadata
 				require.NoError(t, json.Unmarshal([]byte(response.Metadata), &metadata))

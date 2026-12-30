@@ -246,21 +246,9 @@ func CreateNewFile(edit EditContext, filePath, content string, call fantasy.Tool
 			filePath, err)), nil
 	}
 
-	// File can't be in the history so we create a new file history
-	_, err = edit.Files.Create(edit.Ctx, sessionID, filePath, "")
-	if err != nil {
-		// Log error but don't fail the operation
-		return fantasy.ToolResponse{}, fmt.Errorf("error creating file history: %w", err)
+	if resp := recordFileChangeHistory(edit.Ctx, edit.Files, edit.Filetracker, sessionID, filePath, "", content); resp.IsError {
+		return resp, nil
 	}
-
-	// Add the new content to the file history
-	_, err = edit.Files.CreateVersion(edit.Ctx, sessionID, filePath, content)
-	if err != nil {
-		// Log error but don't fail the operation
-		slog.Error("Error creating file history version", "error", err)
-	}
-
-	edit.Filetracker.RecordRead(edit.Ctx, sessionID, filePath)
 
 	return fantasy.WithResponseMetadata(
 		fantasy.NewTextResponse("File created: "+filePath),
@@ -298,13 +286,10 @@ func FindAndReplace(content, old, new string, replaceAll bool) (string, error) {
 }
 
 // commitFileChange writes newContent to filePath, updates the file history,
-// and records the read in the file tracker. Callers must convert line
-// endings before calling this function. It returns a Go error only for
-// contract-level-3 failures — media/resource write errors per
-// regularopen.IsFatalOSFailure, or a history-service failure; any other write or
-// rename refusal comes back as a level-1 text-error response with a nil
-// error, so the model can correct the path and retry. Callers must check
-// both returns and hand an error response straight back to the model.
+// and records the read in the file tracker. oldContent is the exact disk
+// content before the write; callers normalize only for matching and diffs.
+// Disk write failures use the existing error contract. A history failure
+// after a successful disk write is returned as an honest tool response.
 //
 // Fork patch (concurrency): uses fsext.AtomicWriteFile (write-to-tmp +
 // rename) instead of os.WriteFile so a kill -9 / OOM mid-write cannot leave
@@ -333,25 +318,7 @@ func commitFileChange(edit EditContext, sessionID, filePath, oldContent, newCont
 			filePath, writeErr)), nil
 	}
 
-	file, err := edit.Files.GetByPathAndSession(edit.Ctx, filePath, sessionID)
-	if err != nil {
-		_, err = edit.Files.Create(edit.Ctx, sessionID, filePath, oldContent)
-		if err != nil {
-			return fantasy.ToolResponse{}, fmt.Errorf("error creating file history: %w", err)
-		}
-	}
-	if file.Content != oldContent {
-		// User manually changed the content; store an intermediate version.
-		if _, err := edit.Files.CreateVersion(edit.Ctx, sessionID, filePath, oldContent); err != nil {
-			slog.Error("Error creating file history version", "error", err)
-		}
-	}
-	if _, err := edit.Files.CreateVersion(edit.Ctx, sessionID, filePath, newContent); err != nil {
-		slog.Error("Error creating file history version", "error", err)
-	}
-
-	edit.Filetracker.RecordRead(edit.Ctx, sessionID, filePath)
-	return fantasy.ToolResponse{}, nil
+	return recordFileChangeHistory(edit.Ctx, edit.Files, edit.Filetracker, sessionID, filePath, oldContent, newContent), nil
 }
 
 // loadExistingFile stats and reads filePath, validating that it has been
@@ -488,7 +455,7 @@ func DeleteContent(edit EditContext, filePath, oldString string, replaceAll bool
 		return resp, nil
 	}
 
-	if resp, err := commitFileChange(edit, sessionID, filePath, oldContent, writeContent); err != nil {
+	if resp, err := commitFileChange(edit, sessionID, filePath, raw, writeContent); err != nil {
 		return fantasy.ToolResponse{}, err
 	} else if resp.IsError {
 		return resp, nil
@@ -565,7 +532,7 @@ func ReplaceContent(edit EditContext, filePath, oldString, newString string, rep
 		return resp, nil
 	}
 
-	if resp, err := commitFileChange(edit, sessionID, filePath, oldContent, writeContent); err != nil {
+	if resp, err := commitFileChange(edit, sessionID, filePath, raw, writeContent); err != nil {
 		return fantasy.ToolResponse{}, err
 	} else if resp.IsError {
 		return resp, nil
@@ -860,11 +827,9 @@ func FSReplaceExecuteGroup(ctx context.Context, scope permission.FolderScope, fi
 		WorkingDir:  workingDir,
 		Disk:        disk,
 	}
-	resp, err := commitFileChange(editCtx, sessionID, group.Path, oldContent, writeContent)
+	resp, err := commitFileChange(editCtx, sessionID, group.Path, raw, writeContent)
 	if err != nil {
-		// commitFileChange only returns an error for level-3
-		// failures: a fatal write error or a history-service
-		// failure.
+		// commitFileChange only returns an error for fatal write failures.
 		return nil, &FSBatchAbortError{Err: err}
 	}
 	if resp.IsError {

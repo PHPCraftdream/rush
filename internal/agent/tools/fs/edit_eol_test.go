@@ -2,7 +2,7 @@ package fs
 
 import (
 	"context"
-	"errors"
+	"database/sql"
 	"os"
 	"path/filepath"
 	"testing"
@@ -35,11 +35,11 @@ func (h *eolTestHistory) CreateVersion(_ context.Context, _, _, content string) 
 }
 
 func (h *eolTestHistory) Get(context.Context, string) (history.File, error) {
-	return history.File{}, errors.New("not found")
+	return history.File{}, sql.ErrNoRows
 }
 
 func (h *eolTestHistory) GetByPathAndSession(context.Context, string, string) (history.File, error) {
-	return history.File{}, errors.New("not found")
+	return history.File{}, sql.ErrNoRows
 }
 
 func (h *eolTestHistory) ListBySession(context.Context, string) ([]history.File, error) {
