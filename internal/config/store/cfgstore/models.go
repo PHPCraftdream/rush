@@ -195,21 +195,24 @@ func (s *ConfigStore) UpdatePreferredModelsWithAuthority(scope Scope, models map
 	for modelType, model := range models {
 		fields[fmt.Sprintf("models.%s", modelType)] = model
 	}
-	if err := s.SetConfigFieldsWithAuthority(scope, fields, authority); err != nil {
+	reloadSucceeded, err := s.setConfigFieldsAuthorityOutcome(scope, fields, authority)
+	if err != nil {
 		if errors.Is(err, ErrSettingsLocked) || errors.Is(err, ErrWrongPassword) {
 			return err
 		}
 		return fmt.Errorf("failed to update preferred models: %w", err)
 	}
-	s.updateConfig(func(cfgCopy *Config) {
-		cfgCopy.Models = maps.Clone(cfgCopy.Models)
-		if cfgCopy.Models == nil {
-			cfgCopy.Models = make(map[SelectedModelType]SelectedModel, len(models))
-		}
-		for modelType, model := range models {
-			cfgCopy.Models[modelType] = model
-		}
-	})
+	if !reloadSucceeded {
+		s.updateConfig(func(cfgCopy *Config) {
+			cfgCopy.Models = maps.Clone(cfgCopy.Models)
+			if cfgCopy.Models == nil {
+				cfgCopy.Models = make(map[SelectedModelType]SelectedModel, len(models))
+			}
+			for modelType, model := range models {
+				cfgCopy.Models[modelType] = model
+			}
+		})
+	}
 	for modelType, model := range models {
 		if err := s.recordRecentModel(scope, modelType, model); err != nil {
 			return err

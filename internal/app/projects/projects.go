@@ -30,6 +30,8 @@ const registerLockTimeout = 30 * time.Second
 type Project struct {
 	Path         string    `json:"path"`
 	DataDir      string    `json:"data_dir"`
+	PathVolumeID string    `json:"path_volume_id,omitempty"`
+	DataVolumeID string    `json:"data_volume_id,omitempty"`
 	LastAccessed time.Time `json:"last_accessed"`
 }
 
@@ -166,6 +168,8 @@ func Register(workingDir, dataDir string) error {
 	for i, p := range list.Projects {
 		if p.Path == workingDir {
 			list.Projects[i].DataDir = dataDir
+			list.Projects[i].PathVolumeID = registeredVolumeID(workingDir)
+			list.Projects[i].DataVolumeID = registeredVolumeID(dataDir)
 			list.Projects[i].LastAccessed = now
 			found = true
 			break
@@ -176,6 +180,8 @@ func Register(workingDir, dataDir string) error {
 		list.Projects = append(list.Projects, Project{
 			Path:         workingDir,
 			DataDir:      dataDir,
+			PathVolumeID: registeredVolumeID(workingDir),
+			DataVolumeID: registeredVolumeID(dataDir),
 			LastAccessed: now,
 		})
 	}
@@ -226,12 +232,24 @@ func PruneMissing() ([]Project, error) {
 	return removed, saveLocked(list)
 }
 
-// ConfirmedMissing requires both paths absent while their volume roots are accessible.
+// ConfirmedMissing requires both paths absent on the same filesystems recorded at registration.
 func ConfirmedMissing(project Project) bool {
-	return confirmedMissingPath(project.Path) && confirmedMissingPath(project.DataDir)
+	return confirmedMissingPath(project.Path, project.PathVolumeID) && confirmedMissingPath(project.DataDir, project.DataVolumeID)
 }
 
-func confirmedMissingPath(path string) bool {
+func registeredVolumeID(path string) string {
+	info, err := os.Stat(path)
+	if err != nil || !info.IsDir() {
+		return ""
+	}
+	identity, ok := pathVolumeIdentity(path)
+	if !ok {
+		return ""
+	}
+	return identity
+}
+
+func confirmedMissingPath(path, registeredVolumeID string) bool {
 	if path == "" {
 		return false
 	}
@@ -242,9 +260,40 @@ func confirmedMissingPath(path string) bool {
 	if err != nil {
 		return false
 	}
-	root := filepath.VolumeName(abs) + string(os.PathSeparator)
-	info, err := os.Stat(root)
-	return err == nil && info.IsDir()
+	if filepath.VolumeName(abs) != "" {
+		root := filepath.VolumeName(abs) + string(os.PathSeparator)
+		info, err := os.Stat(root)
+		if err != nil || !info.IsDir() {
+			return false
+		}
+		if registeredVolumeID == "" {
+			return true
+		}
+		identity, ok := pathVolumeIdentity(root)
+		return ok && registeredVolumeID == identity
+	}
+	if registeredVolumeID == "" {
+		return false
+	}
+	current := abs
+	for {
+		current = filepath.Dir(current)
+		info, err := os.Stat(current)
+		if err == nil {
+			if !info.IsDir() {
+				return false
+			}
+			identity, ok := pathVolumeIdentity(current)
+			return ok && identity == registeredVolumeID
+		}
+		if !os.IsNotExist(err) {
+			return false
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return false
+		}
+	}
 }
 
 // List returns all tracked projects sorted by last accessed.

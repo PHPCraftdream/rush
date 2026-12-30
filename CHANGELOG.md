@@ -8,6 +8,14 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Web queue: a message lost with the connection is delivered once even if another session was opened meanwhile, messages keep the order they were sent in, and slow answers of the server no longer stop the recovery.
+
+- A session that was interrupted while several tools ran, with a user message sent meanwhile, can be continued; before, strict providers refused its history on every turn. Images returned by parallel tool calls no longer split the results. Text received before a cancelled retry is kept.
+
+- `rush models bump` changes only the effort of the model stored in the chosen scope; before, run in a project with its own model, it replaced the global model for all projects. A global model change in the web UI no longer switches a project that has its own model. `rush models state` RESTORE also restores a role without a tools restriction.
+
+- `rush projects purge` no longer changes the list of projects, names every project whose data cannot be read and then exits with 1; `rush projects prune` keeps the projects of a disk that is not mounted (on Unix a project becomes prunable after its next use with this version).
+
 - File tools: a file deleted and created again with `edit` in the same session no longer ends the run; a failure to save the file history is reported to the model instead of ending the run; `write` refuses an existing file it cannot read; the history keeps the original line endings.
 
 - Compacting a conversation no longer loses messages: a summary that was cut off, filtered or empty does not replace the history, and a message pinned while the summary is being written is kept.

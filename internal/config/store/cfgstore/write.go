@@ -433,9 +433,15 @@ func (s *ConfigStore) SetConfigFieldWithAuthority(scope Scope, key string, value
 // setConfigFieldsAuthority is the core multi-key write; authority carries
 // the per-call trusted-UI exception and only widens the settings-lock veto.
 func (s *ConfigStore) setConfigFieldsAuthority(scope Scope, kv map[string]any, authority SettingsWriteAuthority) error {
+	_, err := s.setConfigFieldsAuthorityOutcome(scope, kv, authority)
+	return err
+}
+
+// setConfigFieldsAuthorityOutcome reports whether auto-reload succeeded.
+func (s *ConfigStore) setConfigFieldsAuthorityOutcome(scope Scope, kv map[string]any, authority SettingsWriteAuthority) (bool, error) {
 	path, err := s.configPath(scope)
 	if err != nil {
-		return fmt.Errorf("%s config path unavailable: %w", settings.SettingsScope(scope), err)
+		return false, fmt.Errorf("%s config path unavailable: %w", settings.SettingsScope(scope), err)
 	}
 	path = slots.WriteTargetSlot(path)
 
@@ -538,7 +544,7 @@ func (s *ConfigStore) setConfigFieldsAuthority(scope Scope, kv map[string]any, a
 			settingsFinalizeEvent(audit, refusedBy, err)
 			settingsEmitEvent(*audit)
 		}
-		return err
+		return false, err
 	}
 	if audit != nil {
 		settingsFinalizeEvent(audit, refusedBy, committedErr)
@@ -547,9 +553,9 @@ func (s *ConfigStore) setConfigFieldsAuthority(scope Scope, kv map[string]any, a
 	if committedErr != nil {
 		if reloadErr := s.autoReloadAfterWrite(context.Background()); reloadErr != nil {
 			slog.Warn("Config file committed but in-memory reconciliation was incomplete", "path", path, "error", reloadErr)
-			return errors.Join(committedErr, reloadErr)
+			return false, errors.Join(committedErr, reloadErr)
 		}
-		return committedErr
+		return false, committedErr
 	}
 
 	// Auto-reload to keep in-memory state fresh after config edits. Runs
@@ -562,12 +568,14 @@ func (s *ConfigStore) setConfigFieldsAuthority(scope Scope, kv map[string]any, a
 	// here, because autoReload's own dedup guard is reloadMu.TryLock(),
 	// not publishMu — see Load's doc comment on why it now also holds
 	// reloadMu for exactly this reason.
+	reloadAttempted := s.workingDir != "" && !s.initializing.Load()
 	if err := s.autoReloadAfterWrite(context.Background()); err != nil {
 		// Log warning but don't fail the write - disk is already updated.
 		slog.Warn("Config file updated but failed to reload in-memory state", "error", err)
+		return false, nil
 	}
 
-	return nil
+	return reloadAttempted, nil
 }
 
 // RemoveConfigField deletes a single key from the config file for the given

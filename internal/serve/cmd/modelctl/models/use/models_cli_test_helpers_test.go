@@ -1,11 +1,14 @@
 package modeluse
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
+	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/spf13/cobra"
+	"github.com/stretchr/testify/require"
 )
 
 var (
@@ -51,6 +54,19 @@ func setupOwnerCommands(t *testing.T) (globalPath string) {
 		owned.cmd.Flags().AddFlagSet(parent.PersistentFlags())
 	}
 	return globalPath
+}
+
+// separateOwnerScopes gives every command one workspace data directory that is
+// not the global one, so that --local and --global are different files.
+func separateOwnerScopes(t *testing.T, globalPath string) (workspace string) {
+	t.Helper()
+	workspace = filepath.Join(filepath.Dir(filepath.Dir(globalPath)), "workspace-data")
+	require.NoError(t, os.MkdirAll(workspace, 0o755))
+	for _, cmd := range []*cobra.Command{ownerUseCmd, ownerStateCmd, ownerBumpCmd} {
+		require.NoError(t, cmd.Flags().Set("data-dir", workspace))
+	}
+	t.Cleanup(func() { _ = db.Release(workspace) })
+	return workspace
 }
 
 func setupOwnerBumpEnv(t *testing.T) (globalPath string) { return setupOwnerCommands(t) }
