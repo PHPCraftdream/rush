@@ -202,6 +202,11 @@ func Register(workingDir, dataDir string) error {
 
 // PruneMissing reloads under Register's lock and removes projects whose working and data paths are both confirmed missing.
 func PruneMissing() ([]Project, error) {
+	return PruneMissingExcept(nil)
+}
+
+// PruneMissingExcept is PruneMissing but preserves registrations named in exclude.
+func PruneMissingExcept(exclude map[string]bool) ([]Project, error) {
 	path := projectsFilePath()
 	ctx, cancel := context.WithTimeout(context.Background(), registerLockTimeout)
 	defer cancel()
@@ -219,7 +224,7 @@ func PruneMissing() ([]Project, error) {
 	kept := make([]Project, 0, len(list.Projects))
 	removed := make([]Project, 0)
 	for _, project := range list.Projects {
-		if ConfirmedMissing(project) {
+		if !exclude[project.Path] && ConfirmedMissing(project) {
 			removed = append(removed, project)
 		} else {
 			kept = append(kept, project)
@@ -234,7 +239,7 @@ func PruneMissing() ([]Project, error) {
 
 // ConfirmedMissing requires both paths absent on the same filesystems recorded at registration.
 func ConfirmedMissing(project Project) bool {
-	return confirmedMissingPath(project.Path, project.PathVolumeID) && confirmedMissingPath(project.DataDir, project.DataVolumeID)
+	return !centralStoreRemoving(project) && confirmedMissingPath(project.Path, project.PathVolumeID) && confirmedMissingPath(project.DataDir, project.DataVolumeID)
 }
 
 func registeredVolumeID(path string) string {

@@ -458,6 +458,7 @@ func prepareExecuteRun(env RunEnv, ctx context.Context, req RunRequest) (_ conte
 		MaxAgentDepth:            maxAgentDepth,
 		AgentDepthSet:            true,
 		ModelRole:                overrides.ModelRole,
+		ResumePlace:              overrides.ResumePlace,
 		RoleContract:             overrides.RoleContract().Clone(),
 		TimeoutExtendsOnProgress: overrides.TimeoutExtendsOnProgress,
 		TimeoutHardCap:           overrides.TimeoutHardCap,
@@ -677,6 +678,7 @@ func buildReviewerPassTurn(env RunEnv, ctx context.Context, primary *agent.CallO
 func reviewerCallOptions(primary *agent.CallOptions) *agent.CallOptions {
 	opts := &agent.CallOptions{
 		ModelRole:                   config.SelectedModelTypeReviewer,
+		ResumePlace:                 primary.ResumePlace,
 		RoleContract:                primary.RoleContract.Clone(),
 		DisableSubAgents:            true,
 		MaxAgentDepth:               primary.MaxAgentDepth,

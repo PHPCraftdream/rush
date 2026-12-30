@@ -523,6 +523,11 @@
           "description": "Automatic reviewer session isolation mode",
           "default": "fresh"
         },
+        "reviewer_allow_reduced_output": {
+          "type": "boolean",
+          "description": "Allow reviewer runs to reduce models.reviewer.max_tokens to the selected model's maximum output when required. Off by default.",
+          "default": false
+        },
         "context_paths": {
           "items": {
             "type": "string",
@@ -675,6 +680,14 @@
           "default": 0,
           "examples": [
             900
+          ]
+        },
+        "run_timeout_summary_lead_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Seconds before the total rush run timeout to request one final root-session summary. Omit for the 300-second default; 0 disables. Positive values under 60 are valid and the effective lead is capped at 10% of the total timeout.",
+          "examples": [
+            60
           ]
         },
         "stream_tool_timeout_seconds": {

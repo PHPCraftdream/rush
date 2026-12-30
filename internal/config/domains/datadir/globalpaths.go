@@ -123,6 +123,9 @@ func cachePathFor(name string) string {
 	return filepath.Join(home.Dir(), ".local", "share", cfgmodel.AppName, name+".json")
 }
 
+// CanonicalPath resolves the links of a path, also of one that does not exist.
+func CanonicalPath(path string) string { return canonicalConfigPath(path) }
+
 // canonicalConfigPath resolves the starting directory before both the git
 // boundary probe and the upward walk. A symlinked working directory can point
 // into a nested repository; walking its lexical parents would otherwise let

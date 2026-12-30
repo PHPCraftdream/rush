@@ -271,6 +271,7 @@ projects du|du
 projects ls|--all||bool|false
 projects ls|--json||bool|false
 projects ls|ls
+projects prune|--data||bool|false
 projects prune|--yes||bool|false
 projects prune|prune
 projects purge|--yes||bool|false
@@ -452,6 +453,7 @@ run|--out||string|
 run|--prompt-file||stringArray|[]
 run|--quiet|q|bool|false
 run|--report-retry||int|1
+run|--reviewer-allow-reduced-output||bool|false
 run|--role||string|
 run|--scope-revert||bool|false
 run|--session|s|string|
@@ -464,6 +466,7 @@ run|--system-prompt-include||stringArray|[]
 run|--system-prompt||string|
 run|--timeout-extends-on-progress||bool|false
 run|--timeout-hard-cap||string|0
+run|--timeout-summary-lead||string|5m0s
 run|--timeout||string|0
 run|--until-review-pass||bool|false
 run|--verbose|v|bool|false

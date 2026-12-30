@@ -331,7 +331,8 @@ type Options struct {
 	AutoPurgeEnabled bool         `json:"auto_purge_enabled,omitempty" jsonschema:"description=Reserved; automatic session-tree cleanup is not currently triggered. Off by default.,default=false"`
 	AutoPurgeMaxAge  string       `json:"auto_purge_max_age,omitempty" jsonschema:"Reserved for future automatic cleanup; minimum 1d.,default=30d,example=45d"`
 	// ReviewerSessionMode isolates automatic reviews in a child session by default; "legacy" restores in-session review.
-	ReviewerSessionMode string `json:"reviewer_session_mode,omitempty" jsonschema:"description=Automatic reviewer session isolation mode,enum=fresh,enum=legacy,default=fresh"`
+	ReviewerSessionMode        string `json:"reviewer_session_mode,omitempty" jsonschema:"description=Automatic reviewer session isolation mode,enum=fresh,enum=legacy,default=fresh"`
+	ReviewerAllowReducedOutput bool   `json:"reviewer_allow_reduced_output,omitempty" jsonschema:"description=Allow reviewer runs to reduce models.reviewer.max_tokens to the selected model's maximum output when required. Off by default.,default=false"`
 
 	ContextPaths         []string    `json:"context_paths,omitempty" jsonschema:"description=Paths to files containing context information for the AI,example=.cursorrules,example=RUSH.md"`
 	GlobalContextPaths   []string    `json:"global_context_paths,omitempty" jsonschema:"description=Paths to files containing global context information for the AI,default=~/.config/rush/RUSH.md,default=~/.config/AGENTS.md"`
@@ -386,6 +387,10 @@ type Options struct {
 	// model may legitimately pause for minutes while reasoning. 0 (the
 	// default when omitted) keeps the 10-minute built-in value.
 	StreamIdleTimeoutSeconds int `json:"stream_idle_timeout_seconds,omitempty" jsonschema:"description=Override the stream watchdog idle timeout in seconds. Default 600 (10 min). Raise further for extreme extended-thinking models that pause longer than 10 min mid-reasoning; lower (e.g. 180) for the old aggressive behaviour. 0 = use default.,default=0,example=900"`
+	// RunTimeoutSummaryLeadSeconds is a non-negative duration lead for the
+	// one-shot root-session summary before total `rush run` timeout. Pointer so
+	// explicit zero disables it while omission keeps the five-minute default.
+	RunTimeoutSummaryLeadSeconds *int `json:"run_timeout_summary_lead_seconds,omitempty" jsonschema:"description=Seconds before the total rush run timeout to request one final root-session summary. Omit for the 300-second default; 0 disables. Positive values under 60 are valid and the effective lead is capped at 10% of the total timeout.,minimum=0,example=60"`
 	// StreamToolTimeoutSeconds bounds the stream watchdog's tool-pause
 	// (never-freeze backstop). The watchdog pauses its idle timer while a
 	// tool executes (between OnToolCall and OnToolResult) so a long

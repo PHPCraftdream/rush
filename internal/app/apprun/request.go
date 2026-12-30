@@ -67,6 +67,12 @@ type RunOverrides struct {
 	// (markdown fence + prose preamble removal); the unstripped
 	// original is preserved in RunResult.AssistantNotes.
 	DisableSubAgents bool
+	// ReviewerDecision carries the CLI's one-time output-limit admission.
+	// Library callers may leave it nil for App admission to decide normally.
+	ReviewerDecision *ReviewerDecision
+	// ReviewerAllowReducedOutput opts this invocation into a lower reviewer
+	// output-token limit when models.reviewer.max_tokens exceeds the model cap.
+	ReviewerAllowReducedOutput bool
 	// AutomaticReviewerPass marks the review turn rush starts by itself,
 	// which must not ask the operator anything.
 	AutomaticReviewerPass bool
@@ -222,6 +228,10 @@ type RunOverrides struct {
 	// (RunNonInteractive takes parameters directly, not a RunRequest).
 	// Empty = unspecified.
 	Origin message.Origin
+	// ResumePlace holds the flags that lead a printed resume command to this
+	// run's worktree and store (" --worktree lane"), quoted, with a leading
+	// space; empty for a run in the current checkout.
+	ResumePlace string
 	// SlotWaitMs is how long this invocation waited for a machine-wide run
 	// slot before starting (0 = no wait). The CLI run gate sets it; the run
 	// loop copies it into the envelope's additive slot_wait_ms field.

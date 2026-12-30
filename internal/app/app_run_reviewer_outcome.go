@@ -141,7 +141,7 @@ func reviewerSessionMode(cfg *config.Config) string {
 
 func runFreshReviewerTurn(env RunEnv, ctx context.Context, parentID string, basis *review.ReviewBasis, report string, overrides RunOverrides, failIfBusy bool, stderr io.Writer) (*RunResult, error) {
 	childID, result, resultErr := runFreshReviewerPhase(env, ctx, parentID, basis, report, 1, overrides, failIfBusy, stderr)
-	setReviewerResumeSession(result, resultErr, parentID, runRoleName(overrides))
+	setReviewerResumeSession(result, resultErr, resumeCommand(overrides, parentID))
 	if result == nil {
 		result = &RunResult{SessionID: parentID}
 	}
@@ -323,7 +323,7 @@ func runFreshReviewerPhase(env RunEnv, ctx context.Context, parentID string, bas
 	req := RunRequest{Prompt: prompt, Overrides: reviewerOverrides, Mode: RunModeJSON, ContinueSessionID: child.ID, Stdout: io.Discard, Stderr: stderr}
 	req.SetLoopControls(RunLoopControls{CaptureResult: true, DrainTurn: true, DeferReviewer: true})
 	res, runErr := executeRun(env, reviewCtx, req)
-	setReviewerResumeSession(res, runErr, parentID, runRoleName(overrides))
+	setReviewerResumeSession(res, runErr, resumeCommand(overrides, parentID))
 	if runErr != nil {
 		if res == nil {
 			res = &RunResult{SessionID: parentID}
@@ -825,23 +825,15 @@ type RunTimeoutError struct {
 func (e *RunTimeoutError) Error() string { return e.Cause.Error() }
 func (e *RunTimeoutError) Unwrap() error { return e.Cause }
 
-func runResumeRole(role string) string {
-	return shellQuoteRunRole(role)
-}
-
 // classifyRunTimeout maps an owned run deadline onto the timeout exit: the
 // envelope gains the timeout reason/error/resume metadata and the caller gets
 // a *RunTimeoutError. A clean invocation outcome (err == nil with an envelope)
 // keeps its answer in the envelope and is flagged CommittedResult on the
 // error, so the loop can still adopt it; failed or envelope-less turns are
 // never marked committed.
-func classifyRunTimeout(ctx context.Context, final *RunResult, err error, sessionID, role string) (*RunResult, error) {
+func classifyRunTimeout(ctx context.Context, final *RunResult, err error, sessionID, resume string) (*RunResult, error) {
 	if ctx.Err() == nil {
 		return final, err
-	}
-	resume := ""
-	if sessionID != "" {
-		resume = fmt.Sprintf("rush run --role %s --session %s", runResumeRole(role), sessionID)
 	}
 	// Idempotent: several defers classify (the loop exit, both ExecuteRun
 	// defers). A repeat keeps the error, and so its CommittedResult, but

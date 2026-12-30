@@ -14,6 +14,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/clibridge"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
+	"github.com/PHPCraftdream/rush/internal/agent/timeoutsummary"
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
 	"github.com/PHPCraftdream/rush/internal/app/apprun"
 	batchsession "github.com/PHPCraftdream/rush/internal/session"
@@ -52,6 +53,16 @@ func (l *cliLoop) retryTransientRead(start *time.Time, what string, err error) e
 		return l.ctx.Err()
 	}
 	return nil
+}
+
+// waitForHint waits for news of the open work, or until the final summary has
+// to be asked for; the stored request then is the work of the next decision.
+func (l *cliLoop) waitForHint(until time.Time) {
+	var notices *batchsession.SessionNoticeStore
+	if l.env.NoticeStore != nil {
+		notices = l.env.NoticeStore()
+	}
+	l.source.WaitForHint(l.ctx, l.sessionID, timeoutsummary.BeforeWait(l.ctx, l.sessionID, notices, until))
 }
 
 // cliOpenWorkNamed bounds how many running rows one heartbeat line names.
@@ -685,7 +696,7 @@ func (l *cliLoop) quotaPhase() cliStepResult {
 	if l.final == nil {
 		l.final = &RunResult{SessionID: l.sessionID, ToolCalls: []ToolCallStat{}}
 	}
-	l.final.ResumeCommand = fmt.Sprintf("rush run --role %s --session %s", l.resumeRole(), l.sessionID)
+	l.final.ResumeCommand = resumeCommand(l.overrides, l.sessionID)
 	if !l.quota.reset.IsZero() {
 		l.final.QuotaResetAt = l.quota.reset.Format(time.RFC3339)
 	}
@@ -833,11 +844,6 @@ func quotaRowExports(row appbatch.QuotaWorkRow, terminalAtLatch map[string]bool)
 // quotaTerminalState is the loop's view of quotaRowTerminal.
 func (l *cliLoop) quotaTerminalState(state string) bool {
 	return quotaRowTerminal(state)
-}
-
-// resumeRole returns the active role used to reproduce this run.
-func (l *cliLoop) resumeRole() string {
-	return runResumeRole(runRoleName(l.overrides))
 }
 
 // noticePaced prints one stderr line per failed attempt, naming the error and

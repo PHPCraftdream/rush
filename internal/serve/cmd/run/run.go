@@ -17,6 +17,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
+	"github.com/PHPCraftdream/rush/internal/agent/timeoutsummary"
 	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/app/apprun"
 	"github.com/PHPCraftdream/rush/internal/config"
@@ -99,7 +100,8 @@ var runCmd = &cobra.Command{
 			// request, to override peak hours. An agent that adds this flag
 			// without an explicit human instruction is violating the
 			// operator's intent.
-			allowPeakHours, _ = cmd.Flags().GetBool("allow-peak-hours")
+			allowPeakHours, _             = cmd.Flags().GetBool("allow-peak-hours")
+			allowReducedReviewerOutput, _ = cmd.Flags().GetBool("reviewer-allow-reduced-output")
 			// Fork patch (quota wait): --wait-quota-reset waits out a hard
 			// provider quota whose reset instant is known and inside the run's
 			// remaining cap, then continues the same session.
@@ -305,9 +307,14 @@ var runCmd = &cobra.Command{
 
 		// Both run deadlines carry their owned cause through graceful cleanup.
 		// Only a process still alive past hardKillGrace is force-killed.
+		runSummaryTotal := timeoutDur
+		if runSummaryTotal <= 0 {
+			runSummaryTotal = resolveDefaultHardTimeout(os.Getenv("RUSH_RUN_DEFAULT_HARD_TIMEOUT"))
+		}
 		var stopDeadline func()
 		ctx, stopDeadline = installRunDeadline(ctx, timeoutDur, runfinish.StopTreesThenExit(clijournal.ExitWithAudit))
 		defer stopDeadline()
+		deadline, hasDeadline := ctx.Deadline()
 
 		// Fork patch (worktree delegation): --worktree resolves or
 		// creates <main>/worktrees/<slug>, chdirs the run into it,
@@ -365,6 +372,21 @@ var runCmd = &cobra.Command{
 			return err
 		}
 		defer a.Shutdown()
+		if !a.Config().IsConfigured() {
+			return fmt.Errorf("no providers configured - please run 'rush' to set up a provider interactively")
+		}
+		// Decided once, for all attempts and turns of this run.
+		decision, refusal := apprun.ResolveReviewerOutputDecision(a.Config(), app.RunRequest{Stderr: os.Stderr, Overrides: app.RunOverrides{
+			ModelRole: modelType, RequestedRole: runfinish.RequestedRunRole(role), SmartModel: smartModel,
+			ReviewerAllowReducedOutput: allowReducedReviewerOutput,
+		}})
+		if refusal != nil {
+			return reviewerOutputRefusal(asJSON, refusal)
+		}
+		if decision == nil {
+			decision = &apprun.ReviewerDecision{}
+		}
+
 		// Fork patch (quota resume B): true only when the explicit --session
 		// id resolved to an existing session below.
 		sessionResolved := false
@@ -382,8 +404,19 @@ var runCmd = &cobra.Command{
 				sessionResolved = true
 			}
 		}
-		if !a.Config().IsConfigured() {
-			return fmt.Errorf("no providers configured - please run 'rush' to set up a provider interactively")
+		var configuredTimeoutSummaryLead *int
+		if a.Config().Options != nil {
+			configuredTimeoutSummaryLead = a.Config().Options.RunTimeoutSummaryLeadSeconds
+		}
+		timeoutSummaryFlag := cmd.Flags().Lookup("timeout-summary-lead")
+		timeoutSummaryLead, err := resolveTimeoutSummaryLead(timeoutSummaryFlag.Value.String(), timeoutSummaryFlag.Changed, os.Getenv(runTimeoutSummaryLeadEnv), configuredTimeoutSummaryLead)
+		if err != nil {
+			return fmt.Errorf("--timeout-summary-lead: %w", err)
+		}
+		if hasDeadline {
+			if trigger, enabled := timeoutSummaryTrigger(deadline, runSummaryTotal, timeoutSummaryLead); enabled {
+				ctx = timeoutsummary.WithTrigger(ctx, trigger)
+			}
 		}
 		// Turn-stall abort policy: --stall-timeout (0 = off) feeds the
 		// config knob the run's CallOptions resolution reads.
@@ -421,11 +454,12 @@ var runCmd = &cobra.Command{
 			// with no prompt text continues the unfinished turn with the
 			// built-in continuation prompt; an unknown or absent session id
 			// keeps today's error.
-			if requestedSession != "" && sessionResolved {
+			// The session of --worktree defaults to the slug and counts too.
+			if sessionResolved && (requestedSession != "" || worktreeSlug != "") {
 				prompt = apprun.ContinueUnfinishedPrompt
 				fmt.Fprintf(os.Stderr, "rush run: no prompt given; continuing session %s with the built-in continuation\n", sessionID)
 			} else {
-				return fmt.Errorf("no prompt provided")
+				return noPromptError(role, resumePlace(cmd, worktreeSlug), requestedSession)
 			}
 		}
 
@@ -465,6 +499,7 @@ var runCmd = &cobra.Command{
 			RoleSmart:                   roleSmart,
 			RequestedRole:               runfinish.RequestedRunRole(role),
 			ModelRole:                   modelType,
+			ResumePlace:                 resumePlace(cmd, worktreeSlug),
 			DisableSubAgents:            agentsDisable,
 			MaxAgentDepth:               &maxAgentDepth,
 			StripJSONFences:             formatFlag == "json" || strings.HasPrefix(formatFlag, "json-schema:"),
@@ -488,6 +523,7 @@ var runCmd = &cobra.Command{
 			WriteScope:                  scopeCfg.Scope,
 			WriteDeny:                   scopeCfg.Deny,
 			ScopeRevert:                 scopeCfg.Revert,
+			ReviewerDecision:            decision,
 		}
 		if wt != nil {
 			overrides.CopiedFiles = wt.copiedFiles
@@ -513,7 +549,7 @@ var runCmd = &cobra.Command{
 					if !runFlags.UntilReviewPass {
 						return a.RunNonInteractiveWithResult(ctx, out, prompt, overrides, hideSpinner, mode, sessionID, useLast)
 					}
-					return runopts.RunUntilPass(ctx, runopts.PassConfig{Output: out, Mode: mode, Prompt: prompt, SessionID: sessionID, UseLast: useLast, Role: role, MaxAttempts: runFlags.MaxAttempts, MaxCost: overrides.MaxCost, Hook: passHook, Canceled: runopts.TakeCancel(a.Sessions), Spent: func(c context.Context, id string) (float64, bool) {
+					return runopts.RunUntilPass(ctx, runopts.PassConfig{Output: out, Mode: mode, Prompt: prompt, SessionID: sessionID, UseLast: useLast, Role: role, ResumePlace: overrides.ResumePlace, MaxAttempts: runFlags.MaxAttempts, MaxCost: overrides.MaxCost, Hook: passHook, Canceled: runopts.TakeCancel(a.Sessions), Spent: func(c context.Context, id string) (float64, bool) {
 						spent, spendErr := a.Sessions.SubtreeBudget(c, id)
 						return spent, spendErr == nil
 					}, StopCheck: func() error { return checkQuietStop(cmd, a.Config().Options.DataDirectory) }, Run: func(c context.Context, w io.Writer, p, id string, ul bool, m app.RunMode) (*app.RunResult, error) {
@@ -575,6 +611,7 @@ func NewRunCmd() *cobra.Command {
 		runCmd.Flags().Bool("stream", false, "Stream every assistant token to stdout. Default is terse: tool-call names on stderr + final answer on stdout.")
 		runCmd.Flags().Bool("json", false, "Emit one JSON object on stdout summarising the run (session_id, final_text, tool_calls, usage, duration, exit_reason). Mutually exclusive with --stream.")
 		runCmd.Flags().String("timeout", "0", "Abort the whole run after this total wall-clock duration (e.g. 30s, 5m, 900 — plain number = seconds), including active work and waits. On deadline Rush requests graceful cancellation; if the process remains alive 60s later, the hard backstop force-exits it. Default 0 means no explicit deadline, but a 6h total default cap still applies; streaming progress does not reset it. RUSH_RUN_DEFAULT_HARD_TIMEOUT overrides that cap. See --idle-timeout for the separate inactivity backstop.")
+		runCmd.Flags().String("timeout-summary-lead", defaultTimeoutSummaryLead.String(), "Request one final summary before total timeout (e.g. 30s, 5m, 300 — plain number = seconds), capped at 10% of total; positive values under 1m are valid. 0 disables. RUSH_RUN_TIMEOUT_SUMMARY_LEAD overrides the config value when this flag is not set; otherwise options.run_timeout_summary_lead_seconds supplies the value (omission defaults to 5m; explicit 0 disables). Shared across review retries.")
 		runCmd.Flags().String("idle-timeout", "15m", "End the run if the agent produces no activity (no streamed output, no tool call/result) for this long — a stuck tool call still counts as activity and is bounded separately. Terminal: unlike a provider stall on other rush entry points, this never silently retries. e.g. 5m, 900, 0 to disable. Default 15m.")
 		runCmd.Flags().Duration("stall-timeout", 30*60*time.Second, "Abort a turn that has made no durable progress (tool call/result, step finish, checkpoint) for this long (turn-stall abort policy). Default 30m; 0 disables the abort.")
 		runCmd.Flags().StringP("model", "m", "", "Model to use. Accepts 'model' or 'provider/model' to disambiguate models with the same name across providers; append @low|medium|high to set reasoning effort")
@@ -616,6 +653,7 @@ func NewRunCmd() *cobra.Command {
 		// violating the operator's intent.
 		runCmd.Flags().Bool("allow-peak-hours", false, `Bypass the per-provider peak_hours refusal for this single invocation only. WARNING: this flag must NEVER be added by an orchestrating agent on its own initiative — only pass it when a human operator has explicitly asked, in this specific request, to override peak hours. An agent that adds this flag without an explicit human instruction is violating the operator's intent. There is no persistent config-level equivalent; the override is conscious and one-off by design.`)
 		runCmd.Flags().Bool("wait-quota-reset", false, "When a hard provider quota hits and its reset instant is known and inside the run's remaining total cap, wait it out with no provider calls and continue the same session with a fixed continuation prompt, instead of exiting provider_limit.")
+		runCmd.Flags().Bool("reviewer-allow-reduced-output", false, "Allow reviewer output to be reduced to the selected model's catalog maximum when models.reviewer.max_tokens exceeds it. The run envelope records reviewer_output_reduced=true.")
 		runCmd.Flags().Bool("no-supervision", false, "Disable the periodic root-session supervision check-in for this run (default on, fires after 5m of chat silence while background jobs/delegations are still open; never fires with no open work or mid-turn).")
 		runCmd.Flags().String("supervision-interval", "", "Override the supervision check-in's initial/reset silence interval (e.g. 10m, 600 — plain number = seconds). Empty = config's supervision_interval_minutes or the built-in 5m default.")
 		runCmd.Flags().String("job-timeout", "", "Default wall-clock deadline for background bash/run_command jobs that pass no explicit timeout (e.g. 2m, 90s — plain number = seconds). Empty = safe default wall 30m plus a 10m idle guard terminating a job with no output AND no process-tree CPU/IO progress; 0, 0s or off disables both limits; an explicit wall overrides the wall only and keeps the idle guard (config's background_job_default_timeout_seconds and background_job_idle_timeout_seconds can also set them; 0 or negative = off; no new flag). A per-call timeout always wins.")

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/app"
+	"github.com/PHPCraftdream/rush/internal/app/apprun/review"
 	"github.com/PHPCraftdream/rush/internal/config"
 	cliout "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/out"
 	wtree "github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtree"
@@ -63,6 +64,37 @@ func explicitRunDataDir(cmd *cobra.Command) bool {
 		flag = cmd.Flags().Lookup("data-dir")
 	}
 	return flag != nil && flag.Changed
+}
+
+// resumePlace returns apprun.RunOverrides.ResumePlace of a --worktree run.
+func resumePlace(cmd *cobra.Command, slug string) string {
+	if slug == "" {
+		return ""
+	}
+	branch, _ := cmd.Flags().GetString("branch")
+	place := review.ResumePlace(slug, branch)
+	if explicitRunDataDir(cmd) {
+		dir, _ := cmd.Flags().GetString("data-dir")
+		return place + " --data-dir " + review.ShellQuoteRole(dir)
+	}
+	if isolated, _ := cmd.Flags().GetBool("isolated-store"); isolated {
+		place += " --isolated-store"
+	}
+	return place
+}
+
+// noPromptError names what a run without a prompt needs.
+func noPromptError(role, place, session string) error {
+	start := "rush run --role " + review.ShellQuoteRole(role) + place
+	why := "a run without a prompt continues an existing session, and none was named"
+	if session != "" {
+		start += " --session " + review.ShellQuoteRole(session)
+		why = fmt.Sprintf("session %q does not exist yet", session)
+	} else if place != "" {
+		why = "this worktree has no session to continue yet"
+	}
+	return fmt.Errorf("no prompt provided: %s. To start new work: %s \"<prompt>\". To continue: %s, or --worktree <slug> for the session of a worktree; `rush sessions list` shows the existing ones",
+		why, start, review.ResumeCommand(role, "", ""))
 }
 
 // validateMirrorSessionID rejects session ids that could escape the
