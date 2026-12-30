@@ -176,7 +176,7 @@ func TestTimeoutSummaryWaitingRunUsesLiveChildSnapshot(t *testing.T) {
 	due := base.Add(time.Hour)
 	var clock atomic.Int64
 	clock.Store(base.UnixNano())
-	ctx := timeoutsummary.WithClock(timeoutsummary.WithTrigger(t.Context(), due), func() time.Time {
+	ctx := timeoutsummary.WithClock(timeoutsummary.WithTrigger(loopCtx(t), due), func() time.Time {
 		return time.Unix(0, clock.Load())
 	})
 
@@ -208,7 +208,7 @@ func TestTimeoutSummaryWaitingRunUsesLiveChildSnapshot(t *testing.T) {
 	case body = <-secondBody:
 	case got := <-runDone:
 		t.Fatalf("the run ended without the request: %+v, %v", got.result, got.err)
-	case <-t.Context().Done():
+	case <-ctx.Done():
 		t.Fatal("the waiting root was not asked")
 	}
 	require.Equal(t, 1, strings.Count(string(body), "TIMEOUT SUMMARY REQUEST:"))

@@ -700,11 +700,11 @@ func (e *Engine) decisionOpen(n *treeNode) bool {
 		}
 		if p.view.Mode == ModeSequential {
 			for _, c := range p.children {
-				if !c.view.State.Terminal() {
-					if c != child {
-						return false
-					}
+				if c == child {
 					break
+				}
+				if !c.view.State.Terminal() || SequentialStopOnFail(p.view.Mode, p.view.OnFail, c.view.State) {
+					return false
 				}
 			}
 		}

@@ -8,6 +8,24 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Codex and OpenAI over WebSocket: when the provider refuses a request after it began to answer, the run shows its reason (for example "Request blocked") instead of "protocol failed (streaming)". A policy refusal is never repeated by rush.
+
+- `rush ci wait --rerun-unacquired` never reruns a run that a person cancelled; such checks are reported as `cancelled`, and as `unknown` when GitHub gives no reason.
+
+- `rush ps` shows every live process although thousands of old snapshots lie in its directory; snapshots older than 7 days are removed in the background.
+
+- `rush run --worktree <slug>` without a prompt continues the session of that worktree; every printed resume command contains the flags that lead back to the worktree, its branch and its store.
+
+- `rush projects prune` also lists the data of projects whose folder is gone, with its size and last use; `--yes --data` deletes it. Data that is in use, shared or relinked is kept. `--yes` alone removes registrations only, as before.
+
+- A sequential batch with `on_fail: stop` skips every step after one whose condition cannot be evaluated; before, a later step could end as failed too.
+
+- `rush sessions fork --at N` starts with an empty todo list instead of the tasks that were created after message N.
+
+- A pinned tool result stays visible to the model after the conversation is compacted; before, it was dropped because the call it answered had been deleted.
+
+- Web UI: a pasted copy of a job notice is an ordinary message; every session keeps its own draft; a path in the settings is not lost when the connection is down.
+
 - `rush sessions cost --by day` and `--by session` use the time of the whole session tree; the queue keeps small `--max-cost` limits exactly; `rush sessions gc` and `--since` refuse an age that is out of range.
 
 - MCP tools: large integers in the arguments reach the server exactly; a schema keeps the conditions that stand next to a `$ref`, and a property whose reference is not expanded keeps its type instead of becoming an object.

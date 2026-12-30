@@ -135,18 +135,10 @@ func TestReviewErrorEnvelopeWireShape(t *testing.T) {
 	require.Contains(t, string(out), `"review_error":"reviewer pass failed: boom"`)
 }
 
-// TestReviewerOutputLimitWarningAtRunStart pins the run-start warning
-// (internal/app/apprun/gates.go ReviewerOutputLimitWarning). State is built
-// through the REAL config loader (config.Load over an isolated
-// RUSH_GLOBAL_DATA rush.json with network discovery disabled via
-// config.WithDiscoveryProviders()) — the same path `rush run` uses — never
-// a hand-built *config.Config: the loader is what applies the documented
-// facts (DefaultMaxTokens 131072 on zai/glm-5.4), so this proves the
-// warning fires against post-load state. The operator max_tokens 200000
-// (the jsonschema maximum, internal/config/model/config.go:117) stays
-// unclamped in cfg.Models — that raw configured value versus the clamp's
-// reduced value is exactly what the warning reports.
-func TestReviewerOutputLimitWarningAtRunStart(t *testing.T) {
+// TestReviewerOutputDecisionRefusesOverLimitAndAcceptsReduction pins the
+// shared decision against the loader's documented zai/glm-5.4 cap (131072).
+// Breaking-change guard: configured model facts cap reviewer output at 131072.
+func TestReviewerOutputDecisionRefusesOverLimitAndAcceptsReduction(t *testing.T) {
 	tmp := t.TempDir()
 	workingDir := t.TempDir()
 	t.Setenv("RUSH_GLOBAL_DATA", tmp)
@@ -169,11 +161,17 @@ func TestReviewerOutputLimitWarningAtRunStart(t *testing.T) {
 	require.True(t, ok, "loader must expose the configured reviewer slot")
 	require.Equal(t, int64(200000), reviewer.MaxTokens)
 
-	warning := apprun.ReviewerOutputLimitWarning(cfg)
-	require.NotEmpty(t, warning, "configured 200000 above the 131072 cap must warn")
-	require.Contains(t, warning, "glm-5.4")
-	require.Contains(t, warning, "131072")
-	require.Contains(t, warning, "reduced")
+	decision := apprun.ReviewerOutputDecision(cfg, config.SelectedModelTypeReviewer, false)
+	require.Error(t, decision.Err)
+	require.Empty(t, decision.Warning, "refusal must not carry a reducing warning")
+	require.Contains(t, decision.Err.Error(), "reviewer_output_limit")
+	require.Contains(t, decision.Err.Error(), "models.reviewer.max_tokens=200000")
+	require.Contains(t, decision.Err.Error(), "131072")
+	accepted := apprun.ReviewerOutputDecision(cfg, config.SelectedModelTypeReviewer, true)
+	require.NoError(t, accepted.Err)
+	require.Contains(t, accepted.Warning, "glm-5.4")
+	require.Contains(t, accepted.Warning, "131072")
+	require.Contains(t, accepted.Warning, "reduced")
 
 	// The warning derives its numbers from the SAME clamp the requests use.
 	entry := reviewerEntry(t, cfg, "zai", "glm-5.4")
@@ -189,7 +187,43 @@ func TestReviewerOutputLimitWarningAtRunStart(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(tmpWithin, "rush.json"), []byte(within), 0o600))
 	store2, err := config.Load(workingDir, tmpWithin, false, config.WithDiscoveryProviders())
 	require.NoError(t, err)
-	require.Empty(t, apprun.ReviewerOutputLimitWarning(store2.Config()))
+	withinDecision := apprun.ReviewerOutputDecision(store2.Config(), config.SelectedModelTypeReviewer, false)
+	require.NoError(t, withinDecision.Err)
+	require.Empty(t, withinDecision.Warning)
+}
+
+// The question arises only for a run that uses the configured reviewer.
+// Revert-check: drop one of the conditions of ReviewerOutputAdmission.
+func TestReviewerOutputAdmissionOnlyForTheConfiguredReviewer(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("RUSH_GLOBAL_DATA", tmp)
+	t.Setenv("RUSH_GLOBAL_CONFIG", tmp)
+	raw := `{"options":{"disable_default_providers":true},"providers":{"local":{"type":"openai-compat","base_url":"http://127.0.0.1:1/v1","api_key":"k","discover_models":false,` +
+		`"models":[{"id":"r","name":"r","context_window":8000,"default_max_tokens":128}]}},"models":{"reviewer":{"provider":"local","model":"r","max_tokens":256}}}`
+	require.NoError(t, os.WriteFile(filepath.Join(tmp, "rush.json"), []byte(raw), 0o600))
+	store, err := config.Load(t.TempDir(), tmp, false, config.WithDiscoveryProviders())
+	require.NoError(t, err)
+	reviewer, smart := config.SelectedModelTypeReviewer, config.SelectedModelTypeSmart
+	for name, tc := range map[string]struct {
+		req     apprun.RunRequest
+		refused bool
+	}{
+		"automatic review":              {apprun.RunRequest{Overrides: apprun.RunOverrides{ModelRole: smart}}, true},
+		"automatic review, other smart": {apprun.RunRequest{Overrides: apprun.RunOverrides{ModelRole: smart, SmartModel: "local/r"}}, true},
+		"reviewer role":                 {apprun.RunRequest{Overrides: apprun.RunOverrides{ModelRole: reviewer}}, true},
+		"reviewer role, other model":    {apprun.RunRequest{Overrides: apprun.RunOverrides{ModelRole: reviewer, SmartModel: "local/r"}}, false},
+		"custom role":                   {apprun.RunRequest{Overrides: apprun.RunOverrides{ModelRole: smart, RequestedRole: "reader"}}, false},
+		"fast role":                     {apprun.RunRequest{Overrides: apprun.RunOverrides{ModelRole: config.SelectedModelTypeFast}}, false},
+		"credentials of the caller":     {apprun.RunRequest{Credentials: &agent.CredentialSet{}, Overrides: apprun.RunOverrides{ModelRole: reviewer}}, false},
+	} {
+		decision, err := apprun.ResolveReviewerOutputDecision(store.Config(), tc.req)
+		if tc.refused {
+			require.ErrorContains(t, err, "reviewer_output_limit", name)
+			require.NotNil(t, decision, name)
+			continue
+		}
+		require.NoError(t, err, name)
+	}
 }
 
 // reviewerEntry returns the loaded catalog entry for provider/model.

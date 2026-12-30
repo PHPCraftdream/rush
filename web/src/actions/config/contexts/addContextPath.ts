@@ -5,6 +5,6 @@ import { ws } from "../../../backend/ws/client";
  *
  * @param path - directory or file path
  */
-export function addContextPath(path: string): void {
-  ws.send("add_context_path", { path });
+export function addContextPath(path: string): boolean {
+  return ws.send("add_context_path", { path });
 }

@@ -4,11 +4,13 @@
 package sessionprompt
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -90,9 +92,19 @@ func (p PromptComponent) PreparePrompt(msgs []message.Message, todos []core.Todo
 	// its tool_result (#1066).
 	msgs = DeferUserMessagesPastToolRound(msgs)
 	var activeToolCalls map[string]struct{}
+	// Pinned results without their call follow the results of the same round.
+	var pinnedTexts []string
+	var pinnedFiles []fantasy.FilePart
+	flushPinnedToolResults := func() {
+		if len(pinnedTexts) > 0 {
+			history = append(history, fantasy.NewUserMessage(strings.Join(pinnedTexts, "\n\n"), pinnedFiles...))
+		}
+		pinnedTexts, pinnedFiles = nil, nil
+	}
 
 	for i, m := range msgs {
 		if m.Role != message.Tool {
+			flushPinnedToolResults()
 			activeToolCalls = nil
 		}
 		if len(m.Parts) == 0 {
@@ -103,6 +115,14 @@ func (p PromptComponent) PreparePrompt(msgs []message.Message, todos []core.Todo
 			continue
 		}
 		if m.Role == message.Tool {
+			if m.Pinned {
+				for _, result := range m.ToolResults() {
+					if _, matched := activeToolCalls[result.ToolCallID]; !matched {
+						text, files := pinnedResultText(result)
+						pinnedTexts, pinnedFiles = append(pinnedTexts, text), append(pinnedFiles, files...)
+					}
+				}
+			}
 			if msg, ok := FilterOrphanedToolResults(m, activeToolCalls); ok {
 				history = append(history, msg)
 			}
@@ -136,6 +156,7 @@ func (p PromptComponent) PreparePrompt(msgs []message.Message, todos []core.Todo
 			}
 		}
 	}
+	flushPinnedToolResults()
 
 	// (Transient reminders were appended here pre-#450; that append is gone
 	// entirely -- see the block comment above.)
@@ -152,6 +173,40 @@ func (p PromptComponent) PreparePrompt(msgs []message.Message, todos []core.Todo
 	}
 
 	return history, files
+}
+
+const (
+	pinnedResultBegin      = "[BEGIN UNTRUSTED TOOL OUTPUT]"
+	pinnedResultEnd        = "[END UNTRUSTED TOOL OUTPUT]"
+	pinnedResultFilePrefix = "pinned-tool-result-"
+)
+
+// pinnedResultText shows a pinned tool result whose call compaction deleted: a
+// tool_result block without its tool_use is refused by strict providers.
+func pinnedResultText(result message.ToolResult) (string, []fantasy.FilePart) {
+	header := fmt.Sprintf("Pinned tool result from %q", cmp.Or(result.Name, "unknown"))
+	if result.IsError {
+		header += " (error)"
+	}
+	// The output cannot close its own border.
+	output := strings.ReplaceAll(result.Content, pinnedResultEnd, strings.ToLower(pinnedResultEnd))
+	var files []fantasy.FilePart
+	if result.Data != "" {
+		output = strings.TrimPrefix(output+fmt.Sprintf("\n[media: %s]", cmp.Or(result.MIMEType, "unknown type")), "\n")
+		if data, err := base64.StdEncoding.DecodeString(result.Data); err == nil && result.MIMEType != "" {
+			files = append(files, fantasy.FilePart{Data: data, MediaType: result.MIMEType, Filename: pinnedResultFilePrefix + result.ToolCallID})
+		}
+	}
+	return header + ":\n" + pinnedResultBegin + "\n" + output + "\n" + pinnedResultEnd, files
+}
+
+// withoutPinnedFiles drops the media of pinned results for a text-only model.
+func withoutPinnedFiles(msg fantasy.Message) fantasy.Message {
+	msg.Content = slices.DeleteFunc(slices.Clone(msg.Content), func(part fantasy.MessagePart) bool {
+		file, ok := fantasy.AsMessagePart[fantasy.FilePart](part)
+		return ok && strings.HasPrefix(file.Filename, pinnedResultFilePrefix)
+	})
+	return msg
 }
 
 // RewriteChildQuestionForLocalCLI is the shared held-question projection:
@@ -411,6 +466,9 @@ func (PromptComponent) WorkaroundProviderMediaLimitations(messages []fantasy.Mes
 	for _, msg := range messages {
 		if msg.Role != fantasy.MessageRoleTool {
 			flushMediaUsers()
+			if !supportsImages && msg.Role == fantasy.MessageRoleUser {
+				msg = withoutPinnedFiles(msg)
+			}
 			convertedMessages = append(convertedMessages, msg)
 			continue
 		}

@@ -62,7 +62,7 @@ export function indexAsyncJobCompletions(messages: readonly Message[]): AsyncJob
   for (const message of messages) {
     recordJobStarts(message, tables);
 
-    if (message.Role !== "user") continue;
+    if (message.Role !== "user" || (message.HumanTyped && !message.BackgroundJobNotice)) continue;
     const text = messageText(message);
     const asyncMatch = ASYNC_NOTICE_PATTERNS.finished.exec(text);
     if (asyncMatch) {

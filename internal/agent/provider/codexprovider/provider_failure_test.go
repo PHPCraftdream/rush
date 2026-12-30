@@ -32,7 +32,7 @@ func TestContextLengthExceededFailureClassification(t *testing.T) {
 		{"SSE response.failed code", "response.failed", `{"type":"response.failed","response":{"error":{"code":"context_length_exceeded","type":"invalid_request_error","message":"too large"}}}`, "context_length_exceeded: too large", 0, true},
 		{"SSE error type", "error", `{"type":"error","error":{"code":"invalid_request_error","type":"context_length_exceeded","message":"too large"}}`, "invalid_request_error: too large", 0, true},
 		{"SSE case differs", "error", `{"type":"error","error":{"code":"Context_length_exceeded","message":"too large"}}`, "Context_length_exceeded: too large", 0, false},
-		{"SSE whitespace differs", "error", `{"type":"error","error":{"code":" context_length_exceeded","message":"too large"}}`, " context_length_exceeded: too large", 0, false},
+		{"SSE whitespace differs", "error", `{"type":"error","error":{"code":" context_length_exceeded","message":"too large"}}`, "context_length_exceeded: too large", 0, false},
 		{"HTTP suffix differs", "http", `{"error":{"code":"context_length_exceeded_extra","message":"too large"}}`, "context_length_exceeded_extra: too large", http.StatusBadRequest, false},
 		{"SSE unrelated structured code", "error", `{"type":"error","error":{"code":"invalid_request_error","type":"invalid_request_error","message":"context length exceeded"}}`, "invalid_request_error: context length exceeded", 0, false},
 	}

@@ -13,15 +13,21 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/app/apprun"
+	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtree"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/stretchr/testify/require"
+	"mvdan.cc/sh/v3/syntax"
 )
 
 // model answers a prompt "CALL-<name>" with the call registered under name (in
@@ -38,6 +44,8 @@ type model struct {
 	// hold, when set, gets the user texts of a turn request; true means it
 	// blocked the request and no answer is due.
 	hold func(users string) bool
+	// holdContext is the cancellation-aware gate used by timeout regressions.
+	holdContext func(context.Context, string) bool
 }
 
 // step makes the next call of a script from the results so far.
@@ -100,6 +108,17 @@ func (m *model) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if m.hold(users.String()) {
+			return
+		}
+	}
+	if len(request.Tools) > 0 && m.holdContext != nil {
+		var users strings.Builder
+		for _, message := range request.Messages {
+			if message.Role == "user" {
+				users.WriteString(message.text())
+			}
+		}
+		if m.holdContext(r.Context(), users.String()) {
 			return
 		}
 	}
@@ -316,5 +335,219 @@ func (f *fixture) requireNothingShared(t *testing.T) {
 	require.NotEmpty(t, tables)
 	for _, table := range tables {
 		require.Zero(t, count(fmt.Sprintf(`SELECT COUNT(*) FROM %q`, table)), table)
+	}
+}
+
+func resumeWorktreeFixture(t *testing.T) *fixture {
+	t.Helper()
+	f := newFixture(t)
+	main := filepath.Join(filepath.Dir(f.cwd), "main checkout")
+	require.NoError(t, os.Rename(f.cwd, main))
+	f.cwd = main
+	f.data = filepath.Join(main, ".rush")
+	// A new worktree would need its own consent for a project config.
+	global := filepath.Join(filepath.Dir(main), "global-config")
+	require.NoError(t, os.MkdirAll(global, 0o700))
+	require.NoError(t, os.Rename(filepath.Join(main, "rush.json"), filepath.Join(global, "rush.json")))
+	gitConfig := filepath.Join(filepath.Dir(main), "isolated-git-config")
+	require.NoError(t, os.WriteFile(gitConfig, nil, 0o600))
+	f.env = append(f.env,
+		"RUSH_PROJECT_STORE=0",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL="+gitConfig,
+		"GIT_CONFIG_COUNT=0",
+		"GIT_DIR=",
+		"GIT_WORK_TREE=",
+		"GIT_INDEX_FILE=",
+		"GIT_COMMON_DIR=",
+		"GIT_CEILING_DIRECTORIES=",
+	)
+	require.NoError(t, os.WriteFile(filepath.Join(main, ".gitignore"), []byte("worktrees/\n.rush/\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(main, "README.md"), []byte("resume fixture\n"), 0o600))
+	resumeGit(t, main, "init", "-q")
+	resumeGit(t, main, "symbolic-ref", "HEAD", "refs/heads/main")
+	resumeGit(t, main, "config", "user.email", "resume-test@example.invalid")
+	resumeGit(t, main, "config", "user.name", "resume test")
+	resumeGit(t, main, "add", ".gitignore", "README.md")
+	resumeGit(t, main, "commit", "-q", "-m", "resume fixture")
+	return f
+}
+
+func resumeGit(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := platform.Command(t.Context(), "git", append([]string{"-C", dir}, args...)...)
+	env := make([]string, 0, len(os.Environ())+2)
+	for _, item := range os.Environ() {
+		if !strings.HasPrefix(strings.ToUpper(item), "GIT_") {
+			env = append(env, item)
+		}
+	}
+	cmd.Env = append(env, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+filepath.Join(t.TempDir(), "empty-gitconfig"))
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "git %v: %s", args, out)
+}
+
+func splitPrintedShellCommand(t *testing.T, command string) []string {
+	t.Helper()
+	file, err := syntax.NewParser().Parse(strings.NewReader(command), "resume hint")
+	require.NoError(t, err)
+	require.Len(t, file.Stmts, 1)
+	call, ok := file.Stmts[0].Cmd.(*syntax.CallExpr)
+	require.True(t, ok)
+	args := make([]string, 0, len(call.Args))
+	for _, word := range call.Args {
+		value, literal := printedShellWord(word.Parts)
+		require.True(t, literal, "resume command must contain literal shell arguments: %s", command)
+		args = append(args, value)
+	}
+	return args
+}
+
+func printedShellWord(parts []syntax.WordPart) (string, bool) {
+	var value strings.Builder
+	for _, part := range parts {
+		switch part := part.(type) {
+		case *syntax.Lit:
+			value.WriteString(part.Value)
+		case *syntax.DblQuoted:
+			inner, ok := printedShellWord(part.Parts)
+			if !ok {
+				return "", false
+			}
+			value.WriteString(inner)
+		case *syntax.SglQuoted:
+			value.WriteString(part.Value)
+		default:
+			return "", false
+		}
+	}
+	return value.String(), true
+}
+
+// The printed command, taken literally, continues the run from the main checkout.
+// Revert-check: return "" from review.ResumePlace, or do not quote in ResumeCommand.
+func TestTimeoutResumeHintReplaysWorktreeSessionFromMainCheckout(t *testing.T) {
+	for _, tc := range []struct {
+		name, slug, session string
+		flags, want         []string
+	}{
+		{"session with spaces", "resume-lane", "session with spaces", nil, []string{"--worktree", "resume-lane"}},
+		{"session of the slug", "slug-lane", "slug-lane", nil, []string{"--worktree", "slug-lane"}},
+		{"branch and isolated store", "own-lane", "own-lane", []string{"--branch", "feature/own", "--isolated-store"}, []string{"--worktree", "own-lane", "--branch", "feature/own", "--isolated-store"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := append([]string{"rush", "run", "--role", "smart"}, tc.want...)
+			runTimeoutResumeScenario(t, tc.slug, tc.session, tc.flags, append(want, "--session", tc.session))
+		})
+	}
+}
+
+func runTimeoutResumeScenario(t *testing.T, slug, session string, flags, want []string) {
+	t.Helper()
+	f := resumeWorktreeFixture(t)
+	requestHeld := make(chan struct{}, 1)
+	continuationSeen := make(chan string, 1)
+	var held atomic.Bool
+	f.model.holdContext = func(ctx context.Context, users string) bool {
+		if strings.Contains(users, apprun.ContinueUnfinishedPrompt) {
+			select {
+			case continuationSeen <- users:
+			default:
+			}
+		}
+		if strings.Contains(users, "CALL-cutoff") && held.CompareAndSwap(false, true) {
+			requestHeld <- struct{}{}
+			<-ctx.Done()
+			return true
+		}
+		return false
+	}
+
+	args := []string{"run", "--role", "smart", "--json", "--agents", "agent-allow", "--worktree", slug}
+	args = append(args, flags...)
+	if session != slug {
+		args = append(args, "--session", session)
+	}
+	args = append(args, "--timeout", "20s", "CALL-cutoff")
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	cmd, stdout, stderr := f.command(t, ctx, args...)
+	require.NoError(t, cmd.Start())
+	requestWasHeld := false
+	select {
+	case <-requestHeld:
+		requestWasHeld = true
+	case <-ctx.Done():
+	}
+	waitErr := cmd.Wait()
+	require.True(t, requestWasHeld, "provider request was not held before timeout\nstdout: %s\nstderr: %s", stdout, stderr)
+	require.Error(t, waitErr, "the interrupted CLI run must exit with its timeout")
+	output := strings.Join(strings.Fields(stdout.String()+" "+stderr.String()), " ")
+	var initial struct {
+		ExitReason    string `json:"exit_reason"`
+		SessionID     string `json:"session_id"`
+		ResumeCommand string `json:"resume_command"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(stdout.String())), &initial), stdout.String())
+	require.Equal(t, "timeout", initial.ExitReason)
+	require.Equal(t, session, initial.SessionID)
+	require.NotEmpty(t, initial.ResumeCommand)
+	require.Contains(t, output, "timeout")
+
+	argv := splitPrintedShellCommand(t, initial.ResumeCommand)
+	require.Equal(t, want, argv)
+
+	resumeCtx, resumeCancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer resumeCancel()
+	resumedCmd, resumedOut, resumedErr := f.command(t, resumeCtx, argv[1:]...)
+	require.NoError(t, resumedCmd.Run(), "literal printed hint from main checkout failed\nstdout: %s\nstderr: %s", resumedOut, resumedErr)
+	require.Contains(t, resumedOut.String(), "ok")
+	select {
+	case users := <-continuationSeen:
+		require.Contains(t, users, apprun.ContinueUnfinishedPrompt)
+	default:
+		t.Fatal("literal resume did not send the built-in continuation prompt")
+	}
+
+	worktree, err := filepath.EvalSymlinks(filepath.Join(f.cwd, "worktrees", slug))
+	require.NoError(t, err)
+	require.Contains(t, worktree, "main checkout")
+	if slices.Contains(flags, "--isolated-store") {
+		f.data = wtree.IsolatedWorktreeStorePath(f.cwd, session)
+	} else {
+		f.data, err = config.ResolveDataDirectory(worktree, "")
+		require.NoError(t, err)
+	}
+	f.treeDB(t, session, func(conn *sql.DB) {
+		var root string
+		require.NoError(t, conn.QueryRowContext(context.Background(), `SELECT workspace_root FROM sessions WHERE id = ?`, session).Scan(&root))
+		require.Equal(t, config.WorkspaceRoot(worktree), root)
+	})
+	f.inTree(t, session, func(count func(string) int) {
+		require.Equal(t, 1, count(`SELECT COUNT(*) FROM messages WHERE role = 'user' AND parts LIKE '%Continue from where you stopped. Do not redo finished work.%'`))
+	})
+	f.requireNothingShared(t)
+	f.data = filepath.Join(f.cwd, ".rush")
+}
+
+// Revert-check: restore the bare "no prompt provided".
+func TestRunWithoutPromptSaysWhatIsMissing(t *testing.T) {
+	f := resumeWorktreeFixture(t)
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--worktree", "new-lane"}, `this worktree has no session to continue yet. To start new work: rush run --role fast --worktree new-lane "<prompt>"`},
+		{[]string{"--worktree", "new-lane", "--session", "no such"}, `session "no such" does not exist yet. To start new work: rush run --role fast --worktree new-lane --session 'no such' "<prompt>"`},
+		{nil, `none was named. To start new work: rush run --role fast "<prompt>"`},
+	} {
+		code, stdout, stderr := f.exit(t, "", append([]string{"run", "--role", "fast"}, tc.args...)...)
+		require.NotZero(t, code)
+		// The CLI capitalizes an error and wraps it, also at a hyphen.
+		bare := func(s string) string { return strings.Join(strings.Fields(s), "") }
+		got := bare(stdout + stderr)
+		require.Contains(t, got, bare("No prompt provided: "))
+		require.Contains(t, got, bare(tc.want))
+		require.Contains(t, got, bare("To continue: rush run --role fast --session <session id>, or --worktree <slug>"))
 	}
 }

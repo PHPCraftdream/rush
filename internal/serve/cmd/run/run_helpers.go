@@ -191,6 +191,26 @@ func refuseNewWork(cmd *cobra.Command, stopped stopctl.Stop) error {
 	return StopError{Message: message}
 }
 
+func reviewerOutputRefusal(asJSON bool, refusal error) error {
+	if !asJSON {
+		return refusal
+	}
+	result := app.RunResult{
+		ExitReason: "reviewer_output_limit",
+		Error:      refusal.Error(),
+		ToolCalls:  []app.ToolCallStat{},
+		Usage:      app.UsageInfo{},
+	}
+	b, err := json.Marshal(result)
+	if err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintln(os.Stdout, string(b)); err != nil {
+		return err
+	}
+	return refusal
+}
+
 func writeStoppedEnvelope(cmd *cobra.Command, message string) error {
 	result := app.RunResult{ExitReason: "stopped", Error: message, ToolCalls: []app.ToolCallStat{}, Usage: app.UsageInfo{}}
 	b, err := json.Marshal(result)

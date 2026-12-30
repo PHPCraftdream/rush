@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/session/heartbeat"
 )
 
 type codexFailure struct {
@@ -15,6 +16,65 @@ type codexFailure struct {
 	Code    string `json:"code"`
 	Type    string `json:"type"`
 }
+
+// maxStreamFailureRunes bounds a provider message that ends in the session.
+const maxStreamFailureRunes = 512
+
+// policyRefusalTitle marks a request the provider refused by its policy. Such
+// an error is never retried by rush, whatever its code.
+const policyRefusalTitle = "Provider refused the request"
+
+func (f codexFailure) empty() bool { return f.Message == "" && f.Code == "" && f.Type == "" }
+
+func (f codexFailure) policyRefusal() bool {
+	return f.Code == "cyber_policy" || f.Type == "cyber_policy" ||
+		strings.HasPrefix(strings.ToLower(strings.TrimSpace(f.Message)), "request blocked")
+}
+
+// streamMessage is the provider's own code and message on one line, without
+// credentials and bounded. The raw event stays in ResponseBody only.
+func (f codexFailure) streamMessage() string {
+	message := codexFailureMessage(f, "the provider gave no reason")
+	return heartbeat.RedactText(strings.Join(strings.Fields(message), " "), maxStreamFailureRunes)
+}
+
+// codexFailureEvent is an error or response.failed event of either shape.
+type codexFailureEvent struct {
+	Type     string       `json:"type"`
+	Code     string       `json:"code"`
+	Message  string       `json:"message"`
+	Error    codexFailure `json:"error"`
+	Response struct {
+		Error codexFailure `json:"error"`
+	} `json:"response"`
+}
+
+func decodeCodexEvent(data []byte) (event codexFailureEvent, err error) {
+	err = json.Unmarshal(data, &event)
+	return event, err
+}
+
+func (e codexFailureEvent) reason() codexFailure {
+	switch {
+	case !e.Error.empty():
+		return e.Error
+	case e.Type == "response.failed":
+		return e.Response.Error
+	case e.Type == "error":
+		return codexFailure{Code: e.Code, Message: e.Message}
+	}
+	return codexFailure{}
+}
+
+// codexEventFailure is the reason in an event, also in one of a partly wrong shape.
+func codexEventFailure(data []byte) codexFailure {
+	event, _ := decodeCodexEvent(data)
+	return event.reason()
+}
+
+// PolicyRefusalEvent reports a failure event in which the provider refuses the
+// request by its policy.
+func PolicyRefusalEvent(data []byte) bool { return codexEventFailure(data).policyRefusal() }
 
 func codexFailureMessage(failure codexFailure, fallback string) string {
 	message := failure.Message
@@ -177,32 +237,22 @@ func isContextLengthExceeded(failure codexFailure) bool {
 }
 
 func codexStreamFailure(data []byte, safeBeforeOutput ...bool) error {
-	var failure struct {
-		Type     string       `json:"type"`
-		Code     string       `json:"code"`
-		Message  string       `json:"message"`
-		Error    codexFailure `json:"error"`
-		Response struct {
-			Error codexFailure `json:"error"`
-		} `json:"response"`
-	}
-	decodeErr := json.Unmarshal(data, &failure)
-	selected := failure.Error
-	if selected.Message == "" && selected.Code == "" && selected.Type == "" && failure.Type == "response.failed" {
-		selected = failure.Response.Error
-	}
-	if selected.Message == "" && selected.Code == "" && selected.Type == "" && failure.Type == "error" {
-		selected = codexFailure{Code: failure.Code, Message: failure.Message}
-	}
+	failure, decodeErr := decodeCodexEvent(data)
+	selected := failure.reason()
 	code := selected.Code
 	if code == "" {
 		code = selected.Type
 	}
 	providerErr := &fantasy.ProviderError{
-		Message: codexFailureMessage(selected, strings.TrimSpace(string(data))),
+		Message: selected.streamMessage(),
 		Title:   "Codex response error", StatusCode: streamFailureStatus(code),
 		URL: responsesURL, ResponseBody: append([]byte(nil), data...),
 		ContextTooLargeErr: isContextLengthExceeded(selected),
+	}
+	if selected.policyRefusal() {
+		providerErr.Title, providerErr.StatusCode = policyRefusalTitle, 0
+		providerErr.Message += " (rush does not repeat a refused request; sending it again unchanged is your decision)"
+		return providerErr
 	}
 	certifiedBeforeOutput := false
 	if len(safeBeforeOutput) > 0 && safeBeforeOutput[0] && decodeErr == nil && (failure.Type == "response.failed" || failure.Type == "error") {
@@ -245,7 +295,8 @@ func (e *safeContextRejection) CodexContextRejectedBeforeOutput() bool {
 
 // webSocketStreamFailure turns a stream-consumer error into the terminal error
 // for a Codex WebSocket exchange. The request was already sent, so every result
-// except a certified pre-output rejection or refusal stays non-replayable.
+// except a certified pre-output rejection or refusal stays non-replayable. A
+// reason the provider stated is shown also after accepted output.
 func webSocketStreamFailure(conn WebSocketConnection, err error, acceptedOutput bool) error {
 	var rejection *safeContextRejection
 	var refusal *safeRefusal
@@ -258,8 +309,12 @@ func webSocketStreamFailure(conn WebSocketConnection, err error, acceptedOutput 
 	}
 	terminal := conn.Abort(err)
 	var providerErr *fantasy.ProviderError
-	if !acceptedOutput && errors.As(err, &providerErr) && providerErr != nil {
-		return &webSocketProviderFailure{terminal: terminal, provider: nonRetryableProviderView(providerErr)}
+	if errors.As(err, &providerErr) && providerErr != nil && !codexEventFailure(providerErr.ResponseBody).empty() {
+		view := nonRetryableProviderView(providerErr)
+		if acceptedOutput {
+			view.ContextTooLargeErr = false // compaction would generate the accepted output again
+		}
+		return &webSocketProviderFailure{terminal: terminal, provider: view}
 	}
 	return terminal
 }
@@ -268,11 +323,14 @@ func webSocketStreamFailure(conn WebSocketConnection, err error, acceptedOutput 
 // of a public Responses WebSocket exchange with its no-replay terminal error.
 func PublicResponsesFailure(terminal error, event []byte, url string) error {
 	var providerErr *fantasy.ProviderError
-	if !errors.As(codexStreamFailure(event), &providerErr) {
+	if !errors.As(codexStreamFailure(event), &providerErr) || codexEventFailure(event).empty() {
 		return terminal
 	}
 	view := nonRetryableProviderView(providerErr)
-	view.Title, view.URL = "Responses error", url
+	view.URL = url
+	if view.Title != policyRefusalTitle {
+		view.Title = "Responses error"
+	}
 	return &webSocketProviderFailure{terminal: terminal, provider: view}
 }
 

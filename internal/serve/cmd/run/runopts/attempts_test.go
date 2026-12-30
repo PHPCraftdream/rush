@@ -17,6 +17,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/watchdog"
 	"github.com/PHPCraftdream/rush/internal/agent/timeoutsummary"
 	"github.com/PHPCraftdream/rush/internal/app"
+	"github.com/PHPCraftdream/rush/internal/app/apprun/review"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/stretchr/testify/require"
@@ -655,7 +656,7 @@ func TestRunUntilPassPreAttemptRefusalUpdatesReasonOnce(t *testing.T) {
 		t.Run(reason, func(t *testing.T) {
 			var out bytes.Buffer
 			marker := filepath.Join(t.TempDir(), "hook.txt")
-			hook := `printf '%s\n' "$RUSH_EXIT_REASON" >> ` + shellQuoteRunRole(marker)
+			hook := `printf '%s\n' "$RUSH_EXIT_REASON" >> ` + review.ShellQuoteRole(marker)
 			if runtime.GOOS == "windows" {
 				hook = `echo %RUSH_EXIT_REASON%>> "` + marker + `"`
 			}

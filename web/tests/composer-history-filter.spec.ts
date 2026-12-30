@@ -130,6 +130,11 @@ test.beforeEach(async ({ page }) => {
   await page.route("/auth/check", fulfillAuthOk);
 });
 
+/** Whether a person typed the message. */
+function isTyped(m: ReturnType<typeof makeMessage>): boolean {
+  return Boolean(m.HumanTyped);
+}
+
 /** Opens a session whose transcript is the given messages. */
 async function openSessionWith(page: import("@playwright/test").Page, messages: ReturnType<typeof makeMessage>[]) {
   await page.goto("/");
@@ -143,10 +148,9 @@ async function openSessionWith(page: import("@playwright/test").Page, messages: 
     type: "messages_list",
     payload: { SessionID: SESSION_ID, Messages: messages, Watermark: 0 },
   });
-  // Wait for the transcript to land.
-  await expect(
-    page.getByText("first web prompt").or(page.getByText("cli run prompt")).first(),
-  ).toBeVisible({ timeout: 3000 });
+  // Wait for the transcript to land: its last prompt that a person typed, or the CLI one.
+  const landed = messages.findLast(isTyped) ?? messages[0];
+  await expect(page.locator(`#msg-${landed.ID}`)).toBeVisible({ timeout: 3000 });
 }
 
 /** Trims surrounding whitespace. */
@@ -190,6 +194,95 @@ test("ArrowUp cycles only human-typed web prompts in order, skipping every notic
   await expect(textarea).toHaveValue(EXPECTED_TYPED[2]);
   await textarea.press("ArrowDown");
   await expect(textarea).toHaveValue("");
+});
+
+test("HumanTyped notice-shaped prompts remain visible and recallable", async ({ page }) => {
+  // Breaking edit: drop the HumanTyped check from isAsyncCompletionNotice.
+  const typedNotice = makeMessage({
+    ID: "u-web-notice-copy",
+    SessionID: SESSION_ID,
+    Role: "user",
+    Origin: "web",
+    HumanTyped: true,
+    Parts: [{ type: "text", Text: "Async job copy-1 (bash) finished.\n\nI typed this prompt" }],
+  });
+  await openSessionWith(page, [typedNotice]);
+
+  await expect(page.locator("#msg-u-web-notice-copy")).toBeVisible();
+  const textarea = page.getByTestId("chat-input-textarea");
+  await textarea.click();
+  await textarea.press("ArrowUp");
+  await expect(textarea).toHaveValue("Async job copy-1 (bash) finished.\n\nI typed this prompt");
+
+  await page.getByTestId("chat-input-history-button").click();
+  await expect(page.locator(RECALL_BTN)).toContainText(
+    "Async job copy-1 (bash) finished.\n\nI typed this prompt",
+  );
+});
+
+test("session switches preserve both drafts and do not carry recalled text across sessions", async ({ page }) => {
+  // Breaking edit: save state.text also while a prompt is recalled.
+  await page.goto("/");
+  await sendMockWSMessage(page, {
+    type: "sessions_list",
+    payload: [makeSession({ ID: "draft-a", Title: "Draft A" }), makeSession({ ID: "draft-b", Title: "Draft B" })],
+  });
+  await expect(page.getByTestId("session-draft-a")).toBeVisible();
+  await page.getByTestId("session-draft-a").click();
+  const textarea = page.getByTestId("chat-input-textarea");
+  await sendMockWSMessage(page, {
+    type: "messages_list",
+    payload: {
+      SessionID: "draft-a",
+      Messages: [makeMessage({
+        ID: "draft-a-prompt",
+        SessionID: "draft-a",
+        Role: "user",
+        Origin: "web",
+        HumanTyped: true,
+        Parts: [{ type: "text", Text: "A recalled prompt" }],
+      })],
+      Watermark: 0,
+    },
+  });
+
+  await textarea.fill("A live draft");
+  await textarea.press("ArrowUp");
+  await expect(textarea).toHaveValue("A recalled prompt");
+
+  await page.getByTestId("session-draft-b").click();
+  await expect(page.getByTestId("session-title-draft-b")).toHaveClass(/text-accent/);
+  await expect(textarea).toHaveValue("");
+  await sendMockWSMessage(page, {
+    type: "messages_list",
+    payload: { SessionID: "draft-b", Messages: [], Watermark: 0 },
+  });
+  await textarea.fill("B live draft");
+
+  await page.getByTestId("session-draft-a").click();
+  await expect(page.getByTestId("session-title-draft-a")).toHaveClass(/text-accent/);
+  await expect(textarea).toHaveValue("A live draft");
+
+  await page.getByTestId("session-draft-b").click();
+  await expect(page.getByTestId("session-title-draft-b")).toHaveClass(/text-accent/);
+  await expect(textarea).toHaveValue("B live draft");
+});
+
+test("a draft survives a session switch from the open history menu", async ({ page }) => {
+  // Breaking edit: move histIdx in handleHistoryMenuKey without stashing the text.
+  await openSessionWith(page, TRANSCRIPT);
+  await sendMockWSMessage(page, {
+    type: "sessions_list",
+    payload: [makeSession({ ID: SESSION_ID, Title: "Composer Session" }), makeSession({ ID: "other", Title: "Other" })],
+  });
+  const textarea = page.getByTestId("chat-input-textarea");
+  await textarea.fill("live draft");
+  await page.getByTestId("chat-input-history-button").click();
+  await textarea.press("ArrowUp");
+  await page.getByTestId("session-other").click();
+  await expect(textarea).toHaveValue("");
+  await page.getByTestId(`session-${SESSION_ID}`).click();
+  await expect(textarea).toHaveValue("live draft");
 });
 
 test("empty history when no human-typed web prompts exist", async ({ page }) => {

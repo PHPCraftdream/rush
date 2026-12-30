@@ -41,6 +41,30 @@ type Todo struct {
 	ActiveForm string     `json:"active_form"`
 }
 
+// ForkSnapshot reports the source message count from a fork's snapshot.
+type ForkSnapshot struct {
+	SourceMessageCount int
+}
+
+// ForkSource is the session snapshot used to build a fork.
+type ForkSource struct {
+	session      db.Session
+	messages     []db.Message
+	messageCount int
+	marked       bool
+}
+
+func (src ForkSource) partial() bool {
+	return len(src.messages) < src.messageCount
+}
+
+func (src ForkSource) todoState() (sql.NullString, string) {
+	if src.partial() {
+		return sql.NullString{}, "[]"
+	}
+	return src.session.Todos, src.session.DeletedTodos
+}
+
 // HasIncompleteTodos returns true if there are any non-completed todos.
 func HasIncompleteTodos(todos []Todo) bool {
 	for _, todo := range todos {
@@ -271,27 +295,13 @@ type Service interface {
 	UpdateSystemPrompt(ctx context.Context, sessionID, prompt string) error
 	Rename(ctx context.Context, id string, title string) error
 	Delete(ctx context.Context, id string) error
-	// ForkSession clones srcID into a brand-new session in a single DB
-	// transaction: it creates a fresh session row and copies the source's
-	// models, system prompt, todos, and every message. A failure at any
-	// point rolls back the whole clone so no half-built fork is left for a
-	// client to see; the caller receives the error instead. If title is
-	// empty it defaults to "<src title> fork". Returns the committed fork.
-	//
-	// ForkSession is a thin wrapper around ForkSessionTx with the web fork
-	// button's defaults (server-generated UUID, top-level session, every
-	// message copied). Callers that need --at truncation, a caller-chosen
-	// ID, or parent linkage (e.g. `rush sessions fork`) should call
-	// ForkSessionTx directly instead of duplicating the transaction.
+	// ForkSession clones srcID in one transaction, copying its settings,
+	// current todos, tombstones, and every message. It rolls back on error.
 	ForkSession(ctx context.Context, srcID, title string) (Session, error)
-	// ForkSessionTx is the single transactional fork implementation shared
-	// by every fork entry point (web fork button, `rush sessions fork`).
-	// It clones srcID into a brand-new session in one DB transaction: a
-	// fresh session row copying the source's models, system prompt,
-	// reasoning effort, and todos/deleted_todos, plus the first o.LimitMsgs
-	// messages verbatim (all messages when o.LimitMsgs is 0). A failure at
-	// any point rolls back the whole clone, so no half-built fork is ever
-	// visible. Returns the committed fork and the number of messages copied.
+	// ForkSessionTx is the shared transactional fork implementation for the web
+	// and CLI callers. It copies settings and the first o.LimitMsgs
+	// messages (all when zero). Partial forks clear todos/tombstones; full
+	// forks inherit them. Failures roll back the clone.
 	//
 	// ForkOptions fields default as follows when left zero-valued:
 	//   - NewID: a fresh uuid.New().String()
@@ -303,11 +313,7 @@ type Service interface {
 	//     source (zero messages) is always a valid fork target as long as
 	//     LimitMsgs is left at 0 — the range check is skipped in that case.
 	//
-	// Unlike ForkSession, ForkSessionTx does not publish a pubsub.CreatedEvent
-	// after commit: some callers (e.g. the CLI) run in a separate process
-	// from the one that will observe the fork, so publishing would be a
-	// silent no-op there. Callers that need the event (the web path) publish
-	// it themselves after this returns successfully.
+	// Unlike ForkSession, ForkSessionTx does not publish a CreatedEvent.
 	ForkSessionTx(ctx context.Context, srcID string, o ForkOptions) (Session, int, error)
 
 	// CancelRequested flag: cross-process cancel signal.

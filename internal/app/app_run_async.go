@@ -168,6 +168,15 @@ func runNonInteractiveWithAsyncResults(env RunEnv, ctx context.Context, output i
 		return nil, err
 	}
 	overrides.PrepareRoleContract()
+	decision, err := apprun.ResolveReviewerOutputDecision(env.Config.Config(), RunRequest{
+		Overrides: overrides, Stderr: os.Stderr,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if overrides.ReviewerDecision == nil {
+		overrides.ReviewerDecision = decision
+	}
 	if env.BatchFaultWriter() != nil && mode == RunModeJSON {
 		output = env.BatchFaultWriter()
 		env.SetBatchFaultOutput(func(fault error) {
