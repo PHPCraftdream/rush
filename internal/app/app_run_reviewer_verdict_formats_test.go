@@ -139,6 +139,24 @@ func TestParseReviewVerdictFormatVariants(t *testing.T) {
 			text: "VERDICT: ACCEPT\n\nconditional items are listed below",
 			want: "pass",
 		},
+		// A first line without the label, verbatim from December runs.
+		// Breaking line: the reviewBareVerdict branch of parseReviewVerdict.
+		{name: "bare fail", text: "FAIL\n\nTwo acceptance requirements remain unmet.", want: "fail"},
+		{name: "bare fail after blank lines, in bold", text: "\n\n**FAIL**\n\ntext", want: "fail"},
+		{name: "bare fail with a dash tail", text: "FAIL — #2616 remains incomplete. Both findings are unresolved.", want: "fail"},
+		{name: "bare request changes", text: "REQUEST_CHANGES — Task #740", want: "fail"},
+		{name: "bare request changes with a space", text: "REQUEST CHANGES\n", want: "fail"},
+		{name: "bare reject", text: "REJECT — the changed test has a Rust type mismatch.", want: "fail"},
+		{name: "bare pass", text: "PASS\n\nBoth documents address all findings.", want: "pass"},
+		{name: "bare approve", text: "APPROVE — all three failures are test-side", want: "pass"},
+		{name: "bare pass with notes", text: "PASS WITH NOTES\n", want: "pass_with_notes"},
+		{name: "bare qualified pass", text: "PASS (with notes)", want: "pass_with_notes"},
+		{name: "a bare first line wins over a quoted label", text: "FAIL\n\nVERDICT: PASS is what the author expected.", want: "fail"},
+		{name: "a label below other text still counts", text: "Review of task 7\n\nVERDICT: FAIL", want: "fail"},
+		{name: "prose that starts with the word", text: "FAIL conditions are described below.", want: ""},
+		{name: "lower-case prose", text: "Pass - the ball", want: ""},
+		{name: "a bare token deeper in the text", text: "Summary\n\nFAIL\n", want: ""},
+		{name: "PASSED without a label", text: "PASSED", want: ""},
 		// Look-alikes that must stay unparsed.
 		{
 			name: "ACCEPTABLE is not ACCEPT",
@@ -179,6 +197,12 @@ func TestParseReviewVerdictFormatVariants(t *testing.T) {
 			t.Parallel()
 			require.Equal(t, tt.want, parseReviewVerdict(tt.text))
 		})
+	}
+
+	// The package of a fresh review session names the exact lines itself.
+	// Breaking line: reviewerVerdictFormat in reviewerInstructions.
+	for _, line := range []string{"VERDICT: PASS", "VERDICT: PASS_WITH_NOTES", "VERDICT: FAIL"} {
+		require.Contains(t, reviewerInstructions(), "\n"+line+"\n")
 	}
 
 	// The first line still wins over a quoted token deeper in the body,
