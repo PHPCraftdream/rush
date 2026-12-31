@@ -35,6 +35,7 @@ func TestScanForPSNewestAndDeadReadBudget(t *testing.T) {
 		return pid >= 222 && pid <= 224, "", false
 	}
 	t.Cleanup(func() { probeFn = originalProbe })
+	stubStartTimes(t, nil)
 
 	old := base.Add(-time.Hour)
 	for i := 0; i < 2000; i++ {
@@ -132,6 +133,7 @@ func TestScanForPSCancellationKeepsLowerBound(t *testing.T) {
 	originalProbe := probeFn
 	probeFn = func(pid int) (bool, string, bool) { return pid == 222, "", false }
 	t.Cleanup(func() { probeFn = originalProbe })
+	stubStartTimes(t, nil)
 	writeScanSnapshot(t, dir, scanSnapshotName("a-old-dead", 111), base.Add(-time.Hour), `{"pid":111}`)
 	writeScanSnapshot(t, dir, scanSnapshotName("b-old-live", 222), base.Add(-time.Hour), `{"pid":222}`)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -143,5 +145,40 @@ func TestScanForPSCancellationKeepsLowerBound(t *testing.T) {
 	}, nil, func() { uninspected++ })
 	if err != context.Canceled || uninspected != 1 || visited != 1 {
 		t.Fatalf("err=%v uninspected=%d visited=%d; want cancellation with a one-file lower-bound count and one partial row", err, uninspected, visited)
+	}
+}
+
+// stubStartTimes replaces the start times of processes; a missing pid is unknown.
+func stubStartTimes(t *testing.T, started map[int]time.Time) {
+	t.Helper()
+	original := startTimeFn
+	startTimeFn = func(pid int) (time.Time, bool) { at, ok := started[pid]; return at, ok }
+	t.Cleanup(func() { startTimeFn = original })
+}
+
+// Breaking line: the started half of cannotHaveWritten; without it every old
+// file whose pid was given to another process is opened.
+func TestScanForPSDoesNotOpenFilesOfReusedPIDs(t *testing.T) {
+	dir := setup(t)
+	base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	setNow(func() time.Time { return base })
+	t.Cleanup(func() { setNow(time.Now) })
+	originalProbe := probeFn
+	probeFn = func(int) (bool, string, bool) { return true, "", false }
+	t.Cleanup(func() { probeFn = originalProbe })
+	written := base.Add(-time.Hour)
+	stubStartTimes(t, map[int]time.Time{
+		301: written.Add(30 * time.Minute), // reused
+		302: written.Add(-time.Minute),     // the writer itself, idle since
+		303: written.Add(30 * time.Second), // within the clock tolerance
+	})
+	for pid := 301; pid <= 304; pid++ { // 304: start time unknown
+		writeScanSnapshot(t, dir, scanSnapshotName(fmt.Sprintf("p%d", pid), pid), written, fmt.Sprintf(`{"pid":%d}`, pid))
+	}
+	var pids []int
+	unopened := 0
+	err := ScanForPS(t.Context(), dir, false, func(e Entry) { pids = append(pids, e.PID) }, nil, func() { unopened++ })
+	if err != nil || unopened != 1 || fmt.Sprint(pids) != "[302 303 304]" {
+		t.Fatalf("err=%v unopened=%d opened=%v; want only the file of the reused pid 301 left unopened", err, unopened, pids)
 	}
 }

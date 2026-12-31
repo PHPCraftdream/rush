@@ -83,7 +83,8 @@ var psOpenEntryFile = os.Open
 // ScanForPS visits the snapshots of dir, the most recently written first, so
 // that a bounded scan reaches live processes before the leftovers of ended
 // ones. Without showAll an old file is not opened when the pid in its name is
-// dead, and unopened is called instead; age alone proves nothing, because an
+// dead or belongs to a process that started after the file was written, and
+// unopened is called instead; age alone proves nothing, because an
 // idle or suspended process stops writing. skip is called for a file that is
 // malformed or too large. Callbacks are synchronous. A missing dir is empty;
 // cancellation is checked between steps and returns ctx.Err().
@@ -142,23 +143,22 @@ func ScanForPS(ctx context.Context, dir string, showAll bool, visit func(Entry),
 		}
 		return files[i].name < files[j].name
 	})
-	deadPID := map[int]bool{}
+	owners := map[int]psOwner{}
 	for _, file := range files {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if !showAll && file.modTime.Before(cut) {
 			if pid, ok := psFilenamePID(file.name); ok {
-				isDead, checked := deadPID[pid]
+				owner, checked := owners[pid]
 				if !checked {
-					alive, stale := processStatus(pid, "")
-					isDead = !alive || stale
-					deadPID[pid] = isDead
+					owner = psOwnerOf(pid)
+					owners[pid] = owner
 				}
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				if isDead {
+				if owner.cannotHaveWritten(file.modTime) {
 					if unopened != nil {
 						unopened()
 					}
@@ -208,6 +208,26 @@ func ScanForPS(ctx context.Context, dir string, showAll bool, visit func(Entry),
 		}
 	}
 	return nil
+}
+
+// psOwner is the process that has the pid of a file name now.
+type psOwner struct {
+	alive   bool
+	started time.Time // zero when unknown
+}
+
+func psOwnerOf(pid int) psOwner {
+	if alive, _ := processStatus(pid, ""); !alive {
+		return psOwner{}
+	}
+	started, _ := startTimeFn(pid)
+	return psOwner{alive: true, started: started}
+}
+
+// cannotHaveWritten: Windows reuses pids quickly, so thousands of old files
+// name a running foreign process. The minute covers clock corrections.
+func (o psOwner) cannotHaveWritten(at time.Time) bool {
+	return !o.alive || (!o.started.IsZero() && o.started.After(at.Add(time.Minute)))
 }
 
 type psScanFile struct {
@@ -559,6 +579,8 @@ type Entry struct {
 
 // probeFn indirection lets tests stub the tri-state probe.
 var probeFn = procinfo.Probe
+
+var startTimeFn = procinfo.ProcessStartTime
 
 // processStatus tri-states liveness: dead/reused => stale, unknown => alive.
 func processStatus(pid int, expected string) (alive, stale bool) {
