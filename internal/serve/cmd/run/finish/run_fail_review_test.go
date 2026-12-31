@@ -4,6 +4,7 @@ package runfinish
 import (
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -16,6 +17,7 @@ func TestReviewVerdictExitCode(t *testing.T) {
 	t.Parallel()
 
 	require.Equal(t, 3, reviewFailExitCode)
+	require.Equal(t, 4, reviewMissingExitCode)
 
 	tests := []struct {
 		verdict      string
@@ -28,15 +30,33 @@ func TestReviewVerdictExitCode(t *testing.T) {
 		{"pass", true, 0, false},
 		{"pass_with_notes", true, 0, false},
 		{"", true, 0, false},
-		{"unverified", true, 0, false},
-		{"unparsed", true, 0, false},
-		{"error", true, 0, false},
+		// Breaking line: the default branch of ReviewVerdictExitCode.
+		{"unverified", true, reviewMissingExitCode, true},
+		{"unparsed", true, reviewMissingExitCode, true},
+		{"error", true, reviewMissingExitCode, true},
+		{"error", false, 0, false},
 	}
 	for _, tt := range tests {
 		code, hit := ReviewVerdictExitCode(tt.verdict, tt.failOnReview)
 		assert.Equal(t, tt.wantCode, code, "verdict %q flag %v", tt.verdict, tt.failOnReview)
 		assert.Equal(t, tt.wantHit, hit, "verdict %q flag %v", tt.verdict, tt.failOnReview)
 	}
+}
+
+// The envelope of a run whose review was lost ends the process with code 4.
+// Breaking line: `e.Verdict == "fail"` in ReviewFailError.ExitCode.
+func TestResultExitErrorOfALostReview(t *testing.T) {
+	t.Parallel()
+
+	res := &app.RunResult{ExitReason: "end_turn", ReviewVerdict: "error", SessionID: "s7"}
+	require.NoError(t, ResultExitError(res, false))
+	var review *ReviewFailError
+	require.ErrorAs(t, ResultExitError(res, true), &review)
+	assert.Equal(t, 4, review.ExitCode())
+	assert.Contains(t, review.Error(), `"error"`)
+	assert.Contains(t, review.Error(), "code 4")
+	assert.Contains(t, review.Error(), "rush result s7 --review")
+	assert.NotContains(t, review.Error(), "rejected")
 }
 
 // TestReviewFailErrorExitCodeAndMessage checks the typed error's public

@@ -63,7 +63,9 @@ configured (--role <exact name>):
                       line) or error (the review turn failed). By default,
                       the verdict is an opinion of a second model and
                       does not change the exit code. With --fail-on-review a "fail"
-                      verdict maps the run's exit to code 3 (pass,
+                      verdict maps the run's exit to code 3, and a review
+                      without a usable verdict (error, unparsed,
+                      unverified) to code 4 (pass,
                       pass_with_notes, no reviewer pass, and a run that
                       itself failed keep their own exit codes). The reviewer turn's toolset is
                       read-only (view/grep/glob/ls/git_read/
@@ -199,7 +201,8 @@ Flags: --until-review-pass, --max-attempts
                         --on-finish runs once with the last started attempt's
                         values and the final exit reason.
                         --fail-on-review applies to the last attempt's
-                        verdict (exit code 3 when it is "fail"). The final
+                        verdict (exit code 3 when it is "fail", 4 when
+                        the review gave no usable verdict). The final
                         --json envelope carries attempts: [{attempt,
                         exit_reason, review_verdict, duration_ms,
                         cost_usd}] (attempt is 1-based; duration_ms is the
@@ -279,7 +282,8 @@ Output modes (mutually exclusive --stream / --json):
                      pass/pass_with_notes/fail/unverified/unparsed/error;
                      final_text stays the executor's answer and the exit
                      code stays the executor's unless --fail-on-review maps
-                     a "fail" verdict to code 3. Tool-call
+                     a "fail" verdict to code 3 or a review without a
+                     usable verdict to code 4. Tool-call
                      heartbeat still goes to stderr so wrappers can show
                      progress. With --until-review-pass the envelope also
                      carries attempts: [{attempt, exit_reason, review_verdict,
@@ -683,13 +687,15 @@ unaffected and always starts every non-disabled server.
               genuinely needs an MCP server rush would otherwise skip.
 
 == Exit codes ==
-  0    success (including any reviewer verdict other than "fail")
+  0    success (without --fail-on-review: whatever the reviewer said)
   1    run error, usage/input refusal, budget refusal, exit_reason
        invalid_json (--format json not met), or a timeout exit (a process
        still alive 60s past a --timeout deadline is force-killed with 124)
        awaiting_answer, peak_hours, queued, stalled, canceled, and
        max_tokens exit 1. For awaiting_answer, resume the same session with the same role.
   3    --fail-on-review and the (last attempt's) reviewer verdict is "fail"
+  4    --fail-on-review and the review gave no usable verdict (error, unparsed,
+       unverified)
   70   batch runtime fault (a batch record could not be written)
   75   stop refusal (before run setup)
   124  process force-killed after the --timeout grace period

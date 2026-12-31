@@ -16,4 +16,5 @@ func TestFailOnReviewFlagHelpDocumentsCode(t *testing.T) {
 	flag := runCmd.Flags().Lookup("fail-on-review")
 	require.NotNil(t, flag)
 	assert.Contains(t, flag.Usage, "code 3")
+	assert.Contains(t, flag.Usage, "code 4")
 }

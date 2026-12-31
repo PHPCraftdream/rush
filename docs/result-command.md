@@ -105,10 +105,13 @@ so), so background completion notifications look successful. The optional
 `--fail-on-review` flag changes this: when the run itself completed
 successfully and the automatic reviewer's verdict is exactly `"fail"`, the
 process exits with the dedicated code **3**. A stderr message names the flag,
-the verdict and the code, and points at `rush result <session> --review`.
+the verdict and the code, and points at `rush result <session> --review`. A
+review that gave no usable verdict — the review turn failed (`error`), the
+answer has no verdict (`unparsed`), or the reviewer passed the run without
+checking anything (`unverified`) — exits with code **4**: a lost review must
+not look like a passed one.
 
-- `pass` and `pass_with_notes` stay 0; other verdicts (`unverified`,
-  `unparsed`, `error`) and a run with no reviewer pass stay 0.
+- `pass` and `pass_with_notes` stay 0, and so does a run with no reviewer pass.
 - A run that itself failed keeps its own exit code — the flag never masks a
   real failure.
 - The stdout envelope is byte-identical in every case; only the process exit
@@ -122,6 +125,7 @@ the verdict and the code, and points at `rush result <session> --review`.
 | 0 | success (including review-fail without the flag, and `pass`/`pass_with_notes` with it) |
 | 1 | generic run error (also `exit_reason: "invalid_json"`) |
 | 3 | review verdict `"fail"` with `--fail-on-review` (public contract for wrapper scripts; `rush ping` uses its own separate code 3 for "degraded" — different subcommand) |
+| 4 | `--fail-on-review` and the review gave no usable verdict (`error`, `unparsed`, `unverified`) |
 | 70 | batch runtime fault (a batch record could not be written) |
 | 75 | stop refusal (before run setup) |
 | 124 | timeout hard backstop force-kill |
