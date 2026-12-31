@@ -48,6 +48,9 @@ func gitLaneCopy(t *testing.T, root string, args ...string) {
 
 func applyLaneCopy(t *testing.T, main, lane string, patterns []string, stderr *bytes.Buffer) (int, error) {
 	t.Helper()
+	if stderr == nil {
+		stderr = &bytes.Buffer{} // a nil *bytes.Buffer is not a nil io.Writer
+	}
 	return Apply(context.Background(), main, lane, patterns, stderr)
 }
 
