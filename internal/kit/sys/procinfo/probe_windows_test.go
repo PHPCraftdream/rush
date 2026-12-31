@@ -3,6 +3,7 @@
 package procinfo
 
 import (
+	"os"
 	"testing"
 	"time"
 
@@ -39,5 +40,18 @@ func TestFiletimeToUnix(t *testing.T) {
 	}
 	if _, ok := filetimeToUnix(42); ok {
 		t.Fatal("pre-epoch ticks should not convert")
+	}
+}
+
+// Breaking line: `at += uintptr(p.NextEntryOffset)` in StartTimes; the walk
+// must reach this process and agree with the handle of the process.
+func TestStartTimesListsThisAndTheSystemProcess(t *testing.T) {
+	times := StartTimes()
+	want, ok := ProcessStartTime(os.Getpid())
+	if !ok || !times[os.Getpid()].Equal(want) {
+		t.Fatalf("start of this process = %v, want %v (known=%v, %d processes listed)", times[os.Getpid()], want, ok, len(times))
+	}
+	if system := times[4]; system.IsZero() || system.After(want) {
+		t.Fatalf("start of the system process = %v, want a time before %v", system, want)
 	}
 }

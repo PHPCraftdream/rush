@@ -33,7 +33,9 @@ const (
 	psClearScreen = "\x1b[H\x1b[2J\x1b[3J"
 )
 
-var psRefreshTimeout = time.Second
+// psRefreshTimeout leaves the render and the write their share of
+// psFrameBudget. A cold disk needs more than a second for a large directory.
+var psRefreshTimeout = 2 * time.Second
 
 // psFrameBudget is the shared end-to-end deadline for one refresh: source
 // collection within psRefreshTimeout, then the off-caller render under the
