@@ -36,7 +36,7 @@ Registry layout notes (verified this pass):
 `internal/kit/sys` | 0 | OS/system integration family | aggregates sub-packages below | kit
 `internal/kit/sys/machinelock` | 7 | Cross-process single-instance machine lock with idle/progress liveness and per-platform process-tree sampling (Windows counters; Linux procfs `process_proc_linux.go`; macOS/Unix `ps` sampling `process_ps_*.go`, PR #599 split of the old `process_unix.go`) | `Acquire`, `Release`, `RunWithOptions`, `Options`, `ProcessAlive`, `ProcessTreeCPU`, `ProcessTreeCPUSample`, `Record`, `List`, `ForgetProcessTree` | kit
 `internal/kit/sys/platform` | 6 | Platform process launching (window hiding, job objects, source-tree guard) | `Command`, `HideConsoleWindow`, `AssignToNewJobObject`, `GuardSourceTreeRun`, `IsInSourceTree` | kit
-`internal/kit/sys/procinfo` | 7 | Process liveness probing and kill | `Alive`, `Probe`, `StartToken`, `IsProcessAlive`, `KillProcess` | kit
+`internal/kit/sys/procinfo` | 9 | Process liveness probing and kill | `Alive`, `Probe`, `StartToken`, `StartTimes`, `IsProcessAlive`, `KillProcess` | kit
 `internal/kit/sys/proctrack` | 5 | Tracking and tearing down spawned process trees | `TrackProcessTree`, `UntrackProcessTree`, `KillAllTrackedTrees`, `TrackedProcessCount`, `StartProcessUnlessStopping` | kit
 `internal/kit/sys/shell` | 4 | Embedded shell execution family, command policy | aggregates sub-packages below | kit
 `internal/kit/sys/shell/shellbg` | 6 | Background shell manager and completion holds (`BackgroundShellManager` family; consumer of `machinelock` CPU sampling) | `BackgroundShellManager`, `GetBackgroundShellManager`, `BackgroundExecution` | kit
