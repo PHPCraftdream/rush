@@ -30,6 +30,10 @@ import (
 
 const recoveryFailureCodexBody = `{"error":{"code":"context_length_exceeded","type":"invalid_request_error","message":"request exceeds context"}}`
 
+// codexRecoveryHangGuard only stops a hung test. The tests take under a second,
+// but a stalled CI disk made one of them 14 s long (2026-12-31).
+const codexRecoveryHangGuard = time.Minute
+
 type recoveryFailureTransport struct {
 	target *url.URL
 	base   http.RoundTripper
@@ -287,7 +291,7 @@ func newRecoveryFailureHarness(t *testing.T, workerMode, codexMode string) *reco
 	require.NoError(t, err)
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
-	provider, err := codexprovider.New(&http.Client{Transport: recoveryFailureTransport{target: target, base: transport}, Timeout: 3 * time.Second}, &oauth.Token{AccessToken: "failure-codex-token"})
+	provider, err := codexprovider.New(&http.Client{Transport: recoveryFailureTransport{target: target, base: transport}, Timeout: codexRecoveryHangGuard}, &oauth.Token{AccessToken: "failure-codex-token"})
 	require.NoError(t, err)
 	codexModel, err := provider.LanguageModel(t.Context(), "gpt-5-codex")
 	require.NoError(t, err)
@@ -335,7 +339,7 @@ func newRecoveryFailureHarness(t *testing.T, workerMode, codexMode string) *reco
 	h.pinned = &resolvedOverrides{smart: model, fast: model, providerCfg: codexConfig}
 	d.sessionHash = recoveryFailureHash(f.sessID)
 
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), codexRecoveryHangGuard)
 	defer cancel()
 	var pinnedID string
 	for i := 0; i < 30; i++ {
@@ -370,7 +374,7 @@ func recoveryFailureHost(endpoint string) string {
 
 func (h *recoveryFailureHarness) execute(t *testing.T, prompt string) error {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), codexRecoveryHangGuard)
 	defer cancel()
 	_, err := h.f.coord.runInternal(ctx, h.f.sessID, prompt, h.pinned)
 	return err
@@ -464,7 +468,7 @@ func TestCodexRecoveryWorkerHTTP400CleansSummaryAndPreservesHistory(t *testing.T
 func TestCodexRecoveryCancellationDuringWorkerStreamCleansSummary(t *testing.T) {
 	h := newRecoveryFailureHarness(t, "cancel-stream", "safe-http-400")
 	before := recoveryFailureSnapshot(t, h.f)
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), codexRecoveryHangGuard)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
@@ -473,7 +477,7 @@ func TestCodexRecoveryCancellationDuringWorkerStreamCleansSummary(t *testing.T) 
 	}()
 	select {
 	case <-h.workerStarted:
-	case <-time.After(4 * time.Second):
+	case <-time.After(codexRecoveryHangGuard):
 		cancel()
 		t.Fatal("worker stream did not start")
 	}
@@ -481,7 +485,7 @@ func TestCodexRecoveryCancellationDuringWorkerStreamCleansSummary(t *testing.T) 
 	select {
 	case err := <-done:
 		require.ErrorIs(t, err, context.Canceled)
-	case <-time.After(4 * time.Second):
+	case <-time.After(codexRecoveryHangGuard):
 		t.Fatal("canceled recovery did not stop")
 	}
 	require.EqualValues(t, 1, h.trace.codexCount.Load())
@@ -567,7 +571,7 @@ func TestCodexRecoveryOpaqueOrPartialFailureNeverStartsWorker(t *testing.T) {
 
 func TestCodexRecoveryTransportRetryNeverStartsWorker(t *testing.T) {
 	h := newRecoveryFailureHarness(t, "success", "transport-failure")
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), codexRecoveryHangGuard)
 	defer cancel()
 	const seededCallID = "call_transport_seed"
 	seededAssistant, err := h.f.env.messages.Create(ctx, h.f.sessID, message.CreateMessageParams{
@@ -678,7 +682,7 @@ func TestCodexRecoverySafeHTTPRejectionFollowsOverlargeOriginalRequest(t *testin
 	})
 	f.sa.disableAutoSummarize = false
 	f.coord.cfg.Config().Models[config.SelectedModelTypeWorker] = config.SelectedModel{}
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), codexRecoveryHangGuard)
 	defer cancel()
 	_, err := f.env.messages.Create(ctx, f.sessID, message.CreateMessageParams{
 		Role:  message.User,
