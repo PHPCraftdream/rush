@@ -525,6 +525,9 @@ var runCmd = &cobra.Command{
 			ScopeRevert:                 scopeCfg.Revert,
 			ReviewerDecision:            decision,
 		}
+		if wt != nil {
+			overrides.CopiedFiles = wt.copiedFiles
+		}
 		if err := applyReportRetryOverride(cmd, &overrides); err != nil {
 			return err
 		}

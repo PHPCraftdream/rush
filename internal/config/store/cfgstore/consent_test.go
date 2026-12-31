@@ -467,6 +467,20 @@ func TestConsentMatchesFoldedKeysLikeDecoder(t *testing.T) {
 	require.Equal(t, "https://global.invalid/v1", shared.BaseURL)
 }
 
+func TestWorktreeCopyNeedsProjectConsent(t *testing.T) {
+	// Breaking change: copy patterns must use the same list trust semantics as worktree hooks.
+	p := newConsentProject(t)
+	writeConsentJSON(t, filepath.Join(p.root, "rush.json"), map[string]any{
+		"options": map[string]any{"worktree": map[string]any{"copy": []any{".env.local", "certs/*.pem"}}},
+	})
+	err := config.CheckProjectConsent(p.root, p.dataDir, func(command config.ProjectCommand) bool {
+		return strings.EqualFold(command.Field, "options.worktree.copy")
+	})
+	var pending *config.ProjectConsentError
+	require.ErrorAs(t, err, &pending)
+	require.ElementsMatch(t, []string{"options.worktree.copy", "options.worktree.copy"}, pendingFields(pending.Commands))
+}
+
 // Fails if IsWorktreeHookCommand in init.go goes back to ToLower: the commit
 // flow would not ask about the withheld hook.
 func TestFoldedWorktreeHookNeedsConsent(t *testing.T) {

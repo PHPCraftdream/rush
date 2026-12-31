@@ -679,7 +679,8 @@ rush worktree prune --merged-into main --dry-run
 
 - **commit** takes `--all`, `--paths` or `--from-last-run`, and never pushes or
   amends. `options.worktree.before_commit` hooks run first; the `paths` they
-  name join the commit.
+  name join the commit. `options.worktree.copy` files are private lane inputs;
+  copied paths are excluded from `--all` and won't be staged by that selection.
 - **sync** merges the base into the lane and never rebases. Conflicts can be
   resolved per path (`theirs`, `ours`, `union-lines`, `union-blocks`), from
   flags or from `.rush/sync.toml` in the main checkout. An unresolved conflict

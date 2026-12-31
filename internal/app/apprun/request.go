@@ -236,6 +236,9 @@ type RunOverrides struct {
 	// slot before starting (0 = no wait). The CLI run gate sets it; the run
 	// loop copies it into the envelope's additive slot_wait_ms field.
 	SlotWaitMs int64
+	// CopiedFiles is present for a newly created lane when worktree copy is
+	// configured, including an empty match set; nil means it was not applied.
+	CopiedFiles *int
 	// StdinWarning is an optional warning about stdin handling, included in
 	// the final run envelope when nonempty.
 	StdinWarning string

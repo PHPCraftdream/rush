@@ -359,10 +359,13 @@ func foldKey(name string) string {
 	}, name)
 }
 
-// isWorktreeHooks reports whether path is a list of worktree hook commands.
+// isWorktreeHooks reports whether path is a list of consent-gated commands.
 func isWorktreeHooks(path []string) bool {
-	return len(path) == 3 && strings.EqualFold(path[0], "options") && strings.EqualFold(path[1], "worktree") &&
-		(strings.EqualFold(path[2], "after_sync") || strings.EqualFold(path[2], "before_commit"))
+	return isWorktreePath(path) && (strings.EqualFold(path[2], "after_sync") || strings.EqualFold(path[2], "before_commit") || strings.EqualFold(path[2], "copy"))
+}
+
+func isWorktreePath(path []string) bool {
+	return len(path) == 3 && strings.EqualFold(path[0], "options") && strings.EqualFold(path[1], "worktree")
 }
 
 func worktreeHookKey(path []string, hook any) string {

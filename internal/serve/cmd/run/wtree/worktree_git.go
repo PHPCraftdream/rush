@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtree/lanecopy"
 )
 
 // worktreeRemoveAttempts is how many times removeGitWorktree retries a
@@ -235,6 +236,8 @@ type WorktreeTarget struct {
 	MainRoot string
 	Path     string
 	Branch   string
+	// CopiedFiles is nil unless files were to be copied into a new worktree.
+	CopiedFiles *int
 }
 
 // worktreeFetchTimeout bounds the `git fetch <remote> <ref>` performed
@@ -319,14 +322,22 @@ type WorktreeOption func(*worktreePrepareOptions)
 
 // worktreePrepareOptions is the option bag PrepareWorktree reads.
 type worktreePrepareOptions struct {
-	fetch       bool
-	fetchRunner fetchRunner
+	fetch        bool
+	fetchRunner  fetchRunner
+	copyPatterns func(mainRoot string) ([]string, error)
 }
 
 // WithWorktreeFetch opts PrepareWorktree into fetching the resolved
 // <remote>/<ref> base before creating a new branch.
 func WithWorktreeFetch(fetch bool) WorktreeOption {
 	return func(o *worktreePrepareOptions) { o.fetch = fetch }
+}
+
+// WithWorktreeCopy names the files of the main checkout to copy into a newly
+// created worktree: patterns is asked once, before anything is created, and
+// its error refuses the creation. A reused worktree is left as it is.
+func WithWorktreeCopy(patterns func(mainRoot string) ([]string, error)) WorktreeOption {
+	return func(o *worktreePrepareOptions) { o.copyPatterns = patterns }
 }
 
 // WithWorktreeFetchRunner overrides the fetch execution for tests; the
@@ -377,6 +388,18 @@ func PrepareWorktree(
 		return WorktreeTarget{}, err
 	}
 
+	var copyPatterns []string
+	if opt.copyPatterns != nil && plan.Kind != WorktreePlanReuse {
+		if copyPatterns, err = opt.copyPatterns(mainRoot); err != nil {
+			return WorktreeTarget{}, err
+		}
+	}
+	if len(copyPatterns) > 0 {
+		if err := lanecopy.CheckRoots(mainRoot, plan.Path); err != nil {
+			return WorktreeTarget{}, fmt.Errorf("preflight worktree copy: %w", err)
+		}
+	}
+	branchCreated := false
 	switch plan.Kind {
 	case WorktreePlanReuse:
 		fmt.Fprintf(stderr, "reusing worktree %s (branch %s)\n",
@@ -405,6 +428,7 @@ func PrepareWorktree(
 			"-b", plan.Branch, plan.Path, baseRef); err != nil {
 			return WorktreeTarget{}, err
 		}
+		branchCreated = true
 		WarnStaleWorktreeBase(ctx, mainRoot, baseRef, stderr)
 	case WorktreePlanCreateExistingBranch:
 		if _, err := GitIn(ctx, mainRoot, "worktree", "add", "-q",
@@ -418,14 +442,42 @@ func PrepareWorktree(
 		}
 	}
 
+	var copiedFiles *int
+	if len(copyPatterns) > 0 {
+		count, copyErr := lanecopy.Apply(ctx, mainRoot, plan.Path, copyPatterns, stderr)
+		if copyErr != nil {
+			rollbackErr := rollbackCreatedWorktree(ctx, mainRoot, plan.Path, plan.Branch, branchCreated)
+			if rollbackErr != nil {
+				fmt.Fprintf(stderr, "warning: failed to roll back newly created worktree %s: %v\n", plan.Path, rollbackErr)
+			}
+			return WorktreeTarget{}, fmt.Errorf("copy configured worktree files: %w", copyErr)
+		}
+		fmt.Fprintf(stderr, "copied %d file(s) into new worktree %s\n", count, plan.Path)
+		copiedFiles = &count
+	}
 	if ignored, err := gitcmd.IsIgnored(ctx, mainRoot, plan.Path); err == nil && !ignored {
 		fmt.Fprintf(stderr, "warning: %s is not ignored by git — add %q to .gitignore to keep worktrees out of git status\n",
 			filepath.Join(mainRoot, WorktreeDirName)+string(os.PathSeparator), WorktreeDirName+"/")
 	}
 
 	return WorktreeTarget{
-		MainRoot: mainRoot,
-		Path:     plan.Path,
-		Branch:   plan.Branch,
+		MainRoot:    mainRoot,
+		Path:        plan.Path,
+		Branch:      plan.Branch,
+		CopiedFiles: copiedFiles,
 	}, nil
+}
+
+// rollbackCreatedWorktree removes the worktree this call created and, when it
+// created the branch too, the branch.
+func rollbackCreatedWorktree(ctx context.Context, mainRoot, lane, branch string, branchCreated bool) error {
+	cleanupCtx := context.WithoutCancel(ctx)
+	_, err := GitIn(cleanupCtx, mainRoot, "worktree", "remove", "--force", lane)
+	if err != nil {
+		return err
+	}
+	if branchCreated {
+		_, err = GitIn(cleanupCtx, mainRoot, "branch", "-D", branch)
+	}
+	return err
 }

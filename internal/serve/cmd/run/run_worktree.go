@@ -124,6 +124,7 @@ type runWorktree struct {
 	mirror       *wtree.StreamMirror
 	prevCwd      string
 	startedAt    time.Time
+	copiedFiles  *int // see WorktreeTarget.CopiedFiles
 }
 
 // resolveRunWorktree reads options.worktree.default_base and
@@ -131,6 +132,8 @@ type runWorktree struct {
 // or creates the worktree. fetchFlag is the --fetch flag; it wins over
 // the config switch (bool flags cannot express an explicit false, so the
 // effective switch is flag || config).
+// options.worktree.copy and its consent come from the main checkout, whose
+// files it names, wherever the command starts.
 func resolveRunWorktree(
 	ctx context.Context, cwd, dataDirFlag, slug, base, branch string, stderr io.Writer,
 	fetchFlag bool,
@@ -141,7 +144,15 @@ func resolveRunWorktree(
 	}
 	return wtree.PrepareWorktree(ctx, cwd, slug, base, branch,
 		strings.TrimSpace(wo.DefaultBase), stderr,
-		wtree.WithWorktreeFetch(fetchFlag || wo.Fetch))
+		wtree.WithWorktreeFetch(fetchFlag || wo.Fetch), wtree.WithWorktreeCopy(func(mainRoot string) ([]string, error) {
+			main, err := config.ResolveWorktreeOptions(mainRoot, dataDirFlag)
+			if err != nil || len(main.Copy) == 0 {
+				return nil, err
+			}
+			return main.Copy, config.CheckProjectConsent(mainRoot, dataDirFlag, func(c config.ProjectCommand) bool {
+				return strings.EqualFold(c.Field, "options.worktree.copy")
+			})
+		}))
 }
 
 // prepareRunWorktree resolves or creates the worktree, chdirs into it,
@@ -186,6 +197,7 @@ func prepareRunWorktree(
 		mirror:       mirror,
 		prevCwd:      prevCwd,
 		startedAt:    startedAt,
+		copiedFiles:  target.CopiedFiles,
 	}, nil
 }
 

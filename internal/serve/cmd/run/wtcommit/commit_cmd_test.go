@@ -20,6 +20,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtree/lanecopy"
 	"github.com/stretchr/testify/require"
 )
 
@@ -54,6 +55,15 @@ func wtcWrite(t *testing.T, path, content string) {
 	t.Helper()
 	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
 	require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
+}
+
+// wtcCopyLaneFile runs the real lane-copy implementation for one file.
+func wtcCopyLaneFile(t *testing.T, main, lane string) {
+	t.Helper()
+	wtcWrite(t, filepath.Join(main, "copied.txt"), "from main\n")
+	count, err := lanecopy.Apply(t.Context(), main, lane, []string{"copied.txt"}, bytes.NewBuffer(nil))
+	require.NoError(t, err)
+	require.Equal(t, 1, count)
 }
 
 // wtcAddLane creates a rush-shaped worktree under <main>/worktrees/<slug>
@@ -236,6 +246,62 @@ func TestWorktreeCommitAllSelection(t *testing.T) {
 	status := wtcGit(t, lane, "status", "--porcelain", "--untracked-files=all")
 	require.NotContains(t, status, "ignored.log")
 	require.Equal(t, "all changes", wtcGit(t, lane, "log", "-1", "--format=%s"))
+}
+
+func TestWorktreeCommitAllSkipsLaneCopiedFiles(t *testing.T) {
+	// Breaking change: --all would stage an untracked lane-copy manifest entry.
+	main, lane := wtcFixture(t)
+	wtcCopyLaneFile(t, main, lane)
+	wtcWrite(t, filepath.Join(lane, "README.md"), "modified\n")
+	wtcWrite(t, filepath.Join(lane, "keep.txt"), "keep\n")
+	wtcWrite(t, filepath.Join(lane, "skip.log"), "skip\n")
+	stdout, _, err := runCommit(t, main, "task-a", "--all", "--exclude", "*.log", "-m", "all changes")
+	require.NoError(t, err)
+	collapsed := strings.Join(strings.Fields(stdout), " ")
+	require.Contains(t, collapsed, "M README.md")
+	require.Contains(t, collapsed, "A keep.txt")
+	require.NotContains(t, collapsed, "copied.txt")
+	require.NotContains(t, collapsed, "skip.log")
+	stdout, _, err = runCommit(t, main, "task-a", "--all", "-m", "all without excludes")
+	require.NoError(t, err)
+	require.Contains(t, strings.Join(strings.Fields(stdout), " "), "A skip.log")
+	require.Contains(t, wtcGit(t, lane, "status", "--porcelain", "--untracked-files=all"), "copied.txt")
+}
+
+func TestWorktreeCommitRefusesPreStagedLaneCopiedFile(t *testing.T) {
+	// Breaking change: a pre-staged lane-copy file would be committed by --all.
+	main, lane := wtcFixture(t)
+	wtcCopyLaneFile(t, main, lane)
+	wtcGit(t, lane, "add", "copied.txt")
+	head := wtcGit(t, lane, "rev-parse", "HEAD")
+	_, _, err := runCommit(t, main, "task-a", "--all", "-m", "no copied files")
+	require.ErrorContains(t, err, "lane-copy path copied.txt is already staged")
+	require.Equal(t, head, wtcGit(t, lane, "rev-parse", "HEAD"))
+	require.Equal(t, "copied.txt", wtcGit(t, lane, "diff", "--cached", "--name-only"))
+}
+
+func TestWorktreeCommitExplicitPathsCanSelectLaneCopiedFile(t *testing.T) {
+	// Breaking change: an --all filter would drop a copied file named explicitly with --paths.
+	main, lane := wtcFixture(t)
+	wtcCopyLaneFile(t, main, lane)
+	stdout, _, err := runCommit(t, main, "task-a", "--paths", "copied.txt", "-m", "explicit copy")
+	require.NoError(t, err)
+	require.Contains(t, strings.Join(strings.Fields(stdout), " "), "A copied.txt")
+	require.Equal(t, "from main\n", wtcGitRaw(t, lane, "show", "HEAD:copied.txt"))
+}
+
+func TestWorktreeCommitRefusesHookStagedLaneCopiedFile(t *testing.T) {
+	// Breaking change: a before-commit hook could stage a filtered lane-copy file.
+	main, lane := wtcFixture(t)
+	wtcCopyLaneFile(t, main, lane)
+	wtcWrite(t, filepath.Join(lane, "README.md"), "modified\n")
+	wtcWrite(t, filepath.Join(main, "rush.json"), `{"options":{"worktree":{"before_commit":[{"cmd":["git","add","copied.txt"]}]}}}`)
+	head := wtcGit(t, lane, "rev-parse", "HEAD")
+	_, _, err := runCommit(t, main, "task-a", "--all", "-m", "no copied files")
+	require.ErrorContains(t, err, "before-commit hook staged lane-copy path copied.txt")
+	require.Equal(t, head, wtcGit(t, lane, "rev-parse", "HEAD"))
+	require.ElementsMatch(t, []string{"README.md", "copied.txt"},
+		strings.Fields(wtcGit(t, lane, "diff", "--cached", "--name-only")))
 }
 
 func TestWorktreeCommitPathsStagesExactly(t *testing.T) {

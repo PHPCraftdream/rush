@@ -1264,6 +1264,13 @@
           "$ref": "#/$defs/WorktreePublishOptions",
           "description": "Policy for the publish commands (rush worktree push/pr/land). Global config only: a project or workspace config cannot set or widen it. Absent = push"
         },
+        "copy": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "description": "Main checkout relative paths or globs copied into a new worktree before rush run. Only untracked regular files. Maximum 200 files and 50 MB. Existing files are never overwritten. Links and reserved paths are not copied. Secret-like files are skipped unless exactly listed."
+        },
         "after_sync": {
           "items": {
             "$ref": "#/$defs/WorktreeHook"
