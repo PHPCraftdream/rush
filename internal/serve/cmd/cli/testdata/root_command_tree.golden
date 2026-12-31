@@ -133,7 +133,10 @@ grok-del|grok-del
 grok-init|--global||bool|false
 grok-init|--local||bool|false
 grok-init|grok-init
+limits clear|--max-requests||bool|false
+limits clear|--max-runs||bool|false
 limits clear|clear
+limits set|--max-requests||string|
 limits set|--max-runs||int|0
 limits set|set
 limits show|show

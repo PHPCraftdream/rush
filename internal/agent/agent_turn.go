@@ -495,6 +495,7 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	stall.ArmStallAbort(a.stallAbortClosure(call.SessionID, &watchdogCauseVal, toolMaxDuration, idleTimeout, smartModel, cancel, wd.ForceStall))
 	// Compaction (task #310) and CLI-provider streams report progress through genCtx.
 	genCtx = turnstep.WithCLIToolActivity(withWatchdogBump(genCtx, wd.Bump), bumpActivity, wd, stall)
+	genCtx = drainctl.WithStallPause(genCtx, stall.SetPaused)
 	// toolStarted/toolFinished bracket tool execution so the watchdog pauses
 	// its idle timer while a (possibly long) tool runs — see watchdog.StreamWatchdog.
 	toolStarted := func() {

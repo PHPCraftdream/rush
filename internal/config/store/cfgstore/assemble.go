@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -186,6 +187,10 @@ func AssembleCandidate(spec CandidateSpec) (*Candidate, error) {
 	global, project := trust.splitDocuments(screenedDocs)
 	if err := cfgmerge.ApplyGlobalFloor(cfg, global, project); err != nil {
 		return nil, fmt.Errorf("failed to apply global restrictions: %w", err)
+	}
+	// After the floor: an ignored project value must not fail the load.
+	if err := cfgmodel.ValidateMaxConcurrentRequests(cfg.Options.MaxConcurrentRequests); err != nil {
+		return nil, err
 	}
 	if err := cfgmodel.ValidateRunWriteScope(cfg.Permissions); err != nil {
 		return nil, fmt.Errorf("invalid permissions.run write scope: %w", err)
@@ -791,6 +796,7 @@ func PrepareGlobalBaseline(ctx context.Context, inputs *globalBaselineInputs) (*
 		cfg.Hooks = inputs.previousLocked.Hooks
 		cfg.Permissions = inputs.previousLocked.Permissions
 		cfg.Options.Network = inputs.previousLocked.Options.Network
+		cfg.Options.MaxConcurrentRequests = maps.Clone(inputs.previousLocked.Options.MaxConcurrentRequests)
 	}
 
 	// Configure with a NEW candidate carrying only Config and the same known

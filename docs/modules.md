@@ -192,6 +192,7 @@ Registry layout notes (verified this pass):
 `internal/agent/runtime/policy/supervision` | 2 | Supervision policy (arming/debt floors) | — | agent
 `internal/agent/runtime/policy/toolwrap` | 7 | Tool wrap/shaping policy (pinning, logged doors, restricted dispatch) | — | agent
 `internal/agent/runtime/policy/usage` | 6 | Usage accounting policy incl. peak-hours request gate | — | agent
+`internal/agent/runtime/policy/usage/requestlimit` | 1 | Per-provider request limit: a provider wrapper that waits for a machine-wide slot (`options.max_concurrent_requests`) | `requestlimit.NewProvider` | agent
 `internal/agent/runtime/wakectl` | 8 | Wake control: schedulers, once-wake schedules, wake tools | — | agent
 `internal/agent/safety` | 0 | Safety family grouping (guard, limits, notify, permission) | groups sub-packages | agent
 `internal/agent/safety/agentguard` | 7 | Command safety screening (banned cmds, git writes, window openers) | `Check`, `CheckAll`, `CheckArgs`, `CheckGitWrites`, `CommandBlockFunc`, `DeniedError` | agent

@@ -342,6 +342,10 @@ type Options struct {
 	// Worktree holds options for `rush run --worktree` worktree creation.
 	// Pointer so nil means "no worktree options configured".
 	Worktree *WorktreeOptions `json:"worktree,omitempty" jsonschema:"description=Options for rush run --worktree worktree creation"`
+	// MaxConcurrentRequests caps concurrent API requests per provider (global-only).
+	// Unknown and CLI provider entries are ignored with a once-per-ID warning.
+	MaxConcurrentRequests map[string]int `json:"max_concurrent_requests,omitempty" jsonschema:"description=Global-only map of provider IDs to maximum concurrent API requests; values must be positive integers; unknown and CLI providers are ignored with a warning."`
+
 	// MaxConcurrentRuns caps how many `rush run` processes may run at once on
 	// this machine; 0, the default, is unlimited and the run gate is never
 	// touched. Global-only: read from the global config slots, never from a
