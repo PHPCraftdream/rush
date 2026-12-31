@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,7 +16,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/app"
-
+	"github.com/PHPCraftdream/rush/internal/config"
 	cmdtest "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
 	wtree "github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtree"
 	"github.com/spf13/cobra"
@@ -388,6 +389,102 @@ func TestResolveRunWorktreeCurrentBaseSilent(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, mainSha, rtWorktreeBranchSha(t, repo, "lane-cur"))
 	require.Empty(t, buf.String())
+}
+
+func TestResolveRunWorktreeCopyConfigWiresIntoNewLane(t *testing.T) {
+	// Breaking line: WithWorktreeCopy in resolveRunWorktree.
+	isolateRunWorktreeGlobals(t)
+	main := makeRunWorktreeOriginRepo(t)
+	require.NoError(t, os.WriteFile(filepath.Join(main, "rush.json"),
+		[]byte(`{"options":{"worktree":{"copy":["local/*.conf"]}}}`), 0o644))
+	require.NoError(t, os.MkdirAll(filepath.Join(main, "local"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(main, "local", "dev.conf"), []byte("x=1\n"), 0o644))
+	var stderr strings.Builder
+	target, err := resolveRunWorktree(context.Background(), main, "", "lane-copy-config", "", "", &stderr, false)
+	require.NoError(t, err)
+	contents, err := os.ReadFile(filepath.Join(target.Path, "local", "dev.conf"))
+	require.NoError(t, err)
+	require.Equal(t, "x=1\n", string(contents))
+}
+
+func TestResolveRunWorktreeCopyConfigUsesMainCheckout(t *testing.T) {
+	// Breaking line: ResolveWorktreeOptions(mainRoot, ...) in resolveRunWorktree; with cwd the lane's list applies.
+	isolateRunWorktreeGlobals(t)
+	main := makeRunWorktreeOriginRepo(t)
+	sourceLane, err := wtree.PrepareWorktree(context.Background(), main, "source-lane", "", "", "", io.Discard)
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(filepath.Join(main, "local"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(main, "local", "main.conf"), []byte("from main\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(main, "local", "lane.conf"), []byte("from lane\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(main, "rush.json"),
+		[]byte(`{"options":{"worktree":{"copy":["local/main.conf"]}}}`), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(sourceLane.Path, "rush.json"),
+		[]byte(`{"options":{"worktree":{"copy":["local/lane.conf"]}}}`), 0o644))
+
+	restoreInitialConsent := config.SetProjectConsentRequired(false)
+	t.Cleanup(restoreInitialConsent)
+	restoreFalseConsent := config.SetProjectConsentRequired(true)
+	var stderr strings.Builder
+	_, err = resolveRunWorktree(context.Background(), sourceLane.Path, "", "lane-copy-consent", "", "", &stderr, false)
+	var consentErr *config.ProjectConsentError
+	require.ErrorAs(t, err, &consentErr)
+	wantDir, err := os.Stat(main)
+	require.NoError(t, err)
+	gotDir, err := os.Stat(consentErr.WorkingDir)
+	require.NoError(t, err)
+	require.True(t, os.SameFile(wantDir, gotDir), "copy consent must be scoped to the main checkout, got %s", consentErr.WorkingDir)
+	restoreFalseConsent()
+
+	target, err := resolveRunWorktree(context.Background(), sourceLane.Path, "", "lane-copy-main-config", "", "", &stderr, false)
+	require.NoError(t, err)
+	contents, err := os.ReadFile(filepath.Join(target.Path, "local", "main.conf"))
+	require.NoError(t, err)
+	require.Equal(t, "from main\n", string(contents))
+	_, err = os.Stat(filepath.Join(target.Path, "local", "lane.conf"))
+	require.True(t, os.IsNotExist(err), "the caller lane's copy list must not apply")
+}
+
+func TestRunWorktreeCopyFailureRemovesNewBranchAndLane(t *testing.T) {
+	// Breaking line: the rollbackCreatedWorktree call in PrepareWorktree.
+	isolateRunWorktreeGlobals(t)
+	restoreConsent := config.SetProjectConsentRequired(false)
+	t.Cleanup(restoreConsent)
+	main := makeRunWorktreeOriginRepo(t)
+	keptLane, err := wtree.PrepareWorktree(context.Background(), main, "preserved-lane", "", "", "", io.Discard)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(main, "rush.json"),
+		[]byte(`{"options":{"worktree":{"copy":["copy-link"]}}}`), 0o644))
+	outside := filepath.Join(filepath.Dir(main), "outside.conf")
+	require.NoError(t, os.WriteFile(outside, []byte("outside\n"), 0o644))
+	if err := os.Symlink(outside, filepath.Join(main, "copy-link")); err != nil {
+		t.Skipf("creating a symlink for the failing copy fixture: %v", err)
+	}
+
+	previousDir := mustGetwd(t)
+	require.NoError(t, os.Chdir(main))
+	t.Cleanup(func() { _ = os.Chdir(previousDir) })
+	cmd := NewRunCmd()
+	cmd.SetArgs([]string{"--role", "smart", "--worktree", "lane-copy-fail", "prompt"})
+	cmd.SilenceErrors = true
+	err = cmd.ExecuteContext(context.Background())
+	require.Error(t, err)
+	collapsed := strings.Join(strings.Fields(err.Error()), " ")
+	require.Contains(t, collapsed, "copy configured worktree files")
+
+	lane := filepath.Join(main, "worktrees", "lane-copy-fail")
+	_, statErr := os.Stat(lane)
+	require.True(t, os.IsNotExist(statErr), "failed copy must remove only the newly created lane")
+	_, statErr = os.Stat(keptLane.Path)
+	require.NoError(t, statErr, "the pre-existing lane must remain")
+	branch, branchErr := wtree.GitIn(context.Background(), main, "branch", "--list", "lane-copy-fail")
+	require.NoError(t, branchErr)
+	require.Empty(t, strings.TrimSpace(branch), "failed copy must delete the new branch")
+	branch, branchErr = wtree.GitIn(context.Background(), main, "branch", "--list", "preserved-lane")
+	require.NoError(t, branchErr)
+	require.NotEmpty(t, strings.TrimSpace(branch), "the pre-existing branch must remain")
+	entries, listErr := wtree.ListGitWorktrees(context.Background(), main)
+	require.NoError(t, listErr)
+	require.Len(t, entries, 2, "the main and pre-existing lane should remain registered")
 }
 
 // Revert-check: the --base flag help must document the config option, the

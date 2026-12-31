@@ -2,23 +2,38 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"charm.land/catwalk/pkg/catwalk"
 	"charm.land/fantasy"
 	"charm.land/fantasy/providers/openai"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/csync"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/env"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/machinelock"
 	"github.com/stretchr/testify/require"
 )
 
 type credentialLiteralProbe struct {
 	calls atomic.Int64
+}
+
+type credentialWaitSink chan struct{}
+
+func (s credentialWaitSink) Write(p []byte) (int, error) {
+	select {
+	case s <- struct{}{}:
+	default:
+	}
+	return len(p), nil
 }
 
 func (p *credentialLiteralProbe) resolver() config.VariableResolver {
@@ -132,19 +147,34 @@ func TestResolveCredentialsModelsUsesInvocationEffortWithoutSessionInheritance(t
 }
 
 func TestBuildCredentialModelUsesLiteralCredentialValues(t *testing.T) {
+	// Breaking change pinned: an embedder's original provider ID must survive
+	// per-call credential model construction for provider request admission.
+	root := t.TempDir()
+	t.Setenv("RUSH_GLOBAL_DATA", root)
+	t.Setenv("RUSH_TESTGUARD_ROOT", t.TempDir())
 	probe := &credentialLiteralProbe{}
 	store := credentialLiteralStore(probe)
+	if store.Config().Options == nil {
+		store.Config().Options = &config.Options{}
+	}
+	store.Config().Options.MaxConcurrentRequests = map[string]int{"tenant": 1}
 	coord := &coordinator{cfg: store}
 
 	const apiKey = "tenant-$HOST_VALUE-$(printf literal)"
 	var gotAuth, gotPath string
+	requestSeen := make(chan struct{}, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth = r.Header.Get("Authorization")
 		gotPath = r.URL.Path
-		w.WriteHeader(http.StatusInternalServerError)
+		requestSeen <- struct{}{}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"id":"credential-limit","object":"chat.completion","created":1,"model":"tenant-model","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
 	}))
 	t.Cleanup(server.Close)
 	baseURL := server.URL + "/api/$HOST_VALUE/$(printf literal)"
+	held, err := machinelock.AcquireRequestSlot(t.Context(), filepath.Dir(config.GlobalConfigData()), "tenant", 1, nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(held)
 
 	creds := &CredentialSet{
 		Credentials: []Credential{{
@@ -157,13 +187,38 @@ func TestBuildCredentialModelUsesLiteralCredentialValues(t *testing.T) {
 			RoleSmart: {Provider: "tenant", Model: "tenant-model"},
 		},
 	}
-	model, providerCfg, err := coord.buildCredentialModel(t.Context(), coord.cfg.Config(), creds, creds.Models[RoleSmart])
+	model, providerCfg, err := coord.BuildCredentialModel(t.Context(), coord.cfg.Config(), creds, creds.Models[RoleSmart])
 	require.NoError(t, err)
+	require.Equal(t, "tenant", providerCfg.ID, "literal-credential construction retains the caller's original provider id for per-call gating")
 	require.Equal(t, apiKey, providerCfg.APIKey)
 	require.Equal(t, baseURL, providerCfg.BaseURL)
 
 	languageModel := model.Model
-	_, _ = languageModel.Generate(t.Context(), fantasy.Call{})
+	waited := make(chan struct{}, 1)
+	ctx, cancel := context.WithTimeout(agentcall.WithRateLimitNotifySink(t.Context(), credentialWaitSink(waited)), 5*time.Second)
+	defer cancel()
+	generated := make(chan error, 1)
+	go func() {
+		_, generateErr := languageModel.Generate(ctx, fantasy.Call{})
+		generated <- generateErr
+	}()
+	select {
+	case <-waited:
+	case <-ctx.Done():
+		t.Fatal("the per-call provider did not wait on the tenant provider's real request slot")
+	}
+	select {
+	case <-requestSeen:
+		t.Fatal("the real provider request passed the held tenant slot")
+	default:
+	}
+	held()
+	select {
+	case generateErr := <-generated:
+		require.NoError(t, generateErr)
+	case <-ctx.Done():
+		t.Fatal("the per-call provider did not resume after the holder released the tenant slot")
+	}
 	require.Equal(t, "Bearer "+apiKey, gotAuth)
 	require.Equal(t, "/api/$HOST_VALUE/$(printf literal)/chat/completions", gotPath)
 	require.Equal(t, int64(0), probe.calls.Load(), "tenant credential construction must not invoke the config resolver")

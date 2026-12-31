@@ -123,6 +123,9 @@ type WorktreeOptions struct {
 	// cannot set or widen it. Nil = all three commands refuse.
 	Publish *WorktreePublishOptions `json:"publish,omitempty" jsonschema:"description=Policy for the publish commands (rush worktree push/pr/land). Global config only: a project or workspace config cannot set or widen it. Absent = push, pr and land all refuse."`
 
+	// Copy is applied only when a new rush run worktree lane is created.
+	Copy []string `json:"copy,omitempty" jsonschema:"description=Main checkout relative paths or globs copied into a new worktree before rush run. Only untracked regular files. Maximum 200 files and 50 MB. Existing files are never overwritten. Links and reserved paths are not copied. Secret-like files are skipped unless exactly listed."`
+
 	// AfterSync holds hooks run by `rush worktree sync` after a
 	// successful merge.
 	AfterSync []WorktreeHook `json:"after_sync,omitempty" jsonschema:"description=Hooks run by rush worktree sync after a successful merge; each entry runs cmd (argv list with no shell) in the lane worktree directory then stages its paths with git add (never -f) and amends staged changes into the merge commit."`
@@ -137,6 +140,9 @@ type WorktreeOptions struct {
 func (w *WorktreeOptions) Validate() error {
 	if w == nil {
 		return nil
+	}
+	if err := validateWorktreeCopyPatterns(w.Copy); err != nil {
+		return err
 	}
 	if err := validateWorktreeHooks("options.worktree.after_sync", w.AfterSync); err != nil {
 		return err
@@ -325,7 +331,8 @@ type Options struct {
 	AutoPurgeEnabled bool         `json:"auto_purge_enabled,omitempty" jsonschema:"description=Reserved; automatic session-tree cleanup is not currently triggered. Off by default.,default=false"`
 	AutoPurgeMaxAge  string       `json:"auto_purge_max_age,omitempty" jsonschema:"Reserved for future automatic cleanup; minimum 1d.,default=30d,example=45d"`
 	// ReviewerSessionMode isolates automatic reviews in a child session by default; "legacy" restores in-session review.
-	ReviewerSessionMode string `json:"reviewer_session_mode,omitempty" jsonschema:"description=Automatic reviewer session isolation mode,enum=fresh,enum=legacy,default=fresh"`
+	ReviewerSessionMode        string `json:"reviewer_session_mode,omitempty" jsonschema:"description=Automatic reviewer session isolation mode,enum=fresh,enum=legacy,default=fresh"`
+	ReviewerAllowReducedOutput bool   `json:"reviewer_allow_reduced_output,omitempty" jsonschema:"description=Allow reviewer runs to reduce models.reviewer.max_tokens to the selected model's maximum output when required. Off by default.,default=false"`
 
 	ContextPaths         []string    `json:"context_paths,omitempty" jsonschema:"description=Paths to files containing context information for the AI,example=.cursorrules,example=RUSH.md"`
 	GlobalContextPaths   []string    `json:"global_context_paths,omitempty" jsonschema:"description=Paths to files containing global context information for the AI,default=~/.config/rush/RUSH.md,default=~/.config/AGENTS.md"`
@@ -341,6 +348,10 @@ type Options struct {
 	// Worktree holds options for `rush run --worktree` worktree creation.
 	// Pointer so nil means "no worktree options configured".
 	Worktree *WorktreeOptions `json:"worktree,omitempty" jsonschema:"description=Options for rush run --worktree worktree creation"`
+	// MaxConcurrentRequests caps concurrent API requests per provider (global-only).
+	// Unknown and CLI provider entries are ignored with a once-per-ID warning.
+	MaxConcurrentRequests map[string]int `json:"max_concurrent_requests,omitempty" jsonschema:"description=Global-only map of provider IDs to maximum concurrent API requests; values must be positive integers; unknown and CLI providers are ignored with a warning."`
+
 	// MaxConcurrentRuns caps how many `rush run` processes may run at once on
 	// this machine; 0, the default, is unlimited and the run gate is never
 	// touched. Global-only: read from the global config slots, never from a
@@ -380,6 +391,10 @@ type Options struct {
 	// model may legitimately pause for minutes while reasoning. 0 (the
 	// default when omitted) keeps the 10-minute built-in value.
 	StreamIdleTimeoutSeconds int `json:"stream_idle_timeout_seconds,omitempty" jsonschema:"description=Override the stream watchdog idle timeout in seconds. Default 600 (10 min). Raise further for extreme extended-thinking models that pause longer than 10 min mid-reasoning; lower (e.g. 180) for the old aggressive behaviour. 0 = use default.,default=0,example=900"`
+	// RunTimeoutSummaryLeadSeconds is a non-negative duration lead for the
+	// one-shot root-session summary before total `rush run` timeout. Pointer so
+	// explicit zero disables it while omission keeps the five-minute default.
+	RunTimeoutSummaryLeadSeconds *int `json:"run_timeout_summary_lead_seconds,omitempty" jsonschema:"description=Seconds before the total rush run timeout to request one final root-session summary. Omit for the 300-second default; 0 disables. Positive values under 60 are valid and the effective lead is capped at 10% of the total timeout.,minimum=0,example=60"`
 	// StreamToolTimeoutSeconds bounds the stream watchdog's tool-pause
 	// (never-freeze backstop). The watchdog pauses its idle timer while a
 	// tool executes (between OnToolCall and OnToolResult) so a long

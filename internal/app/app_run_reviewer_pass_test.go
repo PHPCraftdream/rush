@@ -259,6 +259,53 @@ func newReviewerPassAppOpts(t *testing.T, opts reviewerPassAppOpts) *reviewerPas
 	return h
 }
 
+// Revert-check: restoring the unconditional warning makes over-limit default review proceed.
+func TestExecuteRunRefusesOverLimitReviewerBeforeSessionResolution(t *testing.T) {
+	h := newReviewerPassApp(t, true)
+	h.store.SetSelectedModelRuntime(config.SelectedModelTypeReviewer, config.SelectedModel{
+		Provider: "openaicompat", Model: reviewerPassReviewerModel, MaxTokens: 2000,
+	})
+	const sessionID = "reviewer-limit-refused-before-session"
+	result, err := h.app.ExecuteRun(context.Background(), RunRequest{
+		Prompt: "do the thing", ContinueSessionID: sessionID,
+		Overrides: RunOverrides{ModelRole: config.SelectedModelTypeSmart},
+		Mode:      RunModeJSON, Stdout: io.Discard, Stderr: io.Discard, HideSpinner: true,
+	})
+	require.Nil(t, result)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "reviewer_output_limit")
+	require.Contains(t, err.Error(), "models.reviewer.max_tokens=2000")
+	require.Empty(t, h.requestedModels())
+	_, sessionErr := h.app.Sessions.Get(context.Background(), sessionID)
+	require.Error(t, sessionErr, "admission refusal must happen before session resolution creates or mutates a row")
+}
+
+// Revert-check: skipping the result reduction mark makes accepted reductions invisible.
+func TestExecuteRunReducedReviewerOutputOptInAndFastBypass(t *testing.T) {
+	h := newReviewerPassApp(t, true)
+	h.store.SetSelectedModelRuntime(config.SelectedModelTypeReviewer, config.SelectedModel{
+		Provider: "openaicompat", Model: reviewerPassReviewerModel, MaxTokens: 2000,
+	})
+	smartSession := createModelOverrideSession(t, h.app, "reviewer-limit-opt-in")
+	result, err := h.app.ExecuteRun(context.Background(), RunRequest{
+		Prompt: "do the thing", ContinueSessionID: smartSession.ID,
+		Overrides: RunOverrides{ModelRole: config.SelectedModelTypeSmart, ReviewerAllowReducedOutput: true},
+		Mode:      RunModeJSON, Stdout: io.Discard, Stderr: io.Discard, HideSpinner: true,
+	})
+	require.NoError(t, err, "REVERT-CHECK: dropping the explicit opt-in causes a pre-session reviewer refusal")
+	require.NotNil(t, result)
+	require.True(t, result.ReviewerOutputReduced, "REVERT-CHECK: removing pre-render result marking drops reviewer_output_reduced")
+
+	fastSession := createModelOverrideSession(t, h.app, "reviewer-limit-fast")
+	fast, fastErr := h.app.ExecuteRun(context.Background(), RunRequest{
+		Prompt: "do the thing", ContinueSessionID: fastSession.ID,
+		Overrides: RunOverrides{ModelRole: config.SelectedModelTypeFast},
+		Mode:      RunModeJSON, Stdout: io.Discard, Stderr: io.Discard, HideSpinner: true,
+	})
+	require.NoError(t, fastErr, "REVERT-CHECK: gating a fast run on reviewer config rejects a non-reviewer role")
+	require.NotNil(t, fast)
+}
+
 // TestExecuteRunFreshReviewerCancellationKeepsExecutorAnswer covers cancellation during the review handoff.
 // The completed-review cancellation leg (P1-b ii attach branch with runTimeoutCommitted) has no deterministic
 // ExecuteRun seam and is covered by code inspection only.

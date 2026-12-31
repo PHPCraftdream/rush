@@ -523,6 +523,11 @@
           "description": "Automatic reviewer session isolation mode",
           "default": "fresh"
         },
+        "reviewer_allow_reduced_output": {
+          "type": "boolean",
+          "description": "Allow reviewer runs to reduce models.reviewer.max_tokens to the selected model's maximum output when required. Off by default.",
+          "default": false
+        },
         "context_paths": {
           "items": {
             "type": "string",
@@ -581,6 +586,13 @@
         "worktree": {
           "$ref": "#/$defs/WorktreeOptions",
           "description": "Options for rush run --worktree worktree creation"
+        },
+        "max_concurrent_requests": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "type": "object",
+          "description": "Global-only map of provider IDs to maximum concurrent API requests; values must be positive integers; unknown and CLI providers are ignored with a warning."
         },
         "max_concurrent_runs": {
           "type": "integer",
@@ -675,6 +687,14 @@
           "default": 0,
           "examples": [
             900
+          ]
+        },
+        "run_timeout_summary_lead_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Seconds before the total rush run timeout to request one final root-session summary. Omit for the 300-second default; 0 disables. Positive values under 60 are valid and the effective lead is capped at 10% of the total timeout.",
+          "examples": [
+            60
           ]
         },
         "stream_tool_timeout_seconds": {
@@ -1243,6 +1263,13 @@
         "publish": {
           "$ref": "#/$defs/WorktreePublishOptions",
           "description": "Policy for the publish commands (rush worktree push/pr/land). Global config only: a project or workspace config cannot set or widen it. Absent = push"
+        },
+        "copy": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "description": "Main checkout relative paths or globs copied into a new worktree before rush run. Only untracked regular files. Maximum 200 files and 50 MB. Existing files are never overwritten. Links and reserved paths are not copied. Secret-like files are skipped unless exactly listed."
         },
         "after_sync": {
           "items": {

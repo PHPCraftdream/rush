@@ -617,7 +617,8 @@ func PendingProjectCommands(workingDir, dataDir string) ([]ProjectCommand, error
 func IsWorktreeHookCommand(c ProjectCommand) bool {
 	// EqualFold, as encoding/json matches field names.
 	parts := strings.SplitN(c.Field, ".", 3)
-	return len(parts) == 3 && strings.EqualFold(parts[0], "options") && strings.EqualFold(parts[1], "worktree")
+	return len(parts) == 3 && strings.EqualFold(parts[0], "options") && strings.EqualFold(parts[1], "worktree") &&
+		(strings.EqualFold(parts[2], "after_sync") || strings.EqualFold(parts[2], "before_commit"))
 }
 
 // CheckProjectConsent refuses with a ProjectConsentError when a pending

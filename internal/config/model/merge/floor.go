@@ -3,6 +3,7 @@ package cfgmerge
 import (
 	"encoding/json"
 	"log/slog"
+	"maps"
 	"slices"
 
 	cfgmodel "github.com/PHPCraftdream/rush/internal/config/model"
@@ -12,18 +13,25 @@ import (
 type floorDocument struct {
 	Permissions *cfgmodel.Permissions `json:"permissions"`
 	Options     struct {
-		AllowPrivateNetworkFetch *bool `json:"allow_private_network_fetch"`
+		AllowPrivateNetworkFetch *bool          `json:"allow_private_network_fetch"`
+		MaxConcurrentRequests    map[string]int `json:"max_concurrent_requests"`
 	} `json:"options"`
 }
 
 // ApplyGlobalFloor keeps a project config from loosening what the global
 // documents restrict; a project may only tighten permissions, and
-// options.allow_private_network_fetch is global-only. projectDocs is by path.
+// options.allow_private_network_fetch and options.max_concurrent_requests are
+// global-only. projectDocs is by path.
 func ApplyGlobalFloor(cfg *cfgmodel.Config, globalDocs [][]byte, projectDocs map[string][]byte) error {
 	for path, doc := range projectDocs {
 		var project floorDocument
-		if json.Unmarshal(doc, &project) == nil && project.Options.AllowPrivateNetworkFetch != nil {
-			slog.Warn("options.allow_private_network_fetch is global-only; the project value is ignored", "path", path)
+		if json.Unmarshal(doc, &project) == nil {
+			if project.Options.AllowPrivateNetworkFetch != nil {
+				slog.Warn("options.allow_private_network_fetch is global-only; the project value is ignored", "path", path)
+			}
+			if project.Options.MaxConcurrentRequests != nil {
+				slog.Warn("options.max_concurrent_requests is global-only; the project value is ignored", "path", path)
+			}
 		}
 	}
 	var global floorDocument
@@ -40,6 +48,8 @@ func ApplyGlobalFloor(cfg *cfgmodel.Config, globalDocs [][]byte, projectDocs map
 	if cfg.Options != nil {
 		allow := global.Options.AllowPrivateNetworkFetch
 		cfg.Options.AllowPrivateNetworkFetch = allow != nil && *allow
+		// Keep global-only request limits independent from workspace overlays.
+		cfg.Options.MaxConcurrentRequests = maps.Clone(global.Options.MaxConcurrentRequests)
 	}
 	floor := global.Permissions
 	if floor == nil {

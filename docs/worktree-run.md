@@ -51,6 +51,36 @@ final answer) and everything on stderr are additionally mirrored into
   exists, never for a local ref, and it requires `--worktree`. The base
   ref itself is unchanged and a fetch failure refuses the run instead of
   falling back to a stale local ref.
+- **Creation copy (`options.worktree.copy`)** — the option is resolved from the
+  main checkout's config and its project consent is checked against that same
+  main checkout before a new lane is copied. It is an array of paths or globs
+  relative to the main checkout. Only when `rush run --worktree` creates a
+  new lane, matching untracked regular files are copied before that run;
+  tracked files are never copied. Existing/reused lanes are never modified
+  by this option. Directory paths recurse, and a leading `**` walks every
+  eligible path; `.git`, `.rush`, `worktrees`, and nested git repositories
+  are pruned even by broad patterns. All matches are preflighted together
+  before writes: over 200 files or 50 MB total refuses the creation. No
+  destination is overwritten. Copied paths are recorded in the lane's private
+  git metadata and excluded from `rush worktree commit --all`. Absolute paths,
+  `..`, links/reparse points, and reserved paths are never copied. An exact
+  path through a link refuses the copy; links encountered through globs or
+  directory paths are skipped with one summary warning. Files named `.env`,
+  `.env.*`, `*.pem`, `*.key`, `id_rsa*`, `credentials*` or `*.pfx` are skipped
+  unless the exact full relative path is listed as a pattern. Skipped secrets
+  and patterns with no matching file warn on stderr; the `--json` envelope
+  includes `copied_files` when copy is configured.
+
+Example project config:
+
+```json
+{"options":{"worktree":{"copy":[".env.local","config/*.dev.json","certs/dev.pem"]}}}
+```
+
+Keep the copied files in `.gitignore`: a copied file that git does not ignore
+is an untracked change of the lane, and `rush worktree sync` and `rush
+worktree remove` refuse such a lane.
+
 - **Slug rules** — must match `[a-z0-9][a-z0-9._-]*`: no uppercase, no
   leading punctuation, no separators, no `..`; Windows reserved device
   names (`con`, `prn`, `aux`, `nul`, `com1-9`, `lpt1-9`) are rejected.
@@ -213,6 +243,13 @@ wait is NOT charged to `--timeout` (clocks start when the slot is
 granted), a real wait is reported as `slot_wait_ms` in the `--json`
 envelope, and expiry exits code 1 with `exit_reason: "slot_wait_timeout"`
 naming the holders. No numeric ceiling is recommended.
+
+For provider API request caps, `options.max_concurrent_requests` is a global-only
+map from provider IDs to positive integer limits. Unknown IDs and local CLI providers are ignored with a once-per-ID warning; CLI providers are
+exempt because request concurrency happens inside their subprocesses. Use
+`rush limits set --max-requests provider=N,...` to replace the provider map and
+`rush limits clear --max-requests` to remove it; `rush limits show` lists the
+configured entries.
 
 This is git-level isolation of the workspace, **not** an OS sandbox —
 see [README: Security — `rush run`

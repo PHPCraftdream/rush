@@ -40,6 +40,47 @@ func (e SlotWaitTimeoutError) Error() string { return e.Message }
 // to pick the CLI exit code, and run_limits_test.go asserts it directly.
 func (e SlotWaitTimeoutError) ExitCode() int { return 1 }
 
+const (
+	defaultTimeoutSummaryLead = 5 * time.Minute
+	runTimeoutSummaryLeadEnv  = "RUSH_RUN_TIMEOUT_SUMMARY_LEAD"
+)
+
+// timeoutSummaryTrigger returns when to ask for the one-shot root summary.
+// The requested lead is capped at ten percent of the effective total timeout.
+func timeoutSummaryTrigger(deadline time.Time, total, lead time.Duration) (time.Time, bool) {
+	if total < time.Minute || lead <= 0 {
+		return time.Time{}, false
+	}
+	return deadline.Add(-min(lead, total/10)), true
+}
+
+// parseTimeoutSummaryLead reads the lead like the other duration flags.
+func parseTimeoutSummaryLead(raw string) (time.Duration, error) {
+	d, err := parseDurationFlexible(raw)
+	if err == nil && d < 0 {
+		err = fmt.Errorf("must be zero or greater (got %q)", raw)
+	}
+	return d, err
+}
+
+// resolveTimeoutSummaryLead resolves flag > environment > config > default.
+// Config values are seconds; a pointer preserves an explicit configured zero.
+func resolveTimeoutSummaryLead(flag string, changed bool, env string, configured *int) (time.Duration, error) {
+	if changed {
+		return parseTimeoutSummaryLead(flag)
+	}
+	if strings.TrimSpace(env) != "" {
+		return parseTimeoutSummaryLead(env)
+	}
+	if configured != nil {
+		if *configured < 0 {
+			return 0, fmt.Errorf("must be zero or greater (got %d seconds)", *configured)
+		}
+		return time.Duration(*configured) * time.Second, nil
+	}
+	return defaultTimeoutSummaryLead, nil
+}
+
 // parseSlotWait parses --slot-wait: "" or invalid is an error; "0" is no
 // bound; a bare number is minutes (like rush lock run); otherwise a Go
 // duration. Negative values are errors.

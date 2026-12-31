@@ -13,6 +13,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/turnstep"
 	usagepolicy "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
+	"github.com/PHPCraftdream/rush/internal/agent/timeoutsummary"
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
@@ -136,6 +137,9 @@ func (ts *turnStream) prepareStep(callContext context.Context, options fantasy.P
 	for _, msg := range ts.a.pullPendingNoticesForStep(callContext, ts.call.SessionID) {
 		msg = sessionprompt.RewriteChildQuestionForLocalCLI(msg, ts.smartModel.Model.Provider())
 		stepSplices = append(stepSplices, msg.ToAIMessage()...)
+	}
+	if summary, due := timeoutsummary.StepNotice(callContext, ts.call.SessionID); due {
+		stepSplices = append(stepSplices, fantasy.NewUserMessage(summary))
 	}
 
 	// Re-insert every earlier step's mid-turn splice at the SAME position it

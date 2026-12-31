@@ -121,6 +121,49 @@ func TestLimitsShowRejectsInvalidConfig(t *testing.T) {
 	require.Contains(t, err.Error(), "RUSH_MAX_RUNS")
 }
 
+// Breaking line: settings CLI must persist, show, and clear global provider request ceilings.
+func TestLimitsMaxRequestsSetShowClearRoundTrip(t *testing.T) {
+	lockCLIEnv(t)
+
+	// CLI output assertions collapse whitespace so presentation reflow is not a false break.
+	out, err := runLimitsCLI(t, "set", "--max-requests", "openai=4,anthropic=2")
+	require.NoError(t, err)
+	require.Contains(t, strings.Join(strings.Fields(out), " "), "max_concurrent_requests: openai=4,anthropic=2 (global config)")
+
+	store, err := config.Load("", "", false)
+	require.NoError(t, err)
+	require.NotNil(t, store.Config().Options)
+	require.Equal(t, map[string]int{"openai": 4, "anthropic": 2}, store.Config().Options.MaxConcurrentRequests)
+
+	out, err = runLimitsCLI(t, "show")
+	require.NoError(t, err)
+	shown := strings.Join(strings.Fields(out), " ")
+	require.Contains(t, shown, "max_concurrent_requests.anthropic: 2 (global config)")
+	require.Contains(t, shown, "max_concurrent_requests.openai: 4 (global config)")
+
+	out, err = runLimitsCLI(t, "clear", "--max-requests")
+	require.NoError(t, err)
+	require.Contains(t, strings.Join(strings.Fields(out), " "), "max_concurrent_requests cleared")
+
+	store, err = config.Load("", "", false)
+	require.NoError(t, err)
+	if options := store.Config().Options; options != nil {
+		require.Nil(t, options.MaxConcurrentRequests)
+	}
+}
+
+// Breaking line: show accepts no provider-limit flags and must reject them.
+func TestLimitsShowRejectsUnusedFlags(t *testing.T) {
+	for _, flag := range []string{"--max-runs", "--max-requests"} {
+		t.Run(flag, func(t *testing.T) {
+			lockCLIEnv(t)
+			_, err := runLimitsCLI(t, "show", flag)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "unknown flag")
+		})
+	}
+}
+
 func TestLimitsClearWhenUnset(t *testing.T) {
 	lockCLIEnv(t)
 	writeGlobalRushJSON(t, "{}")

@@ -6,6 +6,9 @@ package app
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"io"
 	"net/http"
 	"os"
@@ -20,6 +23,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/machinelock"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
@@ -405,4 +409,82 @@ func TestRunLoop_ExitFlushOnClosedPipeStillRunsTheHook(t *testing.T) {
 			require.Equal(t, "end_turn", sessionEndedReason(t, h.app, h.sessionID), "the reason is recorded before the flush")
 		})
 	}
+}
+
+// TestRunLoop_DelegatedChildSharesProviderRequestLimit exercises the real
+// app/coordinator/provider path. The worker is identified from the current
+// WORKER-MARKER user turn, without relying on which request wins scheduling.
+// Breaking change pinned: delegated child provider calls must obey the limit.
+func TestRunLoop_DelegatedChildSharesProviderRequestLimit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	t.Setenv("RUSH_TESTGUARD_ROOT", t.TempDir())
+	var rootRequests atomic.Int32
+	childObserved := make(chan struct{}, 1)
+	h := newLoopHarness(t, func(_ *loopHarness, w http.ResponseWriter, body []byte, _ bool, _ int) {
+		system, lastUser, _ := lastTurnParts(body)
+		if strings.Contains(system, "short title") {
+			loopText(w, "title", "Limit test", 5, 1)
+			return
+		}
+		if strings.Contains(lastUser, "WORKER-MARKER") {
+			sum := sha256.Sum256([]byte("openaicompat"))
+			holdersDir := filepath.Join(filepath.Dir(config.GlobalConfigData()), "provider-slots", hex.EncodeToString(sum[:]), "holders")
+			holders, err := os.ReadDir(holdersDir)
+			if err != nil || len(holders) != 1 {
+				t.Errorf("real provider holder count = %d, read error = %v; want one", len(holders), err)
+			} else {
+				var holder machinelock.Record
+				data, readErr := os.ReadFile(filepath.Join(holdersDir, holders[0].Name()))
+				if readErr != nil {
+					t.Errorf("read real provider holder: %v", readErr)
+				} else if decodeErr := json.Unmarshal(data, &holder); decodeErr != nil {
+					t.Errorf("decode real provider holder: %v", decodeErr)
+				} else if holder.Command != "openaicompat" {
+					t.Errorf("real provider holder command = %q, want openaicompat", holder.Command)
+				}
+			}
+			childObserved <- struct{}{}
+			loopText(w, "child", "child finished", 9, 2)
+			return
+		}
+		if rootRequests.Add(1) == 1 {
+			admissionWriteSSE(w, []string{
+				admissionSSEToolCall("delegate", "call-agent", "agent", `{"prompt":"WORKER-MARKER finish the delegated task"}`),
+				admissionSSEStop("delegate", "tool_calls"),
+			})
+			return
+		}
+		loopText(w, "parent", "parent finished", 12, 3)
+	})
+	store := h.app.config
+	if store.Config().Options == nil {
+		store.Config().Options = &config.Options{}
+	}
+	store.Config().Options.MaxConcurrentRequests = map[string]int{"openaicompat": 1}
+	store.UpdateAgentAllowedTools(config.AgentTask, []string{"view"})
+
+	type outcome struct {
+		result *RunResult
+		err    error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		result, _, err := h.run(ctx, RunOverrides{})
+		done <- outcome{result: result, err: err}
+	}()
+	select {
+	case <-childObserved:
+	case <-ctx.Done():
+		t.Fatal("the delegated child never reached its real provider")
+	}
+	select {
+	case got := <-done:
+		require.NoError(t, got.err)
+		require.NotNil(t, got.result)
+		require.Equal(t, "parent finished", got.result.FinalText)
+	case <-ctx.Done():
+		t.Fatal("parent and delegated child did not finish")
+	}
+	require.GreaterOrEqual(t, rootRequests.Load(), int32(2), "the parent made a post-delegation model request")
 }

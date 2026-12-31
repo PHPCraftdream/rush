@@ -17,7 +17,7 @@ const runLongHelp = `Run a single prompt in non-interactive mode and exit.
   not ask either: it approves every tool call of its sessions.
 
 == Roles and models ==
-Flags: --role, --model, --fast-model, --effort
+Flags: --role, --model, --fast-model, --effort, --reviewer-allow-reduced-output
 
 --role is REQUIRED: every invocation must declare which model slot it
 wants. This avoids silently burning premium tokens on a one-liner.
@@ -78,8 +78,17 @@ configured (--role <exact name>):
                       the executor's answer and its exit code are kept. Runs
                       that failed, were canceled, timed out, or queued are
                       returned unchanged, and an explicit --role reviewer
-                      invocation is never extended. Unconfigure the reviewer
-                      to disable the pass.
+                      invocation is never extended. If reviewer max_tokens exceeds
+                      its known catalog cap, --role reviewer and smart runs with
+                      auto-review refuse after app configuration but before
+                      session resolution or provider calls. Use
+                      --reviewer-allow-reduced-output or
+                      options.reviewer_allow_reduced_output to accept reduction;
+                      accepted CLI runs warn once and set
+                      reviewer_output_reduced=true. App/SDK calls use the same
+                      admission check; REST admission applies only to explicit
+                      reviewer requests.
+                      Unconfigure the reviewer to disable the pass.
 worker/reviewer are configured with "rush models use <smart> <fast>
 --worker <model> --reviewer <model>" (or the web UI / rush.ktav's
 models.worker / models.reviewer directly). The actual model id behind
@@ -251,7 +260,7 @@ Sub-agent aggregation (only matters when --agents permits fan-out):
                             character count.
 
 == Output and results ==
-Flags: --json, --stream, --format, --quiet, --verbose, RUSH_FORBID_WRITES; also "rush result" and --fail-on-review
+Flags: --json, --stream, --format, --quiet, --verbose, RUSH_FORBID_WRITES; also "rush result", --fail-on-review, --reviewer-allow-reduced-output
 
 Output modes (mutually exclusive --stream / --json):
   - default (terse): tool-call names on stderr as "▶ <toolName>"; only
@@ -261,7 +270,7 @@ Output modes (mutually exclusive --stream / --json):
                      {session_id, exit_reason, final_text, review,
                      review_verdict, assistant_notes, tool_calls, usage,
                      duration_ms, error, warnings, stripped_bytes,
-                     retry_after_seconds}. Warnings are non-fatal and may
+                     retry_after_seconds, reviewer_output_reduced}. Warnings are non-fatal and may
                      include a loop-detector warning; task may be unfinished.
                      stripped_bytes counts bytes removed from final_text by
                      JSON post-processing. "review" carries the auto
@@ -272,12 +281,17 @@ Output modes (mutually exclusive --stream / --json):
                      code stays the executor's unless --fail-on-review maps
                      a "fail" verdict to code 3. Tool-call
                      heartbeat still goes to stderr so wrappers can show
-                     progress.
-                     With --until-review-pass the envelope also carries
-                     attempts: [{attempt, exit_reason, review_verdict,
-                     duration_ms, cost_usd}]; the top-level fields
-                     describe the LAST attempt, except that exit_reason
-                     names what ended the loop before the next one.
+                     progress. With --until-review-pass the envelope also
+                     carries attempts: [{attempt, exit_reason, review_verdict,
+                     duration_ms, cost_usd}]; top-level fields describe the
+                     last attempt, except exit_reason names what ended the
+                     loop before another attempt.
+                     Use --reviewer-allow-reduced-output or
+                     options.reviewer_allow_reduced_output to accept reduced reviewer output. Refusal sets
+                     exit_reason=reviewer_output_limit. Accepted reductions
+                     warn once and set reviewer_output_reduced=true. App/SDK
+                     calls use the same admission check; REST admission applies
+                     only to explicit reviewer requests.
 
 Shaping the model's output:
   --format <preset|string>  Appends an in-prompt hint that asks the model
@@ -318,7 +332,7 @@ falls back to returning the content via final_text — both of which
 keep the redirect target intact.
 
 == Limits and timeouts ==
-Flags: --timeout, --timeout-extends-on-progress, --timeout-hard-cap, --idle-timeout, --stall-timeout, --max-cost, --max-tokens, --job-timeout, --slot-wait, RUSH_RUN_DEFAULT_HARD_TIMEOUT
+Flags: --timeout, --timeout-summary-lead, --timeout-extends-on-progress, --timeout-hard-cap, --idle-timeout, --stall-timeout, --max-cost, --max-tokens, --job-timeout, --slot-wait, RUSH_RUN_DEFAULT_HARD_TIMEOUT
 
 Machine-wide ceiling: when options.max_concurrent_runs (or RUSH_MAX_RUNS) sets a limit,
 extra runs wait in FIFO order for a slot; the wait is visible on stderr every 60s and
@@ -377,8 +391,17 @@ wall-clock time, including active work and all waits, and defaults to 0 (no expl
 deadline), but a run is never unbounded: without --timeout the default six-hour
 (6 h) TOTAL wall-clock cap applies. RUSH_RUN_DEFAULT_HARD_TIMEOUT overrides this
 default cap only. A positive --timeout replaces the default cap. Progress does
-not reset this total cap. This deadline is separate from the per-turn stream
-watchdog: --timeout-extends-on-progress can extend that watchdog, not the total
+not reset this total cap. --timeout-summary-lead (default 5m) asks the root
+session for one final summary before that deadline; its lead is capped at 10%
+of the effective total timeout, and positive values work when the total is at
+least 1m. --timeout-summary-lead 0 disables it. RUSH_RUN_TIMEOUT_SUMMARY_LEAD
+overrides the config value when the flag is not set; otherwise
+options.run_timeout_summary_lead_seconds configures the lead (omission uses 5m,
+explicit 0 disables). Precedence: flag > environment > config > default. The
+one-shot request is shared across automatic review retries. When the root does
+not answer in time, final_text says so and adds what the unfinished sub-agents
+said last; the timeout outcome does not change. This deadline is separate from the per-turn
+stream watchdog: --timeout-extends-on-progress can extend that watchdog, not the total
 run limit. --idle-timeout (default 15m) ends the run if the agent goes quiet for
 that long DURING A TURN; it does not watch a run that is waiting between turns
 on a job, a delegation or a retry pause -- that wait is bounded only by
@@ -545,7 +568,19 @@ Git-worktree isolation:
                      segment ([a-z0-9][a-z0-9._-]*, no ".."), so a
                      worktree can only ever be created under
                      <main>/worktrees/. Without --session the session
-                     id is the slug. The run's stdout (the --json
+                     id is the slug. options.worktree.copy is resolved
+                     from the main checkout's config, with project consent
+                     checked there before copying. It takes main-relative
+                     paths/globs for new lanes only (not reuse); only
+                     untracked regular files copy, with 200-file/50-MB
+                     preflight limits and no overwrite. Leading ** visits
+                     eligible paths, except reserved paths and nested git
+                     repositories. Exact link paths fail; links reached by
+                     globs/directories are skipped with a summary. Secret-
+                     like names need an exact path entry. The JSON envelope
+                     adds copied_files when configured; stderr reports skips
+                     and unmatched patterns. ` + "`rush worktree commit --all`" + ` excludes copied paths.
+                     The run's stdout (the --json
                      envelope, or terse final answer) is copied to
                      <main>/.rush/stdin/<session>.out when non-empty;
                      captured stderr replaces .err after each run.

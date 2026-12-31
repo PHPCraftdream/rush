@@ -1,5 +1,5 @@
-// Pure unit tests for the wtcommit selection, message and envelope
-// helpers: no git, no chdir, fully parallel.
+// Unit tests for wtcommit selection, message and envelope helpers, plus a
+// focused real-git regression for the lane-copy commit boundary.
 package wtcommit
 
 import (
@@ -11,6 +11,39 @@ import (
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestWorktreeCommitAllSanitizesInheritedGitDirForLaneCopyManifest(t *testing.T) {
+	// Breaking change: inherited GIT_DIR would hide the lane-copy manifest from --all.
+	main, lane := wtcFixture(t)
+	wtcCopyLaneFile(t, main, lane)
+	wtcWrite(t, filepath.Join(lane, "README.md"), "changed in lane\n")
+	wtcWrite(t, filepath.Join(lane, "keep.txt"), "keep\n")
+	other := filepath.Join(t.TempDir(), "other")
+	require.NoError(t, os.MkdirAll(other, 0o755))
+	wtcGit(t, other, "init", "-q")
+
+	prior, hadPrior := os.LookupEnv("GIT_DIR")
+	require.NoError(t, os.Setenv("GIT_DIR", filepath.Join(other, ".git")))
+	restore := func() {
+		if hadPrior {
+			_ = os.Setenv("GIT_DIR", prior)
+		} else {
+			_ = os.Unsetenv("GIT_DIR")
+		}
+	}
+	defer restore()
+	stdout, _, err := runCommit(t, main, "task-a", "--all", "-m", "other changes")
+	require.NoError(t, err)
+	collapsed := strings.Join(strings.Fields(stdout), " ")
+	require.Contains(t, collapsed, "M README.md")
+	require.Contains(t, collapsed, "A keep.txt")
+	require.NotContains(t, collapsed, "copied.txt")
+	restore()
+	require.Equal(t, "changed in lane\n", wtcGitRaw(t, lane, "show", "HEAD:README.md"))
+	require.ElementsMatch(t, []string{"README.md", "keep.txt"},
+		strings.Fields(wtcGit(t, lane, "show", "--format=", "--name-only", "HEAD")))
+	require.Equal(t, "?? copied.txt", wtcGit(t, lane, "status", "--porcelain", "--untracked-files=all"))
+}
 
 func TestValidateLaneRelPath(t *testing.T) {
 	t.Parallel()

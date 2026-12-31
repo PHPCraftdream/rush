@@ -13,6 +13,8 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/machinelock"
 	"github.com/PHPCraftdream/rush/internal/session/heartbeat"
 )
 
@@ -120,6 +122,9 @@ func psFrameFullText(f psFrame) string {
 	if len(f.rows) > 0 && f.unread > 0 {
 		base += fmt.Sprintf("%d old snapshot(s) of ended processes not read; rerun with --all\n", f.unread)
 	}
+	if line := psRequestWaitersLine(f.requestWaiters); line != "" {
+		base += line + "\n"
+	}
 	if len(f.warnings) == 0 {
 		return base
 	}
@@ -159,6 +164,38 @@ func psFooterText(rows []psRow, slots psSlots, now time.Time) string {
 	tw.Flush()
 	b.WriteString(psSlotsLine(slots))
 	b.WriteString("\n")
+	return b.String()
+}
+
+// psClean replaces control characters like psText but never shortens: a cut
+// list would hide which providers a run waits for.
+func psClean(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
+func psRequestWaiters() map[int][]string {
+	return machinelock.RequestWaiters(filepath.Dir(config.GlobalConfigData()))
+}
+
+func psRequestWaitersLine(waiters map[int][]string) string {
+	if len(waiters) == 0 {
+		return ""
+	}
+	pids := make([]int, 0, len(waiters))
+	for pid := range waiters {
+		pids = append(pids, pid)
+	}
+	slices.Sort(pids)
+	var b strings.Builder
+	b.WriteString("PROVIDER WAITS:")
+	for _, pid := range pids {
+		fmt.Fprintf(&b, " %d=%s", pid, psClean(strings.Join(waiters[pid], ",")))
+	}
 	return b.String()
 }
 
@@ -320,11 +357,12 @@ func max64(a, b int64) int64 {
 }
 
 type psJSONDoc struct {
-	SlotsKnown bool                    `json:"slots_known"`
-	Slots      map[string]*psSlotModel `json:"slots"`
-	Entries    []psJSONEntry           `json:"entries"`
-	Summary    []psJSONSummary         `json:"summary"`
-	Skipped    []psJSONSkip            `json:"skipped,omitempty"`
+	SlotsKnown    bool                    `json:"slots_known"`
+	Slots         map[string]*psSlotModel `json:"slots"`
+	Entries       []psJSONEntry           `json:"entries"`
+	Summary       []psJSONSummary         `json:"summary"`
+	ProviderWaits map[int][]string        `json:"provider_waits"`
+	Skipped       []psJSONSkip            `json:"skipped,omitempty"`
 }
 
 type psJSONSkip struct {
@@ -410,8 +448,11 @@ type psJSONSummary struct {
 	LastAt    string  `json:"last_at"`
 }
 
-func psEncodeJSON(w io.Writer, rows []psRow, slots psSlots, skips []psJSONSkip) error {
-	doc := psJSONDoc{SlotsKnown: slots.known, Entries: []psJSONEntry{}, Summary: []psJSONSummary{}, Skipped: skips}
+func psEncodeJSON(w io.Writer, rows []psRow, slots psSlots, skips []psJSONSkip, providerWaits map[int][]string) error {
+	if providerWaits == nil {
+		providerWaits = map[int][]string{}
+	}
+	doc := psJSONDoc{SlotsKnown: slots.known, Entries: []psJSONEntry{}, Summary: []psJSONSummary{}, ProviderWaits: providerWaits, Skipped: skips}
 	if slots.known {
 		doc.Slots = psJSONSlots(slots)
 	}

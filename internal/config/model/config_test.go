@@ -31,6 +31,17 @@ func TestTestConnectionGoogleKeyStaysOutOfURL(t *testing.T) {
 	require.NotContains(t, err.Error(), "google-key")
 }
 
+// Breaking change: removing Copy validation would allow an absolute, escaping, or reserved source into creation wiring.
+func TestWorktreeCopyPatternValidation(t *testing.T) {
+	for _, pattern := range []string{"../secret", "/tmp/secret", `C:/private`, `\\server\share`, "", "config/../secret", ".rush/config", "bad/["} {
+		err := (&WorktreeOptions{Copy: []string{pattern}}).Validate()
+		require.Error(t, err, pattern)
+		require.Contains(t, err.Error(), "options.worktree.copy[0]")
+	}
+	require.NoError(t, ValidateWorktreeCopyPattern("nested/**/settings.json"))
+	require.NoError(t, (&WorktreeOptions{Copy: []string{"config/*.local", "nested/**/settings.json"}}).Validate())
+}
+
 // Fails if an unset layout means anything but per_tree, or an explicit one is
 // overridden.
 func TestStoreEffectiveLayout(t *testing.T) {

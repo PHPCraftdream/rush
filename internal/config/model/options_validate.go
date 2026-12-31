@@ -65,6 +65,19 @@ func ValidateRunLimits(options *Options) error {
 	return nil
 }
 
+// ValidateMaxConcurrentRequests checks that every provider limit is positive.
+func ValidateMaxConcurrentRequests(limits map[string]int) error {
+	for provider, limit := range limits {
+		if strings.TrimSpace(provider) == "" {
+			return fmt.Errorf("options.max_concurrent_requests: provider ID must not be empty")
+		}
+		if limit <= 0 {
+			return fmt.Errorf("options.max_concurrent_requests.%s: must be a positive integer (got %d)", provider, limit)
+		}
+	}
+	return nil
+}
+
 // ParseAutoPurgeDuration parses a session age.
 func ParseAutoPurgeDuration(value string) (time.Duration, error) {
 	value = strings.TrimSpace(value)
@@ -115,6 +128,59 @@ func ParseAutoPurgeDuration(value string) (time.Duration, error) {
 		return 0, fmt.Errorf("invalid positive duration %q", value)
 	}
 	return duration, nil
+}
+
+// ValidateWorktreeCopyPattern validates one main-checkout-relative copy glob.
+func ValidateWorktreeCopyPattern(pattern string) error {
+	if err := ValidateWorktreeCopyPath(pattern); err != nil {
+		return err
+	}
+	for _, component := range strings.Split(pattern, "/") {
+		if _, err := path.Match(component, "probe"); err != nil {
+			return fmt.Errorf("invalid glob component %q: %w", component, err)
+		}
+	}
+	return nil
+}
+
+func validateWorktreeCopyPatterns(patterns []string) error {
+	for i, pattern := range patterns {
+		if err := ValidateWorktreeCopyPattern(pattern); err != nil {
+			return fmt.Errorf("options.worktree.copy[%d]: %w", i, err)
+		}
+	}
+	return nil
+}
+
+// ValidateWorktreeCopyPath validates one main-checkout-relative copied path.
+func ValidateWorktreeCopyPath(name string) error {
+	if name == "" || strings.ContainsRune(name, 0) || strings.HasPrefix(name, "/") || strings.ContainsAny(name, `\\:`) {
+		return fmt.Errorf("path must be a safe relative slash path without NUL")
+	}
+	for _, component := range strings.Split(name, "/") {
+		if component == "" || component == "." || component == ".." {
+			return fmt.Errorf("invalid path component %q", component)
+		}
+		if IsReservedWorktreeCopyComponent(component) {
+			return fmt.Errorf("reserved path component %q", component)
+		}
+	}
+	return nil
+}
+
+// IsReservedWorktreeCopyComponent reports whether a component is reserved.
+func IsReservedWorktreeCopyComponent(component string) bool {
+	return strings.EqualFold(component, ".git") || strings.EqualFold(component, ".rush") || strings.EqualFold(component, "worktrees")
+}
+
+// IsReservedWorktreeCopyPath reports whether a path contains a reserved component.
+func IsReservedWorktreeCopyPath(name string) bool {
+	for _, component := range strings.Split(name, "/") {
+		if IsReservedWorktreeCopyComponent(component) {
+			return true
+		}
+	}
+	return false
 }
 
 // ValidateWorktreePublishOptions checks the global-only

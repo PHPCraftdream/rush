@@ -67,6 +67,12 @@ type RunOverrides struct {
 	// (markdown fence + prose preamble removal); the unstripped
 	// original is preserved in RunResult.AssistantNotes.
 	DisableSubAgents bool
+	// ReviewerDecision carries the CLI's one-time output-limit admission.
+	// Library callers may leave it nil for App admission to decide normally.
+	ReviewerDecision *ReviewerDecision
+	// ReviewerAllowReducedOutput opts this invocation into a lower reviewer
+	// output-token limit when models.reviewer.max_tokens exceeds the model cap.
+	ReviewerAllowReducedOutput bool
 	// AutomaticReviewerPass marks the review turn rush starts by itself,
 	// which must not ask the operator anything.
 	AutomaticReviewerPass bool
@@ -230,6 +236,9 @@ type RunOverrides struct {
 	// slot before starting (0 = no wait). The CLI run gate sets it; the run
 	// loop copies it into the envelope's additive slot_wait_ms field.
 	SlotWaitMs int64
+	// CopiedFiles is present for a newly created lane when worktree copy is
+	// configured, including an empty match set; nil means it was not applied.
+	CopiedFiles *int
 	// StdinWarning is an optional warning about stdin handling, included in
 	// the final run envelope when nonempty.
 	StdinWarning string

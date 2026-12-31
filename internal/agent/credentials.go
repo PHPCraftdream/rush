@@ -37,6 +37,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/callbeat"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/provauth"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage/requestlimit"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/notify"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/config"
@@ -643,27 +644,33 @@ func (c *coordinator) buildProviderWithLiteralCredentials(cfg *config.Config, pr
 	if providerCfg.Type == "google-vertex" {
 		return nil, fmt.Errorf("provider %q: google-vertex credentials are unsupported because Vertex uses ambient credentials", providerCfg.ID)
 	}
+	gateProviderID := providerCfg.ID
 	providerCfg.ID = ""
 	providerCfg.OAuthToken = nil
-	return c.buildProviderWithValuesAndAuth(cfg, providerCfg, model, isSubAgent, providerCfg.APIKey, providerCfg.BaseURL, false)
+	return c.buildProviderWithValuesAndAuth(cfg, providerCfg, model, isSubAgent, providerCfg.APIKey, providerCfg.BaseURL, false, gateProviderID)
 }
 
 // buildProviderWithValues wraps every provider built for agent sessions so
 // its model calls land in the heartbeat snapshot. Original body preserved.
 func (c *coordinator) buildProviderWithValues(cfg *config.Config, providerCfg config.ProviderConfig, model config.SelectedModel, isSubAgent bool, apiKey, baseURL string) (fantasy.Provider, error) {
-	return c.buildProviderWithValuesAndAuth(cfg, providerCfg, model, isSubAgent, apiKey, baseURL, true)
+	return c.buildProviderWithValuesAndAuth(cfg, providerCfg, model, isSubAgent, apiKey, baseURL, true, providerCfg.ID)
 }
 
 // buildProviderWithValuesAndAuth is the ONLY wrapping entry point: the raw
 // inner half comes from the child component, then the result is wrapped
-// exactly once in the heartbeat provider and the peak-hours gate.
-func (c *coordinator) buildProviderWithValuesAndAuth(cfg *config.Config, providerCfg config.ProviderConfig, model config.SelectedModel, isSubAgent bool, apiKey, baseURL string, allowAmbientAuth bool) (fantasy.Provider, error) {
+// exactly once in the heartbeat provider, the request limit of gateProviderID
+// and the peak-hours gate.
+func (c *coordinator) buildProviderWithValuesAndAuth(cfg *config.Config, providerCfg config.ProviderConfig, model config.SelectedModel, isSubAgent bool, apiKey, baseURL string, allowAmbientAuth bool, gateProviderID string) (fantasy.Provider, error) {
 	p, err := newProviderBuildComponent(c).BuildProviderWithValuesInner(cfg, providerCfg, model, isSubAgent, apiKey, baseURL, allowAmbientAuth)
 	if err != nil {
 		return nil, err
 	}
 	p = responsesws.AdmitAndWrapProvider(p, cfg, providerCfg) // per-request Generate/Stream re-admission
-	return c.withPeakHoursRequestGate(callbeat.NewHeartbeatProvider(p), providerCfg), nil
+	limit := 0
+	if cfg != nil && cfg.Options != nil {
+		limit = cfg.Options.MaxConcurrentRequests[gateProviderID]
+	}
+	return c.withPeakHoursRequestGate(requestlimit.NewProvider(callbeat.NewHeartbeatProvider(p), gateProviderID, string(providerCfg.Type), limit), providerCfg), nil
 }
 
 func (c *coordinator) withPeakHoursRequestGate(provider fantasy.Provider, pc config.ProviderConfig) fantasy.Provider {

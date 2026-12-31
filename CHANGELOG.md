@@ -8,6 +8,14 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- A run is refused before the first paid request when `models.reviewer.max_tokens` is above what the reviewer model allows (`exit_reason: reviewer_output_limit`); before, the limit was reduced with a warning. `--reviewer-allow-reduced-output` or `options.reviewer_allow_reduced_output` accepts the reduced limit.
+
+- Shortly before the total time limit the root agent is asked once for a short summary (what is done, what is not, what to check), also while it waits for sub-agents. Without an answer in time, `final_text` says so and adds what the unfinished sub-agents said last. `--timeout-summary-lead` changes the lead (5 minutes, at most 10% of the limit; 0 turns it off).
+
+- `options.max_concurrent_requests` (global config only) limits simultaneous API requests per provider across all `rush` processes of the machine; extra requests wait in order. `rush limits set --max-requests provider=N,…`, `rush limits clear --max-requests` and `rush limits show` manage it, `rush ps` lists who waits. The wait does not count as a stalled turn. CLI providers are exempt.
+
+- New lanes of `rush run --worktree` can receive files that git does not track: `options.worktree.copy` lists paths or globs of the main checkout (at most 200 files and 50 MB, never over an existing file; secret-like names only when listed exactly). The list needs project consent, `rush worktree commit --all` leaves the copies out, and `copied_files` in the `--json` result counts them.
+
 - Codex and OpenAI over WebSocket: when the provider refuses a request after it began to answer, the run shows its reason (for example "Request blocked") instead of "protocol failed (streaming)". A policy refusal is never repeated by rush.
 
 - `rush ci wait --rerun-unacquired` never reruns a run that a person cancelled; such checks are reported as `cancelled`, and as `unknown` when GitHub gives no reason.

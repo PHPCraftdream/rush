@@ -187,6 +187,10 @@ func AssembleCandidate(spec CandidateSpec) (*Candidate, error) {
 	if err := cfgmerge.ApplyGlobalFloor(cfg, global, project); err != nil {
 		return nil, fmt.Errorf("failed to apply global restrictions: %w", err)
 	}
+	// After the floor: an ignored project value must not fail the load.
+	if err := cfgmodel.ValidateMaxConcurrentRequests(cfg.Options.MaxConcurrentRequests); err != nil {
+		return nil, err
+	}
 	if err := cfgmodel.ValidateRunWriteScope(cfg.Permissions); err != nil {
 		return nil, fmt.Errorf("invalid permissions.run write scope: %w", err)
 	}
