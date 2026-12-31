@@ -68,8 +68,9 @@ var reviewVerdictPattern = regexp.MustCompile(`(?mi)^[^\p{L}\p{N}_\r\n]*(?:VERDI
 // reviewBareVerdict matches a first line that opens with the token itself
 // ("FAIL", "REQUEST_CHANGES - Task #740"): since December 516 refusals were
 // recorded as "unparsed" for the missing label. Upper case only, and the token
-// must end the line or be set off by punctuation, so prose does not count.
-var reviewBareVerdict = regexp.MustCompile(`^[^\p{L}\p{N}_]*(PASS[ _]WITH[ _]NOTES|REQUEST[ _]CHANGES|CHANGES[ _]REQUESTED|ACCEPTED|ACCEPT|APPROVED|APPROVE|REJECTED|REJECT|REVISE|PASS|FAIL|ОТКАЗ|ПРОВАЛ)[*_\x60\s]*(?:$|[-–—:.,;(])`)
+// must end the line or be set off by punctuation, so prose does not count; a
+// hyphen inside a compound ("PASS-FAIL matrix") is not punctuation.
+var reviewBareVerdict = regexp.MustCompile(`^[^\p{L}\p{N}_]*(PASS[ _]WITH[ _]NOTES|REQUEST[ _]CHANGES|CHANGES[ _]REQUESTED|ACCEPTED|ACCEPT|APPROVED|APPROVE|REJECTED|REJECT|REVISE|PASS|FAIL|ОТКАЗ|ПРОВАЛ)[*_\x60\s]*(?:$|[–—:.,;(]|\s-|-(?:\s|$))`)
 
 // reviewVerdictQualified marks a pass synonym the reviewer qualified.
 var reviewVerdictQualified = regexp.MustCompile(`(?i)condition|with notes|условн|с замечаниями`)
@@ -81,19 +82,31 @@ var reviewVerdictQualified = regexp.MustCompile(`(?i)condition|with notes|усл
 // switch because (?i) folds its case ("pass" and "зачёт" must not fall into
 // fail). "" when the text carries no verdict line at all — the caller records
 // "unparsed"; an unknown captured token also records "unparsed" instead of
-// inventing a verdict.
+// inventing a verdict. A bare first line decides alone only when it refuses: a
+// bare pass yields to a labelled line, so it can never hide a refusal.
 func parseReviewVerdict(text string) string {
 	first, _, _ := strings.Cut(strings.TrimSpace(text), "\n")
-	token, rest := "", ""
+	bare := ""
 	if m := reviewBareVerdict.FindStringSubmatchIndex(first); m != nil {
-		token, rest = strings.ReplaceAll(first[m[2]:m[3]], " ", "_"), first[m[3]:]
+		token, rest := strings.ReplaceAll(first[m[2]:m[3]], " ", "_"), first[m[3]:]
 		if token == "PASS" && reviewVerdictQualified.MatchString(rest) {
 			token = "PASS_WITH_NOTES"
 		}
-	} else if idx := reviewVerdictPattern.FindStringSubmatchIndex(text); idx != nil {
-		token = strings.ToUpper(text[idx[2]:idx[3]])
-		rest, _, _ = strings.Cut(text[idx[3]:], "\n")
+		bare = reviewVerdictValue(token, rest)
 	}
+	if bare == "fail" {
+		return bare
+	}
+	if idx := reviewVerdictPattern.FindStringSubmatchIndex(text); idx != nil {
+		rest, _, _ := strings.Cut(text[idx[3]:], "\n")
+		return reviewVerdictValue(strings.ToUpper(text[idx[2]:idx[3]]), rest)
+	}
+	return bare
+}
+
+// reviewVerdictValue maps an upper-case verdict token to its wire value; rest is
+// the remainder of its line.
+func reviewVerdictValue(token, rest string) string {
 	switch token {
 	case "ACCEPTED", "ACCEPT", "APPROVED", "APPROVE":
 		if reviewVerdictQualified.MatchString(rest) {

@@ -153,6 +153,14 @@ func TestParseReviewVerdictFormatVariants(t *testing.T) {
 		{name: "bare qualified pass", text: "PASS (with notes)", want: "pass_with_notes"},
 		{name: "a bare first line wins over a quoted label", text: "FAIL\n\nVERDICT: PASS is what the author expected.", want: "fail"},
 		{name: "a label below other text still counts", text: "Review of task 7\n\nVERDICT: FAIL", want: "fail"},
+		// A heading must not hide the labelled verdict below it.
+		// Breaking lines: the hyphen rule of reviewBareVerdict (second row); returning
+		// any bare verdict before the label is read (third row); both (first row).
+		{name: "a compound heading above a labelled refusal", text: "## PASS-FAIL matrix\nVERDICT: FAIL\nThe migration test is missing.", want: "fail"},
+		{name: "a compound heading without a label", text: "PASS-FAIL matrix\n\ntext", want: ""},
+		{name: "a bare pass yields to a labelled refusal", text: "PASS: 12, FAIL: 1\n\nVERDICT: FAIL", want: "fail"},
+		{name: "a hyphen set off by spaces", text: "FAIL - two findings", want: "fail"},
+		{name: "a hyphen after bold", text: "**PASS** - all checks ran", want: "pass"},
 		{name: "prose that starts with the word", text: "FAIL conditions are described below.", want: ""},
 		{name: "lower-case prose", text: "Pass - the ball", want: ""},
 		{name: "a bare token deeper in the text", text: "Summary\n\nFAIL\n", want: ""},
