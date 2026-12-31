@@ -466,7 +466,7 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	timeoutExtends, timeoutHardCap := a.watchdogTimeoutPolicyForCall(call.CallOptions)
 	var watchdogCauseVal atomic.Int32 // stores watchdog.Cause
 	wd := watchdog.StartStreamWatchdog(
-		genCtx, cancel, idleTimeout, a.effectiveStreamWatchdogTick(),
+		genCtx, cancel, idleTimeout, a.watchdogTickFor(idleTimeout),
 		// The closure itself is deliberately a thin dispatch to a named
 		// method (task #243): a unit test can construct a minimal
 		// *sessionAgent and call handleWatchdogFire directly, exercising
@@ -493,6 +493,8 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	// the existing watchdog fire path (watchdog.CauseStall → finish part) and then
 	// cancels genCtx. See turn_stall_policy.go.
 	stall.ArmStallAbort(a.stallAbortClosure(call.SessionID, &watchdogCauseVal, toolMaxDuration, idleTimeout, smartModel, cancel, wd.ForceStall))
+	// Silence first costs only the silent request, for every agent and transport.
+	wd.ArmIdleRetry(turnstep.IdleRetry(genCtx, stall, call, a.config, smartModel.ModelCfg.Provider))
 	// Compaction (task #310) and CLI-provider streams report progress through genCtx.
 	genCtx = turnstep.WithCLIToolActivity(withWatchdogBump(genCtx, wd.Bump), bumpActivity, wd, stall)
 	genCtx = drainctl.WithStallPause(genCtx, stall.SetPaused)
@@ -665,8 +667,8 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 		att.Credentialed = call.Credentials != nil
 	}
 	// runStallRetried re-issues the Stream attempt when the stall abort
-	// policy cancelled a stuck provider request (up to stallMaxRetries
-	// times); onRetry flags the cut attempt's partial content stale exactly
+	// policy or the idle watchdog cancelled a stuck provider request;
+	// onRetry flags the cut attempt's partial content stale exactly
 	// like fantasy's OnRetry path does.
 	var result *fantasy.AgentResult
 	stallRetryHistory := history

@@ -282,6 +282,23 @@ const defaultHardKillTimeout = 6 * time.Hour
 // --timeout (if set) and the default wall-clock cap.
 const idleTimeoutDisabledSentinel = 100 * 365 * 24 * time.Hour
 
+// resolveIdleTimeout reads --idle-timeout. Not given, it is 0: the configured
+// stream idle timeout applies and a silent request is sent again. A given value
+// ends the run at the first silence; 0 waits without a limit.
+func resolveIdleTimeout(flag string) (time.Duration, error) {
+	if strings.TrimSpace(flag) == "" {
+		return 0, nil
+	}
+	d, err := parseDurationFlexible(flag)
+	if err != nil {
+		return 0, err
+	}
+	if d <= 0 {
+		return idleTimeoutDisabledSentinel, nil
+	}
+	return d, nil
+}
+
 // resolveDefaultHardTimeout resolves the default hard-kill backstop duration
 // from the RUSH_RUN_DEFAULT_HARD_TIMEOUT env var, falling back to
 // defaultHardKillTimeout when the env var is unset, empty, or holds an

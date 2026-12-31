@@ -841,7 +841,7 @@ func (ts *turnStream) handleStreamFailure(result *fantasy.AgentResult, err error
 		GenCtx: ts.genCtx, Ctx: ts.ctx, Call: ts.call, Cancel: ts.cancel, Messages: ts.a.messages,
 		SessionLock: &ts.mu, Assistant: &ts.currentAssistant,
 		ToolMaxDuration: ts.toolMaxDuration, TimeoutHardCap: ts.timeoutHardCap, IdleTimeout: ts.idleTimeout,
-		PromptPrefix: ts.promptPrefix, RecoveryArmed: ts.recovery != nil,
+		PromptPrefix: ts.promptPrefix, RecoveryArmed: ts.recovery != nil, IdleRetriesSpent: ts.stall.IdleRetriesSpent(),
 	}
 	return h.HandleStreamFailure(result, err, userMessageCreated)
 }

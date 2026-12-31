@@ -368,7 +368,7 @@ func TestRunStallRetriedAttributesOnlyPolicyCancels(t *testing.T) {
 	err := RunStallRetried(sc, func() error {
 		attempts++
 		if attempts <= 2 {
-			sc.stallRetries.Add(1)
+			sc.reissues.Add(1)
 			return context.Canceled
 		}
 		return nil
@@ -569,4 +569,40 @@ func TestTurnStallWebSocketConnectionAgeZeroVsUnreported(t *testing.T) {
 	require.Equal(t, float64(-1), ages["sess-ws-age-fallback"], "an HTTP stream after a websocket step must not inherit the earlier connection age")
 	require.Equal(t, float64(-1), ages["sess-ws-age-never"], "a clock with no reported websocket age must show -1")
 	require.Equal(t, float64(0), ages["sess-ws-age-zero"], "a reported zero (sub-millisecond) websocket age must stay 0, not -1")
+}
+
+// Breaking lines: `n >= sc.idleRetryMax.Load()` (budget), the phase check and
+// `sc.idleRetries.Store(0)` in StepFinished (renewal).
+func TestRetryIdleSpendsItsBudgetPerStep(t *testing.T) {
+	sc := &StallClock{}
+	cancelled := 0
+	sc.ArmAttemptCancel(func() { cancelled++ })
+	sc.SetPhase("provider", "test-model", "")
+	_, ok := sc.RetryIdle()
+	require.False(t, ok, "without a budget silence is final")
+	require.False(t, sc.IdleRetriesSpent(), "nothing was retried")
+
+	sc.ArmIdleRetries(2)
+	for want := 1; want <= 2; want++ {
+		n, ok := sc.RetryIdle()
+		require.True(t, ok)
+		require.Equal(t, want, n)
+	}
+	_, ok = sc.RetryIdle()
+	require.False(t, ok)
+	require.True(t, sc.IdleRetriesSpent())
+	require.Equal(t, 2, cancelled)
+
+	sc.StepFinished()
+	require.False(t, sc.IdleRetriesSpent())
+	sc.SetPhase("internal", "persist", "")
+	_, ok = sc.RetryIdle()
+	require.False(t, ok, "only a provider request can be issued again")
+	sc.SetPhase("provider", "test-model", "")
+	_, ok = sc.RetryIdle()
+	require.True(t, ok)
+	sc.ArmAttemptCancel(nil)
+	_, ok = sc.RetryIdle()
+	require.False(t, ok, "no request is in flight")
+	require.Equal(t, 3, cancelled)
 }

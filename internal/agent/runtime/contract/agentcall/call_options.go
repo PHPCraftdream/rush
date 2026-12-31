@@ -105,11 +105,8 @@ type CallOptions struct {
 	// terminal: shouldRetryTurn/shouldContinueTurn (coordinator_run.go)
 	// refuse to transparently retry/continue it, instead of silently
 	// absorbing up to streamStallRetriesDefault extra attempts first.
-	// This is `rush run --idle-timeout`'s backstop — once the run's own
-	// graceful --timeout defaults to disabled, a genuinely stuck
-	// invocation must end outright rather than retry into an unbounded
-	// wait. Every other caller (web UI, interactive sessions) leaves
-	// this zero and keeps today's retry-on-transient-stall behaviour.
+	// Only an explicit `rush run --idle-timeout` sets it. Everybody else
+	// leaves it zero: a silent request is issued again inside the turn.
 	IdleTimeout time.Duration
 
 	// TimeoutOptionsSet marks the two timeout fields above as THIS

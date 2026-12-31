@@ -76,6 +76,8 @@ type TurnFailureHandler struct {
 	ToolMaxDuration time.Duration
 	TimeoutHardCap  time.Duration
 	IdleTimeout     time.Duration
+	// IdleRetriesSpent: the silent request was already issued again in vain.
+	IdleRetriesSpent bool
 	// PromptPrefix and RecoveryArmed mirror turnStream's promptPrefix and
 	// (recovery != nil); recovery state itself stays host-side.
 	PromptPrefix  string
@@ -142,6 +144,9 @@ func (f *TurnFailureHandler) HandleStreamFailure(
 	// the run as "stalled" through the Unwrap chain.
 	if isWatchdogStall && f.WatchdogCauseVal != nil && watchdog.Cause(f.WatchdogCauseVal.Load()) == watchdog.CauseStall {
 		err = errors.Join(err, agentcall.ErrTurnStalled)
+	}
+	if isWatchdogStall && f.IdleRetriesSpent && f.WatchdogCauseVal != nil && watchdog.Cause(f.WatchdogCauseVal.Load()) == watchdog.CauseIdleStall {
+		err = errors.Join(err, agentcall.ErrProviderSilent)
 	}
 	// The TURN's own context decides what a deadline error means: a net/http
 	// timeout satisfies errors.Is(err, context.DeadlineExceeded) with a live

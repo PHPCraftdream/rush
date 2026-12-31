@@ -187,7 +187,7 @@ func TestInstalledRushTemplatesPreserveLivenessAndCallerPolicyContract(t *testin
 				"A positive `--timeout` replaces the default cap",
 				"`--timeout-extends-on-progress` extends only the per-turn stream watchdog, not the total deadline",
 				"If the process remains alive 60 seconds later, the hard backstop force-kills it (exit 124)",
-				"`--idle-timeout` (default `15m`)",
+				"`--idle-timeout` (off by default)",
 				"It watches turns only",
 				"do not automatically raise `--timeout` or infer deadlock or its absence from a timeout",
 				"`rush sessions compact <session> [--role worker|smart|fast|reviewer]` defaults to `worker`",

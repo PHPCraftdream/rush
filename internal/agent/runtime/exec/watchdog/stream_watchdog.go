@@ -113,6 +113,10 @@ type StreamWatchdog struct {
 	// turn-stall abort policy uses it so handleStreamFailure takes the
 	// watchdog-stall branch when the policy cancels genCtx itself.
 	ForceStall func()
+	// ArmIdleRetry sets the hook asked before an idle stall fires. When it
+	// returns true the silent request was issued again: the idle window
+	// restarts and the turn goes on. The hook must not block.
+	ArmIdleRetry func(retry func(idle time.Duration) bool)
 }
 
 // StartStreamWatchdog launches a goroutine that calls cancel() if Bump() is
@@ -233,6 +237,15 @@ func StartStreamWatchdog(
 		hardDeadline = startTime.Add(hardCap)
 	}
 	done := make(chan struct{})
+	var idleRetry atomic.Value // func(time.Duration) bool
+	retried := func(idle time.Duration) bool {
+		retry, ok := idleRetry.Load().(func(time.Duration) bool)
+		if !ok || !retry(idle) {
+			return false
+		}
+		last.Store(time.Now().UnixNano())
+		return true
+	}
 
 	// Rate-limited logging for deadline extensions.
 	var lastLogNanos atomic.Int64
@@ -468,6 +481,9 @@ func StartStreamWatchdog(
 						effectiveDeadline = hardDeadline
 					}
 					if now.After(effectiveDeadline) {
+						if retried(idle) {
+							continue
+						}
 						stalled.Store(true)
 						if onFire != nil {
 							onFire(idle, CauseIdleStall)
@@ -479,6 +495,9 @@ func StartStreamWatchdog(
 					// Original behavior: fire if idle since last
 					// activity exceeds idleTimeout.
 					if idle >= idleTimeout {
+						if retried(idle) {
+							continue
+						}
 						stalled.Store(true)
 						if onFire != nil {
 							onFire(idle, CauseIdleStall)
@@ -497,6 +516,7 @@ func StartStreamWatchdog(
 		Stalled:      &stalled,
 		Disarm:       func() { disarmed.Store(true) },
 		ForceStall:   func() { stalled.Store(true) },
+		ArmIdleRetry: func(retry func(time.Duration) bool) { idleRetry.Store(retry) },
 		Done:         done,
 	}
 }

@@ -488,3 +488,51 @@ func TestRunLoop_DelegatedChildSharesProviderRequestLimit(t *testing.T) {
 	}
 	require.GreaterOrEqual(t, rootRequests.Load(), int32(2), "the parent made a post-delegation model request")
 }
+
+// A sub-agent whose provider goes silent asks again by itself; its parent never
+// hears of it. Breaking line: wd.ArmIdleRetry in runTurn.
+func TestRunLoop_SilentProviderOfADelegatedChildIsAskedAgain(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	t.Setenv("RUSH_TESTGUARD_ROOT", t.TempDir())
+	var rootRequests, childRequests atomic.Int32
+	h := newLoopHarness(t, func(h *loopHarness, w http.ResponseWriter, body []byte, _ bool, _ int) {
+		system, lastUser, _ := lastTurnParts(body)
+		switch {
+		case strings.Contains(system, "short title"):
+			loopText(w, "title", "Silent child", 5, 1)
+		case strings.Contains(lastUser, "WORKER-MARKER"):
+			if childRequests.Add(1) == 1 {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.(http.Flusher).Flush()
+				select {
+				case <-h.lastRequestContext().Done():
+				case <-ctx.Done():
+				}
+				return
+			}
+			loopText(w, "child", "child finished", 9, 2)
+		case rootRequests.Add(1) == 1:
+			admissionWriteSSE(w, []string{
+				admissionSSEToolCall("delegate", "call-agent", "agent", `{"prompt":"WORKER-MARKER finish the delegated task"}`),
+				admissionSSEStop("delegate", "tool_calls"),
+			})
+		default:
+			if !bytes.Contains(body, []byte("child finished")) {
+				t.Errorf("the parent went on without the child's answer")
+			}
+			loopText(w, "parent", "parent finished", 12, 3)
+		}
+	})
+	store := h.app.config
+	if store.Config().Options == nil {
+		store.Config().Options = &config.Options{}
+	}
+	store.Config().Options.StreamIdleTimeoutSeconds = 2
+	store.UpdateAgentAllowedTools(config.AgentTask, []string{"view"})
+
+	result, _, err := h.run(ctx, RunOverrides{})
+	require.NoError(t, err)
+	require.Equal(t, "parent finished", result.FinalText)
+	require.GreaterOrEqual(t, childRequests.Load(), int32(2), "the silent request of the child was sent again")
+}

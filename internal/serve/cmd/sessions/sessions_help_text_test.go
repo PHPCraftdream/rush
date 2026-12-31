@@ -103,7 +103,7 @@ func TestRunHelp_TimeLimitsNamesTheDefaultCap(t *testing.T) {
 	require.Contains(t, para, "including active work and all waits")
 	require.Contains(t, para, "Progress does not reset this total cap")
 	require.Contains(t, para, "alive 60s later is force-killed (exit 124)")
-	require.Contains(t, para, "--idle-timeout (default 15m)")
+	require.Contains(t, para, "--idle-timeout (off by default)")
 	require.Contains(t, para, "DURING A TURN")
 	require.Contains(t, para, "bounded only by --timeout or the cap")
 	require.Contains(t, para, "It watches turns only")

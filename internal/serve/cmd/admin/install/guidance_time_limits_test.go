@@ -42,7 +42,7 @@ func TestRushGuidanceTimeLimits_IdleTimeoutWatchesTurnsOnly(t *testing.T) {
 	require.Contains(t, para, "active work and all waits")
 	require.Contains(t, para, "progress does not reset this cap")
 	require.Contains(t, para, "If the process remains alive 60 seconds later, the hard backstop force-kills it (exit 124)")
-	require.Contains(t, para, "`--idle-timeout` (default `15m`)")
+	require.Contains(t, para, "`--idle-timeout` (off by default)")
 	require.Contains(t, para, "It watches turns only")
 	require.Contains(t, para, "do not automatically raise `--timeout` or infer deadlock or its absence from a timeout")
 }

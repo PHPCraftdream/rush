@@ -300,6 +300,7 @@ func (ts *turnStream) onStepFinish(stepResult fantasy.StepResult) error {
 		ts.stall.RecordStreamEvent("usage")
 	}
 	ts.stall.MarkProgress()
+	ts.stall.StepFinished()
 	ts.recordStepHistory(stepResult)
 	// Surface provider CallWarnings (malformed tool-call sanitization,
 	// unsupported settings, etc.) that fantasy otherwise discards

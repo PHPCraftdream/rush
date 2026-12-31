@@ -441,7 +441,7 @@ run|--fast-model||string|
 run|--fetch||bool|false
 run|--findings-from||string|
 run|--format||string|
-run|--idle-timeout||string|15m
+run|--idle-timeout||string|
 run|--isolated-store||bool|false
 run|--job-timeout||string|
 run|--json||bool|false

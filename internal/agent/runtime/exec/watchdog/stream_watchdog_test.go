@@ -136,3 +136,29 @@ func TestStreamWatchdog_BumpAfterFireIsHarmless(t *testing.T) {
 		wd.Bump()
 	})
 }
+
+// Breaking line: `if retried(idle)` before an idle fire, in both branches.
+func TestStreamWatchdog_IdleRetryPostponesTheFire(t *testing.T) {
+	for _, extends := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			const idle = 10 * time.Second
+			start := time.Now()
+			var firedAt atomic.Int64
+			wd := watchdog.StartStreamWatchdog(ctx, cancel, idle, time.Second, func(_ time.Duration, cause watchdog.Cause) {
+				assert.Equal(t, watchdog.CauseIdleStall, cause)
+				firedAt.Store(int64(time.Since(start)))
+			}, extends, 0, 0, 0, nil)
+			asked := 0
+			wd.ArmIdleRetry(func(time.Duration) bool { asked++; return asked <= 2 })
+			time.Sleep(25 * time.Second)
+			assert.NoError(t, ctx.Err(), "two retries keep the turn alive")
+			assert.False(t, wd.Stalled.Load())
+			<-wd.Done
+			assert.Equal(t, 3, asked)
+			assert.True(t, wd.Stalled.Load())
+			assert.GreaterOrEqual(t, time.Duration(firedAt.Load()), 3*idle, "every request gets the whole window")
+		})
+	}
+}
