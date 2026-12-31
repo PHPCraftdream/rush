@@ -402,8 +402,11 @@ one-shot request is shared across automatic review retries. When the root does
 not answer in time, final_text says so and adds what the unfinished sub-agents
 said last; the timeout outcome does not change. This deadline is separate from the per-turn
 stream watchdog: --timeout-extends-on-progress can extend that watchdog, not the total
-run limit. --idle-timeout (default 15m) ends the run if the agent goes quiet for
-that long DURING A TURN; it does not watch a run that is waiting between turns
+run limit. A provider that goes silent DURING A TURN does not end the run: after
+options.stream_idle_timeout_seconds (default 10m) its request is cancelled and sent
+again, up to options.stream_stall_retries times (default 2) for one step; finished
+tool calls are not repeated. --idle-timeout (off by default) ends the run at the
+first such silence instead; it does not watch a run that is waiting between turns
 on a job, a delegation or a retry pause -- that wait is bounded only by
 --timeout or the cap. It watches turns only. At a total deadline Rush attempts
 graceful cancellation; a final envelope is not guaranteed, and a process still
@@ -802,9 +805,9 @@ rush run --role smart --json --agents with-agents --aggregation concat \
 # bash commands are approved; the rest is denied cleanly (no UI to hang on).
 rush run --role fast --session "ci-123" "summarize the diff"
 
-# Rarely needed: a run has no --timeout deadline by default (--idle-timeout ends
-# it after 15m of inactivity; a graceful 6h wall-clock cap ends a very long
-# wait). --timeout is for fitting a hard external deadline, e.g. a CI job
+# Rarely needed: a run has no --timeout deadline by default (a silent provider
+# request is sent again and finally ends it; a graceful 6h wall-clock cap ends a
+# very long wait). --timeout is for fitting a hard external deadline, e.g. a CI job
 # slot, or for waiting longer than that cap.
 rush run --role smart --timeout 5m --session "long-task" "refactor the storage layer"
 

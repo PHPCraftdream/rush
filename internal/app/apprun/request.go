@@ -159,7 +159,7 @@ type RunOverrides struct {
 	// IdleTimeout overrides the stream watchdog's idle-stall threshold
 	// for this call (agent.CallOptions.IdleTimeout) and makes a stall
 	// terminal instead of transparently retried — see that field's doc.
-	// `rush run --idle-timeout` (default 15m) sets this; 0 means "no
+	// An explicit `rush run --idle-timeout` sets this; 0 means "no
 	// override for this call" (agent.buildReviewerPassTurn's follow-up
 	// turn leaves it unset on purpose, see below).
 	IdleTimeout time.Duration

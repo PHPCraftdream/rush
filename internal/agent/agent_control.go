@@ -4,6 +4,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -689,7 +690,7 @@ func (c *coordinator) ownAttemptAssistantMessage(ctx context.Context, sessionID,
 //   - turn returned no error (empty-stream close)                → retry
 //   - otherwise classify the returned error                      → transient/rate limit?
 func (c *coordinator) shouldRetryTurn(ctx context.Context, sessionID string, err error, attemptAssistantMsgID string) bool {
-	if modelkit.ResponsesWSReplayForbidden(err) {
+	if modelkit.ResponsesWSReplayForbidden(err) || errors.Is(err, agentcall.ErrProviderSilent) {
 		return false
 	}
 	// R3-1: an admission refusal means this call never started a provider
@@ -771,7 +772,7 @@ func (c *coordinator) drainRateLimitWaitAllowed(ctx context.Context, sessionID, 
 // only for the empty-stream-close case, which by definition has no
 // content), so it's surfaced rather than guessed at.
 func (c *coordinator) shouldContinueTurn(ctx context.Context, sessionID string, err error, attemptAssistantMsgID string) (message.Message, bool) {
-	if modelkit.ResponsesWSReplayForbidden(err) {
+	if modelkit.ResponsesWSReplayForbidden(err) || errors.Is(err, agentcall.ErrProviderSilent) {
 		return message.Message{}, false
 	}
 	// R3-1: an admission refusal means this call never started a provider

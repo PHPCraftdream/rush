@@ -220,7 +220,7 @@ var runCmd = &cobra.Command{
 		if err != nil {
 			return fmt.Errorf("--timeout-hard-cap: %w", err)
 		}
-		idleTimeoutDur, err := parseDurationFlexible(idleTimeout)
+		idleTimeoutDur, err := resolveIdleTimeout(idleTimeout)
 		if err != nil {
 			return fmt.Errorf("--idle-timeout: %w", err)
 		}
@@ -231,15 +231,6 @@ var runCmd = &cobra.Command{
 		jobTimeoutDur, err := parseJobTimeoutFlag(jobTimeoutFlag)
 		if err != nil {
 			return fmt.Errorf("--job-timeout: %w", err)
-		}
-		if idleTimeoutDur <= 0 {
-			// "0" (or the flag's own zero value) means "disable this
-			// call's inactivity backstop" — the underlying stream
-			// watchdog has no native off-switch, so a very large
-			// duration stands in for one. Still bounded eventually by
-			// --timeout (if set) and the default wall-clock cap
-			// below.
-			idleTimeoutDur = idleTimeoutDisabledSentinel
 		}
 
 		// Fork patch: batch 30 — parse --max-cost and --max-tokens.
@@ -612,7 +603,7 @@ func NewRunCmd() *cobra.Command {
 		runCmd.Flags().Bool("json", false, "Emit one JSON object on stdout summarising the run (session_id, final_text, tool_calls, usage, duration, exit_reason). Mutually exclusive with --stream.")
 		runCmd.Flags().String("timeout", "0", "Abort the whole run after this total wall-clock duration (e.g. 30s, 5m, 900 — plain number = seconds), including active work and waits. On deadline Rush requests graceful cancellation; if the process remains alive 60s later, the hard backstop force-exits it. Default 0 means no explicit deadline, but a 6h total default cap still applies; streaming progress does not reset it. RUSH_RUN_DEFAULT_HARD_TIMEOUT overrides that cap. See --idle-timeout for the separate inactivity backstop.")
 		runCmd.Flags().String("timeout-summary-lead", defaultTimeoutSummaryLead.String(), "Request one final summary before total timeout (e.g. 30s, 5m, 300 — plain number = seconds), capped at 10% of total; positive values under 1m are valid. 0 disables. RUSH_RUN_TIMEOUT_SUMMARY_LEAD overrides the config value when this flag is not set; otherwise options.run_timeout_summary_lead_seconds supplies the value (omission defaults to 5m; explicit 0 disables). Shared across review retries.")
-		runCmd.Flags().String("idle-timeout", "15m", "End the run if the agent produces no activity (no streamed output, no tool call/result) for this long — a stuck tool call still counts as activity and is bounded separately. Terminal: unlike a provider stall on other rush entry points, this never silently retries. e.g. 5m, 900, 0 to disable. Default 15m.")
+		runCmd.Flags().String("idle-timeout", "", "End the run at the first silence of this length during a turn (no streamed output, no tool call/result; a running tool counts as activity). Not needed as a safety net: without it a silent provider request is cancelled after options.stream_idle_timeout_seconds (default 10m) and sent again up to options.stream_stall_retries times (default 2), and only then does the run end. e.g. 5m, 900; 0 waits without a limit.")
 		runCmd.Flags().Duration("stall-timeout", 30*60*time.Second, "Abort a turn that has made no durable progress (tool call/result, step finish, checkpoint) for this long (turn-stall abort policy). Default 30m; 0 disables the abort.")
 		runCmd.Flags().StringP("model", "m", "", "Model to use. Accepts 'model' or 'provider/model' to disambiguate models with the same name across providers; append @low|medium|high to set reasoning effort")
 		runCmd.Flags().String("fast-model", "", "Fast model to use. Append @low|medium|high to set reasoning effort; if not provided, uses the default fast model for the provider")

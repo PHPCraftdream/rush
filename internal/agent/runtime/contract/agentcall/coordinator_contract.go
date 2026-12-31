@@ -533,6 +533,11 @@ func (e *ErrCallAlreadyAttempted) AlreadyAttempted() bool {
 // so the CLI can map the exit to exit_reason "stalled".
 var ErrTurnStalled = errors.New("turn aborted: no durable progress past the stall timeout")
 
+// ErrProviderSilent is joined into the turn error when the provider stayed
+// silent through all automatic retries of the request; nobody above the turn
+// retries it once more.
+var ErrProviderSilent = errors.New("the provider stayed silent after every automatic retry")
+
 // CallBindingHandle is the binding-handle port of one trusted call state
 // (design 2026-11-15-sprint0-split-agent.md §3.1 S-A1): the concrete
 // binding stays with the disk-provider registry owner (callDiskBinding in

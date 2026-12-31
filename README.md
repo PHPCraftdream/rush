@@ -370,12 +370,14 @@ For a non-terminal pipe that remains open without producing any bytes for 3 seco
   **`--verify-wrap <prefix>`** — verification rows with their own timeout,
   directory and environment, and a shell prefix for every row command;
   `rush run --help` gives the row syntax.
-- **`--idle-timeout <duration>`** (default `15m`) — ends the run if the
-  agent goes quiet for this long during a turn (no streamed output, no
-  tool call/result; a long-running tool call is not "quiet"). Terminal —
-  unlike a plain provider stall elsewhere, it never silently retries.
-  It watches turns only: a run waiting between turns on a job, a
-  delegation or a retry pause is not covered by it. Usually left alone.
+- **`--idle-timeout <duration>`** (off by default) — ends the run at the
+  first silence of this length during a turn (no streamed output, no tool
+  call/result; a long-running tool call is not "quiet"). It is not needed
+  as a safety net: without it a silent provider request is cancelled after
+  `options.stream_idle_timeout_seconds` (default 600) and sent again, up to
+  `options.stream_stall_retries` times (default 2) for one step. Finished
+  tool calls are not repeated. It watches turns only: a run waiting between
+  turns on a job, a delegation or a retry pause is not covered by it.
 - <a id="run-time-cap"></a>**`--timeout <duration>`** (default `0`, meaning no explicit
   deadline) — sets a fixed wall-clock cap for the whole run. When unset or
   zero, the 6 h default wall-clock cap is six hours total elapsed time, including active

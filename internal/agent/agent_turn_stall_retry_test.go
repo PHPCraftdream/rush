@@ -6,14 +6,18 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"charm.land/catwalk/pkg/catwalk"
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/prompt/skills"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
@@ -21,6 +25,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/diag/log"
 	"github.com/PHPCraftdream/rush/internal/store/message"
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 )
 
@@ -594,4 +599,159 @@ func TestAbortedStepIsCharged(t *testing.T) {
 		}
 	}
 	require.Equal(t, 1, charged)
+}
+
+// silentProviderServer speaks the Responses WebSocket protocol. It answers the
+// first request with a tool call and the request with the tool result with a
+// text, but accepts each of them once without ever answering, like OpenAI does.
+func silentProviderServer(t *testing.T, silences *atomic.Int32, lastFrame *atomic.Value) *httptest.Server {
+	t.Helper()
+	var silentFirst, silentSecond atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			_, frame, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			events := []string{
+				`{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc-1","call_id":"call-1","name":"side_effect","arguments":""}}`,
+				`{"type":"response.function_call_arguments.delta","item_id":"fc-1","output_index":0,"delta":"{}"}`,
+				`{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc-1","call_id":"call-1","name":"side_effect","arguments":"{}"}}`,
+				`{"type":"response.completed","response":{"id":"resp-1","status":"completed","output":[{"type":"function_call","id":"fc-1","call_id":"call-1","name":"side_effect","arguments":"{}"}]}}`,
+			}
+			silent := &silentFirst
+			if bytes.Contains(frame, []byte("function_call_output")) {
+				lastFrame.Store(string(frame))
+				silent = &silentSecond
+				events = []string{
+					`{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg-1","role":"assistant","content":[]}}`,
+					`{"type":"response.output_text.delta","item_id":"msg-1","output_index":0,"content_index":0,"delta":"recovered answer"}`,
+					`{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg-1","role":"assistant","content":[{"type":"output_text","text":"recovered answer"}]}}`,
+					`{"type":"response.completed","response":{"id":"resp-2","status":"completed","output":[]}}`,
+				}
+			}
+			if silent.CompareAndSwap(false, true) {
+				silences.Add(1)
+				events = []string{
+					`{"type":"response.created","response":{"id":"resp-silent","status":"in_progress"}}`,
+					`{"type":"response.in_progress","response":{"id":"resp-silent","status":"in_progress"}}`,
+				}
+			}
+			for _, event := range events {
+				if conn.WriteMessage(websocket.TextMessage, []byte(event)) != nil {
+					return
+				}
+			}
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+// A provider that accepts a request over WebSocket and then says nothing costs
+// only that request: it is sent again on a new connection, and the finished
+// tool does not run twice. The budget is one retry, so the second silence also
+// proves that a finished step renews it.
+// Breaking lines: wd.ArmIdleRetry in runTurn; ts.stall.StepFinished().
+func TestSilentWebSocketProviderIsAskedAgain(t *testing.T) {
+	var silences atomic.Int32
+	var lastFrame atomic.Value
+	server := silentProviderServer(t, &silences, &lastFrame)
+	model := publicResponsesTestModel(t, server, func(context.Context) (publicResponsesPolicy, error) {
+		return publicResponsesPolicy{APIKey: "public-test-key", Client: publicResponsesLocalClient(server)}, nil
+	})
+	var toolCalls atomic.Int32
+	tool := fantasy.NewAgentTool("side_effect", "count side effect", func(context.Context, struct{}, fantasy.ToolCall) (fantasy.ToolResponse, error) {
+		toolCalls.Add(1)
+		return fantasy.NewTextResponse("side-effect-result"), nil
+	})
+	f, pinned := newSilentProviderFixture(t, model, 1, tool)
+
+	res, err := f.coord.runInternal(t.Context(), f.sessID, "do the silent work", pinned)
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.EqualValues(t, 2, silences.Load(), "both requests met a silent provider")
+	require.EqualValues(t, 1, toolCalls.Load(), "a finished tool must not run again")
+	frame, _ := lastFrame.Load().(string)
+	require.Equal(t, 1, strings.Count(frame, "do the silent work"), "the user's request is sent once")
+	require.Contains(t, frame, "side-effect-result")
+	rows := incompleteStreamAssistantRows(t, f)
+	require.Equal(t, "recovered answer", rows[len(rows)-1].FullText())
+	for _, row := range rows {
+		if finish := row.FinishPart(); finish != nil {
+			require.NotEqual(t, message.FinishReasonError, finish.Reason, "a recovered silence leaves no error in the history")
+		}
+	}
+}
+
+// newSilentProviderFixture is a real coordinator and agent with a short idle
+// timeout and the given stream_stall_retries. The session has a history, so no
+// title is asked for.
+func newSilentProviderFixture(t *testing.T, model fantasy.LanguageModel, retries int, tools ...fantasy.AgentTool) (*attemptFixture, *resolvedOverrides) {
+	t.Helper()
+	log.SetLogDirForTest(t, t.TempDir())
+	f, pinned := newIncompleteStreamFixture(t, model, tools...)
+	f.coord.cfg.Config().Options.StreamStallRetries = &retries
+	f.sa.streamIdleTimeout = 2 * time.Second
+	f.sa.streamWatchdogTick = 20 * time.Millisecond
+	for _, row := range []message.CreateMessageParams{
+		{Role: message.User, Parts: []message.ContentPart{message.TextContent{Text: "earlier question"}}},
+		{Role: message.Assistant, Parts: []message.ContentPart{message.TextContent{Text: "earlier answer"}, message.Finish{Reason: message.FinishReasonEndTurn}}},
+	} {
+		_, err := f.env.messages.Create(t.Context(), f.sessID, row)
+		require.NoError(t, err)
+	}
+	return f, pinned
+}
+
+// muteModel never answers and leaves only when its request is cancelled.
+type muteModel struct {
+	*incompleteStreamModel
+	asked atomic.Int32
+}
+
+func (m *muteModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.StreamResponse, error) {
+	if isTitleRequest(call.Prompt) {
+		return m.incompleteStreamModel.Stream(ctx, call)
+	}
+	m.asked.Add(1)
+	return func(func(fantasy.StreamPart) bool) { <-ctx.Done() }, nil
+}
+
+// A dead provider ends the turn after the configured retries, and the
+// coordinator does not multiply them; an explicit --idle-timeout and
+// stream_stall_retries 0 end it at the first silence.
+// Breaking lines: errors.Is(err, agentcall.ErrProviderSilent) in
+// shouldRetryTurn; the IdleTimeout check in idleRetryBudget.
+func TestMuteProviderEndsTheTurnAfterTheConfiguredRetries(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		retries  int
+		explicit time.Duration
+		asked    int32
+		spent    bool
+	}{
+		{name: "retries", retries: 2, asked: 3, spent: true},
+		{name: "retries off", retries: 0, asked: 1},
+		{name: "explicit idle timeout", retries: 2, explicit: 2 * time.Second, asked: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := &muteModel{incompleteStreamModel: &incompleteStreamModel{}}
+			f, pinned := newSilentProviderFixture(t, model, tc.retries)
+			ctx := WithCallOptions(t.Context(), &CallOptions{IdleTimeout: tc.explicit})
+			_, err := f.coord.runInternal(ctx, f.sessID, "anybody there?", pinned)
+			require.Error(t, err)
+			require.Equal(t, tc.spent, errors.Is(err, agentcall.ErrProviderSilent))
+			require.Equal(t, tc.asked, model.asked.Load())
+			rows := incompleteStreamAssistantRows(t, f)
+			finish := rows[len(rows)-1].FinishPart()
+			require.NotNil(t, finish)
+			require.Equal(t, streamStalledFinishTitle, finish.Message)
+		})
+	}
 }

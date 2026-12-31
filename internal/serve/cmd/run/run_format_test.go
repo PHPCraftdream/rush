@@ -80,8 +80,8 @@ func TestResolveDefaultHardTimeout_NonPositiveFallsBackToDefault(t *testing.T) {
 // Regression coverage for the "no overall time limit by default, but a
 // bounded inactivity backstop" redesign: `rush run` used to default
 // --timeout to 60m; it now defaults to 0 (disabled — unbounded run) and
-// relies on the new --idle-timeout (default 15m) to end a genuinely stuck
-// invocation. A future edit silently reverting either default would not
+// relies on the stream watchdog and its bounded retries to end a genuinely
+// stuck invocation. A future edit silently reverting either default would not
 // otherwise be caught by any test.
 
 func TestRunCmdTimeoutFlag_DefaultsToDisabled(t *testing.T) {
@@ -90,13 +90,22 @@ func TestRunCmdTimeoutFlag_DefaultsToDisabled(t *testing.T) {
 	assert.Equal(t, "0", flag.DefValue, "rush run must have no overall time limit by default")
 }
 
-func TestRunCmdIdleTimeoutFlag_DefaultsTo15Minutes(t *testing.T) {
+// Breaking line: `strings.TrimSpace(flag) == ""` in resolveIdleTimeout, or a
+// default on the flag: either makes every run end at the first silence.
+func TestRunCmdIdleTimeoutFlag_IsOffByDefault(t *testing.T) {
 	flag := runCmd.Flags().Lookup("idle-timeout")
 	require.NotNil(t, flag, "--idle-timeout flag must exist")
-	assert.Equal(t, "15m", flag.DefValue, "the inactivity backstop must default to 15m")
-	dur, err := parseDurationFlexible(flag.DefValue)
-	require.NoError(t, err)
-	assert.Equal(t, 15*time.Minute, dur)
+	for given, want := range map[string]time.Duration{
+		flag.DefValue: 0,
+		"5m":          5 * time.Minute,
+		"0":           idleTimeoutDisabledSentinel,
+	} {
+		got, err := resolveIdleTimeout(given)
+		require.NoError(t, err)
+		assert.Equal(t, want, got, "--idle-timeout %q", given)
+	}
+	_, err := resolveIdleTimeout("soon")
+	require.Error(t, err)
 }
 
 func TestParseDurationFlexible(t *testing.T) {

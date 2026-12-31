@@ -96,8 +96,15 @@ type StallClock struct {
 	// cancel), armed by runTurn. Same atomic.Value pattern.
 	abortFn atomic.Value // func(elapsed time.Duration)
 	// stallRetries counts provider stall retries issued by the policy for
-	// THIS turn; runStallRetried reads it to attribute a context.Canceled.
+	// THIS turn.
 	stallRetries atomic.Int32
+	// reissues counts every attempt cancelled in order to be issued again;
+	// RunStallRetried reads it to attribute a context.Canceled.
+	reissues atomic.Int32
+	// idleRetries counts re-issues after provider silence since the last
+	// finished step; idleRetryMax is their budget (0 = off).
+	idleRetries  atomic.Int32
+	idleRetryMax atomic.Int32
 	// streamOpenedNanos is the UnixNano stamp taken immediately before the
 	// current provider-language-model Stream invocation started (the root's
 	// model decorator stamps it per step, so it reflects the LIVE provider
@@ -706,7 +713,7 @@ func turnStallAbortPolicy(sessionID string, phase turnPhase, sinceProgress, sinc
 				"max_retries", stallMaxRetries,
 				"since_progress", sinceProgress.Truncate(time.Second),
 			)
-			sc.cancelAttempt()
+			sc.reissueAttempt()
 			return
 		}
 		slog.Warn("turn-stall policy: provider retries exhausted, aborting turn",
@@ -726,11 +733,53 @@ func turnStallAbortPolicy(sessionID string, phase turnPhase, sinceProgress, sinc
 	}
 }
 
-// cancelAttempt cancels the in-flight provider attempt, if one is armed.
-func (sc *StallClock) cancelAttempt() {
-	if cancel, ok := sc.attemptCancel.Load().(context.CancelFunc); ok && cancel != nil {
-		cancel()
+// reissueAttempt cancels the in-flight provider attempt so that
+// RunStallRetried issues it again; false when no attempt is armed.
+func (sc *StallClock) reissueAttempt() bool {
+	cancel, ok := sc.attemptCancel.Load().(context.CancelFunc)
+	if !ok || cancel == nil {
+		return false
 	}
+	sc.reissues.Add(1)
+	cancel()
+	return true
+}
+
+// ArmIdleRetries sets how many times in a row a silent provider request is
+// issued again before the silence ends the turn.
+func (sc *StallClock) ArmIdleRetries(budget int) {
+	if sc != nil {
+		sc.idleRetryMax.Store(int32(budget))
+	}
+}
+
+// RetryIdle re-issues a provider request that has gone silent and returns the
+// number of the retry; ok is false when the budget is spent or the turn is not
+// waiting for a provider.
+func (sc *StallClock) RetryIdle() (retry int, ok bool) {
+	if sc == nil {
+		return 0, false
+	}
+	phase, n := sc.phase.Load(), sc.idleRetries.Load()
+	if phase == nil || phase.kind != "provider" || n >= sc.idleRetryMax.Load() || !sc.reissueAttempt() {
+		return 0, false
+	}
+	// The turn-stall policy gives the new request its own full window.
+	sc.lastStallRetryNanos.Store(stallNow().UnixNano())
+	return int(sc.idleRetries.Add(1)), true
+}
+
+// StepFinished renews the idle budget: only a finished step does, because a
+// provider that streams a little and falls silent again makes no headway.
+func (sc *StallClock) StepFinished() {
+	if sc != nil {
+		sc.idleRetries.Store(0)
+	}
+}
+
+// IdleRetriesSpent reports that silence ended the turn after its retries.
+func (sc *StallClock) IdleRetriesSpent() bool {
+	return sc != nil && sc.idleRetryMax.Load() > 0 && sc.idleRetries.Load() >= sc.idleRetryMax.Load()
 }
 
 // stallAbort invokes the turn's abort closure (handleWatchdogFire with
@@ -741,10 +790,11 @@ func (sc *StallClock) stallAbort(elapsed time.Duration) {
 	}
 }
 
-// RunStallRetried runs attempt until it succeeds or the stall policy's
-// retries are exhausted. A context.Canceled return counts as a stall retry
-// only when the policy recorded a new retry for THIS attempt (stallRetries
-// advanced past try) — an operator cancel leaves the counter alone and
+// RunStallRetried runs attempt until it succeeds or nobody asks for another
+// one: the turn-stall policy and the idle watchdog each bound their own
+// retries. A context.Canceled return counts as a stall retry only when a
+// re-issue was recorded for THIS attempt (reissues advanced past its start)
+// — an operator cancel leaves the counter alone and
 // returns immediately. onRetry (which flags the cut attempt's partial
 // content stale, mirroring fantasy's OnRetry) runs before each re-issue.
 func RunStallRetried(stall *StallClock, attempt func() error, onRetry func(retry int)) error {
@@ -752,18 +802,18 @@ func RunStallRetried(stall *StallClock, attempt func() error, onRetry func(retry
 		defer stall.ArmAttemptCancel(nil)
 	}
 	for try := 0; ; try++ {
-		// Attribute the cancel: only a retry the POLICY issued for THIS
+		// Attribute the cancel: only a re-issue recorded for THIS
 		// attempt (counter advanced past base) is re-issued; an operator
 		// cancel leaves the counter alone and returns immediately.
 		var base int32
 		if stall != nil {
-			base = stall.stallRetries.Load()
+			base = stall.reissues.Load()
 		}
 		err := attempt()
 		if err == nil || !errors.Is(err, context.Canceled) {
 			return err
 		}
-		if stall == nil || stall.stallRetries.Load() <= base || try >= stallMaxRetries {
+		if stall == nil || stall.reissues.Load() <= base {
 			return err
 		}
 		onRetry(try + 1)

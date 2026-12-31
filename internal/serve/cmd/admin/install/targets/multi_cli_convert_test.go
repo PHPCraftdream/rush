@@ -176,7 +176,7 @@ func TestRushClaudeSourceKeepsSectionsAndAddsNewFacts(t *testing.T) {
 		"## Orchestrator mode — and why a worker's question is NOT your problem",
 		"## Scoping permissions for a delegation — `permissions.run`",
 		"## After the run finishes — you are responsible for verifying everything",
-		"--idle-timeout` (default `15m`",
+		"--idle-timeout` (off by default",
 		"--wait-quota-reset",
 		"changed_files",
 		"deleted_files",

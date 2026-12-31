@@ -248,6 +248,15 @@ func (a *sessionAgent) effectiveStreamWatchdogTick() time.Duration {
 	return tick
 }
 
+// watchdogTickFor looks more often than the default when the idle timeout is
+// short: with a tick of 30s a timeout of 10s would fire after 30s.
+func (a *sessionAgent) watchdogTickFor(idle time.Duration) time.Duration {
+	if a.streamWatchdogTick > 0 {
+		return a.streamWatchdogTick
+	}
+	return min(streamWatchdogTick, max(idle/6, time.Second))
+}
+
 // watchdogTimeoutPolicyForCall resolves the stream watchdog's
 // (extendsOnProgress, hardCap) policy for one call: the call's own values
 // when it carries a TimeoutOptionsSet CallOptions (even all-zero — a
