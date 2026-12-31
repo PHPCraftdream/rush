@@ -358,11 +358,13 @@ jobs:
     # on a normal runner and over 15 on a slow one (2026-12-20).
     timeout-minutes: 90
     runs-on: ubuntu-latest
-    # internal/app and internal/config run beside the rest, not after it.
+    # internal/app and internal/config run beside the rest, not after it. The
+    # internal/app root alone took 1730-1757 s of its 30m limit and then passed it
+    # (2026-12-31), so app and app-config each run half of its tests.
     strategy:
       fail-fast: false
       matrix:
-        part: [core, app-config]
+        part: [core, app, app-config]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -389,7 +391,9 @@ jobs:
         with:
           path: ${{ steps.go-cache.outputs.gocache }}
           key: go-build-${{ runner.os }}-${{ steps.go-cache.outputs.goversion }}-${{ runner.arch }}-race-ubuntu-${{ matrix.part }}-${{ github.sha }}
-          restore-keys: go-build-${{ runner.os }}-${{ steps.go-cache.outputs.goversion }}-${{ runner.arch }}-race-ubuntu-${{ matrix.part }}-
+          restore-keys: |
+            go-build-${{ runner.os }}-${{ steps.go-cache.outputs.goversion }}-${{ runner.arch }}-race-ubuntu-${{ matrix.part }}-
+            go-build-${{ runner.os }}-${{ steps.go-cache.outputs.goversion }}-${{ runner.arch }}-race-ubuntu-app-config-
       - name: resolve race selection into the former build workflow's race groups
         env:
           RACE_PACKAGES: ${{ inputs.race_packages }}
@@ -400,7 +404,11 @@ jobs:
           import os, sys
           outdir, pkgs, part = sys.argv[1], sys.argv[2].split(), sys.argv[3]
           slow = ("github.com/PHPCraftdream/rush/internal/app", "github.com/PHPCraftdream/rush/internal/config")
+          if part != "core" and slow[0] in pkgs:
+              with open(os.path.join(outdir, "r-app-root.txt"), "w") as f:
+                  f.write(slow[0] + "\n")
           pkgs = [p for p in pkgs if any(p == s or p.startswith(s + "/") for s in slow) == (part == "app-config")]
+          pkgs = [] if part == "app" else [p for p in pkgs if p != slow[0]]
           groups = [
               ("hooks-session", ["internal/agent/tools/hooks", "internal/session"]),
               ("tasktree-csync", ["internal/kit/tasktree/", "cmd/tasklab", "internal/kit/sync/csync"]),
@@ -439,6 +447,19 @@ jobs:
         run: |
           f="$GROUP_DIR/r-jobbatch-batchlab.txt"; [ -s "$f" ] || exit 0
           go test -race -short -failfast -timeout 15m $(cat "$f")
+      # Every second test of the sorted source list; the two parts together run all.
+      - name: go test -race -short -failfast (half of the internal/app root)
+        shell: bash
+        env:
+          HALF: ${{ matrix.part == 'app' && '0' || '1' }}
+        run: |
+          set -euo pipefail
+          f="$GROUP_DIR/r-app-root.txt"; [ -s "$f" ] || exit 0
+          names="$(sed -n -E 's/^func (Test[A-Za-z0-9_]+)\(.*/\1/p' internal/app/*_test.go \
+            | sed '/^TestMain$/d' | LC_ALL=C sort -u | awk -v half="$HALF" 'NR % 2 == half')"
+          [ -n "$names" ] || { echo "::error::no internal/app tests were extracted"; exit 1; }
+          echo "$(wc -l <<<"$names") tests"
+          go test -race -short -failfast -timeout 30m -run "^($(paste -sd'|' <<<"$names"))\$" ./internal/app
       - name: go test -race -short -failfast (everything else selected for race)
         shell: bash
         run: |

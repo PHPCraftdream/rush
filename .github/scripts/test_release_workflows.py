@@ -151,10 +151,15 @@ class CoverageWorkflowTests(unittest.TestCase):
 
     # Revert-check: renaming a matrix part without the gate fails this.
     def test_race_matrix_matches_gate_job_names(self):
-        self.assertIn("part: [core, app-config]", self.read("ci-tests.yml"))
+        self.assertIn("part: [core, app, app-config]", self.read("ci-tests.yml"))
         gate = (ROOT / ".github/scripts/ci_gate_decide.py").read_text(encoding="utf-8")
-        for part in ("core", "app-config"):
-            self.assertIn(f'"tests / race-ubuntu ({part})"', gate)
+        self.assertIn('for part in ("core", "app", "app-config")', gate)
+
+    # Revert-check: giving both parts the same half leaves tests unrun and fails this.
+    def test_race_halves_of_app_cover_every_test(self):
+        job = self.read("ci-tests.yml").split("\n  race-ubuntu:\n", 1)[1]
+        self.assertIn("HALF: ${{ matrix.part == 'app' && '0' || '1' }}", job)
+        self.assertIn("NR % 2 == half", job)
 
     # Revert-check: deleting any of these steps fails this.
     def test_hook_selftests_run_in_ci(self):
