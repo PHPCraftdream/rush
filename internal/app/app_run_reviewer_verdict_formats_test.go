@@ -161,6 +161,16 @@ func TestParseReviewVerdictFormatVariants(t *testing.T) {
 		{name: "a bare pass yields to a labelled refusal", text: "PASS: 12, FAIL: 1\n\nVERDICT: FAIL", want: "fail"},
 		{name: "a hyphen set off by spaces", text: "FAIL - two findings", want: "fail"},
 		{name: "a hyphen after bold", text: "**PASS** - all checks ran", want: "pass"},
+		// Breaking line: the end-of-token rule of reviewVerdictPattern.
+		{name: "a labelled compound above the verdict", text: "## VERDICT: PASS-FAIL matrix\nVERDICT: FAIL\nThe migration test is missing.", want: "fail"},
+		{name: "a labelled choice above the verdict", text: "VERDICT: PASS/FAIL\nVERDICT: FAIL", want: "fail"},
+		{name: "a labelled compound alone", text: "VERDICT: PASS-FAIL matrix", want: ""},
+		{name: "a labelled token with a dash tail", text: "VERDICT: PASS- all checks ran", want: "pass"},
+		// Breaking line: the ">" check of parseReviewVerdict.
+		{name: "a quoted old refusal below a bare pass", text: "PASS\nThe test is present now. Previous review:\n> VERDICT: FAIL\n> The test is missing.", want: "pass"},
+		{name: "a quoted old refusal above the verdict", text: "> VERDICT: FAIL\n\nVERDICT: PASS", want: "pass"},
+		{name: "a refusal below a quoted old pass", text: "PASS so far.\n> VERDICT: PASS\nVERDICT: FAIL", want: "fail"},
+		{name: "a fully quoted review", text: "> VERDICT: FAIL\n> The test is missing.", want: "fail"},
 		{name: "prose that starts with the word", text: "FAIL conditions are described below.", want: ""},
 		{name: "lower-case prose", text: "Pass - the ball", want: ""},
 		{name: "a bare token deeper in the text", text: "Summary\n\nFAIL\n", want: ""},

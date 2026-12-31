@@ -8,6 +8,7 @@ package app
 // of the work (docs/plans/2026-10-02-reviewer-pass-verification.md §5, §9).
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -47,10 +48,11 @@ import (
 //     line. It must not be \W*: Go's \W is ASCII-only, so it would also
 //     swallow Cyrillic letters and newlines and let a quoted "VERDICT: PASS"
 //     deep in a Russian review override the real first-line verdict.
-//   - The trailing (?:$|[^\p{L}0-9_]) is the Unicode-safe end-of-token
+//   - The trailing (?:$|[^\p{L}0-9_/-]|[/-](?:$|[^\p{L}\p{N}])) is the Unicode-safe end-of-token
 //     anchor. Go's regexp \b is ASCII-only, so a word boundary after a
 //     Cyrillic token never fires; the explicit class keeps "PASSED" and
-//     "ЗАЧЁТЫ" from parsing as the shorter tokens they contain.
+//     "ЗАЧЁТЫ" from parsing as the shorter tokens they contain, and a hyphen or
+//     slash inside a compound ("PASS-FAIL matrix") from ending the token.
 //
 // The alternation order is deliberate: the longer tokens MUST come first,
 // or PASS would swallow the prefix of PASS_WITH_NOTES and ПРОЙДЕНО the
@@ -63,7 +65,7 @@ import (
 // APPROVE are a pass, REQUEST CHANGES, CHANGES REQUESTED, REVISE and REJECT a
 // fail. A pass synonym qualified on the same line ("ACCEPT (conditional:
 // ...)") is pass_with_notes.
-var reviewVerdictPattern = regexp.MustCompile(`(?mi)^[^\p{L}\p{N}_\r\n]*(?:VERDICT|ВЕРДИКТ|ПРОВЕРКА)\s*:\s*(PASS_WITH_NOTES|ПРОЙДЕНО С ЗАМЕЧАНИЯМИ|ЗАЧЁТ С ЗАМЕЧАНИЯМИ|ЗАЧЕТ С ЗАМЕЧАНИЯМИ|REQUEST[ _]CHANGES|CHANGES[ _]REQUESTED|ACCEPTED|ACCEPT|APPROVED|APPROVE|REJECTED|REJECT|REVISE|PASS|ПРОЙДЕНО|ЗАЧЁТ|ЗАЧЕТ|FAIL|ОТКАЗ|ПРОВАЛ)(?:$|[^\p{L}0-9_])`)
+var reviewVerdictPattern = regexp.MustCompile(`(?mi)^[^\p{L}\p{N}_\r\n]*(?:VERDICT|ВЕРДИКТ|ПРОВЕРКА)\s*:\s*(PASS_WITH_NOTES|ПРОЙДЕНО С ЗАМЕЧАНИЯМИ|ЗАЧЁТ С ЗАМЕЧАНИЯМИ|ЗАЧЕТ С ЗАМЕЧАНИЯМИ|REQUEST[ _]CHANGES|CHANGES[ _]REQUESTED|ACCEPTED|ACCEPT|APPROVED|APPROVE|REJECTED|REJECT|REVISE|PASS|ПРОЙДЕНО|ЗАЧЁТ|ЗАЧЕТ|FAIL|ОТКАЗ|ПРОВАЛ)(?:$|[^\p{L}0-9_/-]|[/-](?:$|[^\p{L}\p{N}]))`)
 
 // reviewBareVerdict matches a first line that opens with the token itself
 // ("FAIL", "REQUEST_CHANGES - Task #740"): since December 516 refusals were
@@ -83,7 +85,8 @@ var reviewVerdictQualified = regexp.MustCompile(`(?i)condition|with notes|усл
 // fail). "" when the text carries no verdict line at all — the caller records
 // "unparsed"; an unknown captured token also records "unparsed" instead of
 // inventing a verdict. A bare first line decides alone only when it refuses: a
-// bare pass yields to a labelled line, so it can never hide a refusal.
+// bare pass yields to a labelled line, so it can never hide a refusal. A label in
+// a Markdown quote ("> VERDICT: FAIL") repeats another review and counts last.
 func parseReviewVerdict(text string) string {
 	first, _, _ := strings.Cut(strings.TrimSpace(text), "\n")
 	bare := ""
@@ -97,11 +100,16 @@ func parseReviewVerdict(text string) string {
 	if bare == "fail" {
 		return bare
 	}
-	if idx := reviewVerdictPattern.FindStringSubmatchIndex(text); idx != nil {
+	quoted := ""
+	for _, idx := range reviewVerdictPattern.FindAllStringSubmatchIndex(text, -1) {
 		rest, _, _ := strings.Cut(text[idx[3]:], "\n")
-		return reviewVerdictValue(strings.ToUpper(text[idx[2]:idx[3]]), rest)
+		value := reviewVerdictValue(strings.ToUpper(text[idx[2]:idx[3]]), rest)
+		if !strings.HasPrefix(strings.TrimSpace(text[idx[0]:idx[2]]), ">") {
+			return value
+		}
+		quoted = cmp.Or(quoted, value)
 	}
-	return bare
+	return cmp.Or(bare, quoted)
 }
 
 // reviewVerdictValue maps an upper-case verdict token to its wire value; rest is
