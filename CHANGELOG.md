@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- A provider that accepts a request and then goes silent no longer ends or hangs a run. After `options.stream_idle_timeout_seconds` (default 10 minutes) the silent request is cancelled and sent again, up to `options.stream_stall_retries` times (default 2) for one step; this works for the root agent, sub-agents and every transport, and finished tool calls are not repeated. `rush run --idle-timeout` is off by default now (before, 15m): given explicitly, it still ends the run at the first silence.
+
 - A run is refused before the first paid request when `models.reviewer.max_tokens` is above what the reviewer model allows (`exit_reason: reviewer_output_limit`); before, the limit was reduced with a warning. `--reviewer-allow-reduced-output` or `options.reviewer_allow_reduced_output` accepts the reduced limit.
 
 - Shortly before the total time limit the root agent is asked once for a short summary (what is done, what is not, what to check), also while it waits for sub-agents. Without an answer in time, `final_text` says so and adds what the unfinished sub-agents said last. `--timeout-summary-lead` changes the lead (5 minutes, at most 10% of the limit; 0 turns it off).
