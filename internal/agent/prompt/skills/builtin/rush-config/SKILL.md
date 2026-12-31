@@ -424,7 +424,7 @@ Related run/session surface (independent of this gate): `rush run
 run's JSON envelope back, `rush run --findings-from <session|path>`
 feeds a previous run's review findings into the next run, and
 `rush run --fail-on-review` turns a `review_verdict: "fail"` into exit
-code 3; `rush sessions status <id> [--json]` prints a one-shot
+code 3 and a review without a usable verdict into code 4; `rush sessions status <id> [--json]` prints a one-shot
 machine-readable session/batch snapshot (unestablishable facts are
 reported as `"unknown"`, never guessed).
 

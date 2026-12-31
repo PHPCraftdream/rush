@@ -65,6 +65,12 @@ import (
 // ...)") is pass_with_notes.
 var reviewVerdictPattern = regexp.MustCompile(`(?mi)^[^\p{L}\p{N}_\r\n]*(?:VERDICT|ВЕРДИКТ|ПРОВЕРКА)\s*:\s*(PASS_WITH_NOTES|ПРОЙДЕНО С ЗАМЕЧАНИЯМИ|ЗАЧЁТ С ЗАМЕЧАНИЯМИ|ЗАЧЕТ С ЗАМЕЧАНИЯМИ|REQUEST[ _]CHANGES|CHANGES[ _]REQUESTED|ACCEPTED|ACCEPT|APPROVED|APPROVE|REJECTED|REJECT|REVISE|PASS|ПРОЙДЕНО|ЗАЧЁТ|ЗАЧЕТ|FAIL|ОТКАЗ|ПРОВАЛ)(?:$|[^\p{L}0-9_])`)
 
+// reviewBareVerdict matches a first line that opens with the token itself
+// ("FAIL", "REQUEST_CHANGES - Task #740"): since December 516 refusals were
+// recorded as "unparsed" for the missing label. Upper case only, and the token
+// must end the line or be set off by punctuation, so prose does not count.
+var reviewBareVerdict = regexp.MustCompile(`^[^\p{L}\p{N}_]*(PASS[ _]WITH[ _]NOTES|REQUEST[ _]CHANGES|CHANGES[ _]REQUESTED|ACCEPTED|ACCEPT|APPROVED|APPROVE|REJECTED|REJECT|REVISE|PASS|FAIL|ОТКАЗ|ПРОВАЛ)[*_\x60\s]*(?:$|[-–—:.,;(])`)
+
 // reviewVerdictQualified marks a pass synonym the reviewer qualified.
 var reviewVerdictQualified = regexp.MustCompile(`(?i)condition|with notes|условн|с замечаниями`)
 
@@ -77,12 +83,18 @@ var reviewVerdictQualified = regexp.MustCompile(`(?i)condition|with notes|усл
 // "unparsed"; an unknown captured token also records "unparsed" instead of
 // inventing a verdict.
 func parseReviewVerdict(text string) string {
-	idx := reviewVerdictPattern.FindStringSubmatchIndex(text)
-	if idx == nil {
-		return ""
+	first, _, _ := strings.Cut(strings.TrimSpace(text), "\n")
+	token, rest := "", ""
+	if m := reviewBareVerdict.FindStringSubmatchIndex(first); m != nil {
+		token, rest = strings.ReplaceAll(first[m[2]:m[3]], " ", "_"), first[m[3]:]
+		if token == "PASS" && reviewVerdictQualified.MatchString(rest) {
+			token = "PASS_WITH_NOTES"
+		}
+	} else if idx := reviewVerdictPattern.FindStringSubmatchIndex(text); idx != nil {
+		token = strings.ToUpper(text[idx[2]:idx[3]])
+		rest, _, _ = strings.Cut(text[idx[3]:], "\n")
 	}
-	rest, _, _ := strings.Cut(text[idx[3]:], "\n")
-	switch strings.ToUpper(text[idx[2]:idx[3]]) {
+	switch token {
 	case "ACCEPTED", "ACCEPT", "APPROVED", "APPROVE":
 		if reviewVerdictQualified.MatchString(rest) {
 			return "pass_with_notes"
@@ -410,8 +422,12 @@ func boundedReviewerPackage(basis *review.ReviewBasis, report string, msgs []mes
 	return prompt, warnings
 }
 
+// reviewerVerdictFormat repeats the first-line rule of ReviewerPassPrompt: the
+// fresh-session package does not contain that prompt.
+const reviewerVerdictFormat = "The first line of your answer must be exactly one of:\nVERDICT: PASS\nVERDICT: PASS_WITH_NOTES\nVERDICT: FAIL\nFAIL: the request is not met or there is a P0/P1 defect. PASS_WITH_NOTES: it is met, with P2/P3 findings or claims you could not verify."
+
 func reviewerInstructions() string {
-	return reviewerPassMarker + ".\nROLE SWITCH: independently review this fresh-session package; no prior conversation or parent transcript is available. The labeled final report below is the orchestrator's claims, not verified facts.\nUse read-only view, grep, glob, ls, git_read, and read_delegation_transcript only. Do not edit, run commands/tests, delegate, or ask questions. Check request and acceptance/todo ledger against changed-file evidence and run facts; return the required first-line verdict."
+	return reviewerPassMarker + ".\nROLE SWITCH: independently review this fresh-session package; no prior conversation or parent transcript is available. The labeled final report below is the orchestrator's claims, not verified facts.\nUse read-only view, grep, glob, ls, git_read, and read_delegation_transcript only. Do not edit, run commands/tests, delegate, or ask questions. Check request and acceptance/todo ledger against changed-file evidence and run facts.\n" + reviewerVerdictFormat
 }
 
 func reviewerRunFacts(basis *review.ReviewBasis, msgs []message.Message, todos []session.Todo) string {

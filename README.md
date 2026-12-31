@@ -913,10 +913,10 @@ native replacements and how stale names behave in `AllowedTools`,
   line is qualified by `condition`, `with notes`, `условн` or
   `с замечаниями`; `REQUEST CHANGES`/`CHANGES REQUESTED`/`REJECT`/
   `REJECTED`/`REVISE` and `FAIL`/Russian fail labels -> `fail`. No
-  verdict line -> `unparsed`; a pass with no reviewer read-tool call ->
+  verdict -> `unparsed` (the bare token as the first line is enough); a pass with no reviewer read-tool call ->
   `unverified`; review turn failure -> `error`. `--fail-on-review`
-  maps only exactly `"fail"` to exit code 3; `pass`, `pass_with_notes`,
-  `unverified`, `unparsed` and `error` stay 0 (or the run's own error
+  maps `"fail"` to exit code 3 and `unverified`, `unparsed` and `error` to
+  exit code 4; `pass` and `pass_with_notes` stay 0 (or the run's own error
   code).
 - `error` — present whenever `exit_reason` is non-success. If the
   provider's Finish part had no message (some providers emit a bare
@@ -1092,7 +1092,8 @@ rush run --role smart --session t2 --findings-from t1 "fix every finding"
 `rush run --fail-on-review` gives a `review_verdict: "fail"` a dedicated
 exit code instead of the default exit 0 (which makes background completion
 notifications look successful): exit 3 when the run succeeded and the verdict
-is exactly `"fail"`; `pass`/`pass_with_notes`, other verdicts and runs with
+is `"fail"`, exit 4 when the review gave no usable verdict (`error`,
+`unparsed`, `unverified`); `pass`/`pass_with_notes` and runs with
 no reviewer pass stay 0, a failed run keeps its own exit code, and the stdout
 envelope is byte-identical either way. Without the flag nothing changes.
 `rush run` exit codes:
@@ -1102,6 +1103,7 @@ envelope is byte-identical either way. Without the flag nothing changes.
 | 0 | success (including review-fail without the flag, and `pass`/`pass_with_notes` with `--fail-on-review`) |
 | 1 | generic run error, including `awaiting_answer` (a continuation point: resume the same session and role), `peak_hours`, `queued`, `canceled`, `stalled`, `max_tokens`, `rate_limited`, `incomplete_stream`, `verify_failed`, `slot_wait_timeout`, `provider_limit`, `invalid_json` |
 | 3 | review verdict `"fail"` with `--fail-on-review` (public contract for wrapper scripts; `rush ping` uses its own separate code 3 for "degraded") |
+| 4 | `--fail-on-review` and the review gave no usable verdict (`error`, `unparsed`, `unverified`) |
 | 70 | batch runtime fault (a batch record could not be written) |
 | 75 | stop refusal (before run setup) |
 | 124 | timeout hard backstop force-kill |
