@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -796,7 +795,6 @@ func PrepareGlobalBaseline(ctx context.Context, inputs *globalBaselineInputs) (*
 		cfg.Hooks = inputs.previousLocked.Hooks
 		cfg.Permissions = inputs.previousLocked.Permissions
 		cfg.Options.Network = inputs.previousLocked.Options.Network
-		cfg.Options.MaxConcurrentRequests = maps.Clone(inputs.previousLocked.Options.MaxConcurrentRequests)
 	}
 
 	// Configure with a NEW candidate carrying only Config and the same known
