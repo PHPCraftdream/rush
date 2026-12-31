@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/kit/sys/procinfo"
@@ -144,6 +145,7 @@ func ScanForPS(ctx context.Context, dir string, showAll bool, visit func(Entry),
 		return files[i].name < files[j].name
 	})
 	owners := map[int]psOwner{}
+	allStarts := sync.OnceValue(startTimesFn)
 	for _, file := range files {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -152,7 +154,7 @@ func ScanForPS(ctx context.Context, dir string, showAll bool, visit func(Entry),
 			if pid, ok := psFilenamePID(file.name); ok {
 				owner, checked := owners[pid]
 				if !checked {
-					owner = psOwnerOf(pid)
+					owner = psOwnerOf(pid, allStarts)
 					owners[pid] = owner
 				}
 				if err := ctx.Err(); err != nil {
@@ -216,11 +218,16 @@ type psOwner struct {
 	started time.Time // zero when unknown
 }
 
-func psOwnerOf(pid int) psOwner {
+// psOwnerOf asks allStarts about a process that may not be opened, for example
+// a system service.
+func psOwnerOf(pid int, allStarts func() map[int]time.Time) psOwner {
 	if alive, _ := processStatus(pid, ""); !alive {
 		return psOwner{}
 	}
-	started, _ := startTimeFn(pid)
+	started, ok := startTimeFn(pid)
+	if !ok {
+		started = allStarts()[pid]
+	}
 	return psOwner{alive: true, started: started}
 }
 
@@ -580,7 +587,10 @@ type Entry struct {
 // probeFn indirection lets tests stub the tri-state probe.
 var probeFn = procinfo.Probe
 
-var startTimeFn = procinfo.ProcessStartTime
+var (
+	startTimeFn  = procinfo.ProcessStartTime
+	startTimesFn = procinfo.StartTimes
+)
 
 // processStatus tri-states liveness: dead/reused => stale, unknown => alive.
 func processStatus(pid int, expected string) (alive, stale bool) {

@@ -151,9 +151,10 @@ func TestScanForPSCancellationKeepsLowerBound(t *testing.T) {
 // stubStartTimes replaces the start times of processes; a missing pid is unknown.
 func stubStartTimes(t *testing.T, started map[int]time.Time) {
 	t.Helper()
-	original := startTimeFn
+	original, originalAll := startTimeFn, startTimesFn
 	startTimeFn = func(pid int) (time.Time, bool) { at, ok := started[pid]; return at, ok }
-	t.Cleanup(func() { startTimeFn = original })
+	startTimesFn = func() map[int]time.Time { return nil }
+	t.Cleanup(func() { startTimeFn, startTimesFn = original, originalAll })
 }
 
 // Breaking line: the started half of cannotHaveWritten; without it every old
@@ -180,5 +181,33 @@ func TestScanForPSDoesNotOpenFilesOfReusedPIDs(t *testing.T) {
 	err := ScanForPS(t.Context(), dir, false, func(e Entry) { pids = append(pids, e.PID) }, nil, func() { unopened++ })
 	if err != nil || unopened != 1 || fmt.Sprint(pids) != "[302 303 304]" {
 		t.Fatalf("err=%v unopened=%d opened=%v; want only the file of the reused pid 301 left unopened", err, unopened, pids)
+	}
+}
+
+// Breaking line: `started = allStarts()[pid]` in psOwnerOf; without it every
+// old file with the pid of a protected system process is opened.
+func TestScanForPSAsksTheSystemAboutProcessesItMayNotOpen(t *testing.T) {
+	dir := setup(t)
+	base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	setNow(func() time.Time { return base })
+	t.Cleanup(func() { setNow(time.Now) })
+	originalProbe := probeFn
+	probeFn = func(int) (bool, string, bool) { return true, "", false }
+	t.Cleanup(func() { probeFn = originalProbe })
+	written := base.Add(-time.Hour)
+	stubStartTimes(t, nil)
+	asked := 0
+	startTimesFn = func() map[int]time.Time {
+		asked++
+		return map[int]time.Time{401: written.Add(30 * time.Minute), 402: written.Add(-time.Minute)}
+	}
+	for pid := 401; pid <= 403; pid++ { // 403: unknown to the system as well
+		writeScanSnapshot(t, dir, scanSnapshotName(fmt.Sprintf("p%d", pid), pid), written, fmt.Sprintf(`{"pid":%d}`, pid))
+	}
+	var pids []int
+	unopened := 0
+	err := ScanForPS(t.Context(), dir, false, func(e Entry) { pids = append(pids, e.PID) }, nil, func() { unopened++ })
+	if err != nil || unopened != 1 || asked != 1 || fmt.Sprint(pids) != "[402 403]" {
+		t.Fatalf("err=%v unopened=%d asked=%d opened=%v; want only 401 unopened and one query", err, unopened, asked, pids)
 	}
 }

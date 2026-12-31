@@ -11,7 +11,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"charm.land/catwalk/pkg/catwalk"
 	"charm.land/fantasy"
@@ -150,7 +149,7 @@ func newCredentialRecoveryHarness(t *testing.T, acceptedTool bool) *credentialRe
 	transport.Proxy = nil
 	t.Cleanup(transport.CloseIdleConnections)
 	codex, err := codexprovider.New(&http.Client{
-		Transport: recoveryFailureTransport{target: target, base: transport}, Timeout: 3 * time.Second,
+		Transport: recoveryFailureTransport{target: target, base: transport}, Timeout: codexRecoveryHangGuard,
 	}, &oauth.Token{AccessToken: "recovery-codex-token"})
 	require.NoError(t, err)
 	codexModel, err := codex.LanguageModel(t.Context(), "gpt-5-codex")
@@ -238,7 +237,7 @@ func (h *credentialRecoveryHarness) recordWorker(r *http.Request, token string) 
 
 func (h *credentialRecoveryHarness) seedHistory(t *testing.T) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), codexRecoveryHangGuard)
 	defer cancel()
 	_, err := h.f.env.messages.Create(ctx, h.f.sessID, message.CreateMessageParams{
 		Role: message.User, Parts: []message.ContentPart{message.TextContent{Text: "pinned authority: preserve this scope"}},
@@ -275,7 +274,7 @@ func credentialRecoverySummary(w http.ResponseWriter) {
 
 func (h *credentialRecoveryHarness) call(t *testing.T, creds *CredentialSet, maxTokens int64, maxCost float64) error {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), codexRecoveryHangGuard)
 	defer cancel()
 	_, err := h.f.sa.Run(ctx, SessionAgentCall{
 		SessionID: h.f.sessID, Prompt: "Continue the original request.", SmartModel: &h.model, FastModel: &h.model,
@@ -303,7 +302,7 @@ func credentialRecoverySet(worker, allowFallback bool, baseURL string) *Credenti
 
 func credentialRecoveryHistory(t *testing.T, h *credentialRecoveryHarness) map[string]message.Message {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), codexRecoveryHangGuard)
 	defer cancel()
 	rows, err := h.f.env.messages.List(ctx, h.f.sessID)
 	require.NoError(t, err)
@@ -408,7 +407,7 @@ func TestCodexRecoveryPerCallMaxTokensCountsSummaryOnce(t *testing.T) {
 
 func TestCodexRecoveryPerCallMaxCostAccountsRejectedSummaryOnce(t *testing.T) {
 	h := newCredentialRecoveryHarness(t, false)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), codexRecoveryHangGuard)
 	defer cancel()
 	_, err := h.f.env.sessions.IncrementCost(ctx, h.f.sessID, 1.95)
 	require.NoError(t, err)
