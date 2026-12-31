@@ -8,7 +8,6 @@ package app
 // of the work (docs/plans/2026-10-02-reviewer-pass-verification.md §5, §9).
 
 import (
-	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -16,7 +15,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -32,107 +30,6 @@ import (
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
-
-// reviewVerdictPattern matches the verdict line the reviewer prompt demands
-// as the review's first line: "VERDICT: PASS", "VERDICT: PASS_WITH_NOTES" or
-// "VERDICT: FAIL". Real reviewer output ships that line in other shapes the
-// strict pattern recorded as "unparsed" (the 2026-11-13 fix-audit: a Russian
-// first line "ПРОВЕРКА: ПРОЙДЕНО С ЗАМЕЧАНИЯМИ"), so the pattern accepts:
-//   - (?i): the keyword's case is format noise; "verdict: pass" and
-//     "Verdict: Fail" mean what they say.
-//   - ВЕРДИКТ / ПРОВЕРКА: the same line with the label word in Russian —
-//     the labels the reviewer prompt itself names ("Зачёт", "Зачёт с
-//     замечаниями", "Отказ") are matched in their Russian spelling too.
-//   - The prefix [^\p{L}\p{N}_\r\n]* tolerates markdown markers in front of
-//     the keyword ("**VERDICT: FAIL**", "## Verdict: PASS") on the SAME
-//     line. It must not be \W*: Go's \W is ASCII-only, so it would also
-//     swallow Cyrillic letters and newlines and let a quoted "VERDICT: PASS"
-//     deep in a Russian review override the real first-line verdict.
-//   - The trailing (?:$|[^\p{L}0-9_/-]|[/-](?:$|[^\p{L}\p{N}])) is the Unicode-safe end-of-token
-//     anchor. Go's regexp \b is ASCII-only, so a word boundary after a
-//     Cyrillic token never fires; the explicit class keeps "PASSED" and
-//     "ЗАЧЁТЫ" from parsing as the shorter tokens they contain, and a hyphen or
-//     slash inside a compound ("PASS-FAIL matrix") from ending the token.
-//
-// The alternation order is deliberate: the longer tokens MUST come first,
-// or PASS would swallow the prefix of PASS_WITH_NOTES and ПРОЙДЕНО the
-// prefix of ПРОЙДЕНО С ЗАМЕЧАНИЯМИ. The FIRST match still wins, so a review
-// that repeats a token in its body (quoting the prompt's rules, say) cannot
-// change what the run recorded.
-//
-// Code-review synonyms real reviewers write instead of the demanded tokens
-// (2026-12-20: every lane review read "unparsed") map by meaning: ACCEPT and
-// APPROVE are a pass, REQUEST CHANGES, CHANGES REQUESTED, REVISE and REJECT a
-// fail. A pass synonym qualified on the same line ("ACCEPT (conditional:
-// ...)") is pass_with_notes.
-var reviewVerdictPattern = regexp.MustCompile(`(?mi)^[^\p{L}\p{N}_\r\n]*(?:VERDICT|ВЕРДИКТ|ПРОВЕРКА)\s*:\s*(PASS_WITH_NOTES|ПРОЙДЕНО С ЗАМЕЧАНИЯМИ|ЗАЧЁТ С ЗАМЕЧАНИЯМИ|ЗАЧЕТ С ЗАМЕЧАНИЯМИ|REQUEST[ _]CHANGES|CHANGES[ _]REQUESTED|ACCEPTED|ACCEPT|APPROVED|APPROVE|REJECTED|REJECT|REVISE|PASS|ПРОЙДЕНО|ЗАЧЁТ|ЗАЧЕТ|FAIL|ОТКАЗ|ПРОВАЛ)(?:$|[^\p{L}0-9_/-]|[/-](?:$|[^\p{L}\p{N}]))`)
-
-// reviewBareVerdict matches a first line that opens with the token itself
-// ("FAIL", "REQUEST_CHANGES - Task #740"): since December 516 refusals were
-// recorded as "unparsed" for the missing label. Upper case only, and the token
-// must end the line or be set off by punctuation, so prose does not count; a
-// hyphen inside a compound ("PASS-FAIL matrix") is not punctuation.
-var reviewBareVerdict = regexp.MustCompile(`^[^\p{L}\p{N}_]*(PASS[ _]WITH[ _]NOTES|REQUEST[ _]CHANGES|CHANGES[ _]REQUESTED|ACCEPTED|ACCEPT|APPROVED|APPROVE|REJECTED|REJECT|REVISE|PASS|FAIL|ОТКАЗ|ПРОВАЛ)[*_\x60\s]*(?:$|[–—:.,;(]|\s-|-(?:\s|$))`)
-
-// reviewVerdictQualified marks a pass synonym the reviewer qualified.
-var reviewVerdictQualified = regexp.MustCompile(`(?i)condition|with notes|условн|с замечаниями`)
-
-// parseReviewVerdict returns the review's verdict as the lowercase wire value
-// RunResult.ReviewVerdict carries: "pass", "pass_with_notes" or "fail". The
-// FIRST match wins, so a review that repeats the token in its body cannot
-// change what the run recorded. The captured token is upper-cased before the
-// switch because (?i) folds its case ("pass" and "зачёт" must not fall into
-// fail). "" when the text carries no verdict line at all — the caller records
-// "unparsed"; an unknown captured token also records "unparsed" instead of
-// inventing a verdict. A bare first line decides alone only when it refuses: a
-// bare pass yields to a labelled line, so it can never hide a refusal. A label in
-// a Markdown quote ("> VERDICT: FAIL") repeats another review and counts last.
-func parseReviewVerdict(text string) string {
-	first, _, _ := strings.Cut(strings.TrimSpace(text), "\n")
-	bare := ""
-	if m := reviewBareVerdict.FindStringSubmatchIndex(first); m != nil {
-		token, rest := strings.ReplaceAll(first[m[2]:m[3]], " ", "_"), first[m[3]:]
-		if token == "PASS" && reviewVerdictQualified.MatchString(rest) {
-			token = "PASS_WITH_NOTES"
-		}
-		bare = reviewVerdictValue(token, rest)
-	}
-	if bare == "fail" {
-		return bare
-	}
-	quoted := ""
-	for _, idx := range reviewVerdictPattern.FindAllStringSubmatchIndex(text, -1) {
-		rest, _, _ := strings.Cut(text[idx[3]:], "\n")
-		value := reviewVerdictValue(strings.ToUpper(text[idx[2]:idx[3]]), rest)
-		if !strings.HasPrefix(strings.TrimSpace(text[idx[0]:idx[2]]), ">") {
-			return value
-		}
-		quoted = cmp.Or(quoted, value)
-	}
-	return cmp.Or(bare, quoted)
-}
-
-// reviewVerdictValue maps an upper-case verdict token to its wire value; rest is
-// the remainder of its line.
-func reviewVerdictValue(token, rest string) string {
-	switch token {
-	case "ACCEPTED", "ACCEPT", "APPROVED", "APPROVE":
-		if reviewVerdictQualified.MatchString(rest) {
-			return "pass_with_notes"
-		}
-		return "pass"
-	case "REQUEST CHANGES", "REQUEST_CHANGES", "CHANGES REQUESTED", "CHANGES_REQUESTED", "REJECTED", "REJECT", "REVISE":
-		return "fail"
-	case "PASS_WITH_NOTES", "ПРОЙДЕНО С ЗАМЕЧАНИЯМИ", "ЗАЧЁТ С ЗАМЕЧАНИЯМИ", "ЗАЧЕТ С ЗАМЕЧАНИЯМИ":
-		return "pass_with_notes"
-	case "PASS", "ПРОЙДЕНО", "ЗАЧЁТ", "ЗАЧЕТ":
-		return "pass"
-	case "FAIL", "ОТКАЗ", "ПРОВАЛ":
-		return "fail"
-	default:
-		return ""
-	}
-}
 
 // reviewerTurnPrompt is the user prompt of the review turn: the fixed reviewer
 // prompt, plus the deterministic evidence block when a basis was captured.
@@ -627,7 +524,7 @@ func attachReview(env RunEnv, ctx context.Context, final *RunResult, sessionID, 
 		return
 	}
 	final.Review = reviewText
-	switch verdict := parseReviewVerdict(reviewText); verdict {
+	switch verdict := review.ParseVerdict(reviewText); verdict {
 	case "":
 		// No verdict line at all: record that the reviewer never answered
 		// the question instead of inventing a pass.

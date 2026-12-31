@@ -29,9 +29,11 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
+
+	"github.com/PHPCraftdream/rush/internal/app/apprun/review"
 )
 
-// T10a: `parseReviewVerdict` is pure, so the whole table runs without a
+// T10a: `review.ParseVerdict` is pure, so the whole table runs without a
 // database, a provider or a repository. Every case asserts the exact wire
 // value RunResult.ReviewVerdict carries, including the empty string for a
 // review that never answered the question.
@@ -109,16 +111,16 @@ func TestParseReviewVerdict(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			require.Equal(t, tt.want, parseReviewVerdict(tt.text))
+			require.Equal(t, tt.want, review.ParseVerdict(tt.text))
 		})
 	}
 
 	// CONTROL: the verdict patterns agree on what they accept, so the table
 	// above is not silently passing on a pattern that matches everything.
-	require.Equal(t, "pass", parseReviewVerdict("VERDICT: PASS"))
-	require.Equal(t, "pass_with_notes", parseReviewVerdict("VERDICT: PASS_WITH_NOTES"))
-	require.Equal(t, "fail", parseReviewVerdict("VERDICT: FAIL"))
-	require.Equal(t, "", parseReviewVerdict("VERDICT: UNKNOWN"))
+	require.Equal(t, "pass", review.ParseVerdict("VERDICT: PASS"))
+	require.Equal(t, "pass_with_notes", review.ParseVerdict("VERDICT: PASS_WITH_NOTES"))
+	require.Equal(t, "fail", review.ParseVerdict("VERDICT: FAIL"))
+	require.Equal(t, "", review.ParseVerdict("VERDICT: UNKNOWN"))
 }
 
 // T10b: a PASS the reviewer never checked for itself is downgraded to
