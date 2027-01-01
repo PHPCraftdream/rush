@@ -423,6 +423,7 @@ result|result <session-id|path>
 roles list|list
 roles remove|remove <name>
 roles set|--inherit-tools||bool|false
+roles set|--think||bool|false
 roles set|--tools||string|
 roles set|set <name> <provider/model[@effort]>
 roles show|show <name>

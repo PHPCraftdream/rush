@@ -219,11 +219,11 @@ func TestModelsState_CustomRoles(t *testing.T) {
 		}
 	}
 	require.NotEmpty(t, textCommands, "RESTORE section must contain commands\n%s", state.Stdout)
-	require.Contains(t, textCommands, "rush roles set cr_g glm4_7_flash --local --tools '[]'",
+	require.Contains(t, textCommands, "rush roles set cr_g glm4_7_flash --local --tools '[]' --think=false",
 		"RESTORE must re-create the local cr_g override with its tools restriction\n%v", textCommands)
-	require.Contains(t, textCommands, "rush roles set cr_l glm5_turbo --local --inherit-tools",
+	require.Contains(t, textCommands, "rush roles set cr_l glm5_turbo --local --inherit-tools --think=false",
 		"RESTORE must re-create the local-only cr_l with an explicit --local\n%v", textCommands)
-	require.Contains(t, textCommands, "rush roles set cr_go glm4_6 --inherit-tools",
+	require.Contains(t, textCommands, "rush roles set cr_go glm4_6 --inherit-tools --think=false",
 		"RESTORE must re-create the global cr_go without a scope flag (global is default) and without --tools\n%v", textCommands)
 	require.NotContains(t, state.Stdout, "(nothing is set explicitly)")
 
@@ -257,8 +257,8 @@ func TestModelsState_CustomRoles(t *testing.T) {
 	require.Len(t, roles.Local, 2)
 	var commands []string
 	require.NoError(t, json.Unmarshal(orig["restore_commands"], &commands))
-	require.Contains(t, commands, "rush roles set cr_g glm4_7_flash --local --tools '[]'")
-	require.Contains(t, commands, "rush roles set cr_go glm4_6 --inherit-tools")
+	require.Contains(t, commands, "rush roles set cr_g glm4_7_flash --local --tools '[]' --think=false")
+	require.Contains(t, commands, "rush roles set cr_go glm4_6 --inherit-tools --think=false")
 
 	// Replay the TEXT RESTORE lines in order (models use + roles set) into a
 	// fresh fixture, then the two states must match structurally.
