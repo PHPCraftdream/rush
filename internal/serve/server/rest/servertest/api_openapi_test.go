@@ -17,6 +17,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/serve/server/rest/api"
 )
 
+// Breaking change: a generated client without the API server base path targets the wrong REST root.
 func TestOpenAPIContractAndDeterminism(t *testing.T) {
 	routes := api.APIRoutes()
 	first, err := json.Marshal(api.BuildOpenAPIDocument(routes))
@@ -34,10 +35,14 @@ func TestOpenAPIContractAndDeterminism(t *testing.T) {
 	if err := json.Unmarshal(first, &document); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"openapi", "info", "paths", "components"} {
+	for _, key := range []string{"openapi", "info", "servers", "paths", "components"} {
 		if _, ok := document[key]; !ok {
 			t.Fatalf("missing %s", key)
 		}
+	}
+	servers := document["servers"].([]any)
+	if len(servers) != 1 || servers[0].(map[string]any)["url"] != api.ApiBasePath {
+		t.Fatalf("servers=%#v", servers)
 	}
 	paths := document["paths"].(map[string]any)
 	uniquePaths := map[string]bool{}
@@ -51,6 +56,19 @@ func TestOpenAPIContractAndDeterminism(t *testing.T) {
 		operation := paths[route.Pattern].(map[string]any)[api.LowercaseASCII(route.Method)].(map[string]any)
 		if operation["operationId"] != route.OperationID || operation["x-rush-scope"] != route.Scope {
 			t.Fatalf("contract mismatch: %+v", route)
+		}
+		if api.BodyMethod(route.Method) && route.RequestBodySchema == "" && !route.NoRequestBody {
+			t.Errorf("%s lacks body schema", route.OperationID)
+		}
+		if route.RequestBodySchema != "" {
+			body := operation["requestBody"].(map[string]any)
+			required, hasRequired := body["required"]
+			if route.RequestBodyRequired && (!hasRequired || required != true) {
+				t.Errorf("%s required body field=%v, present=%t", route.OperationID, required, hasRequired)
+			}
+			if !route.RequestBodyRequired && hasRequired {
+				t.Errorf("%s optional body unexpectedly declares required=%v", route.OperationID, required)
+			}
 		}
 		responses := operation["responses"].(map[string]any)
 		for _, status := range []string{"401", "403", "404", "405", "429", "500"} {

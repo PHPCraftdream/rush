@@ -47,11 +47,11 @@ func newAPIRunsWaitCmd() *cobra.Command {
 func newAPIRunsCancelCmd() *cobra.Command {
 	return &cobra.Command{Use: "cancel RUN", Short: "Cancel a remote run", Long: "Request cancellation of a remote run." + apisessions.APILeafHelp, Example: "rush api runs cancel run123", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		return apisessions.APIWithClient(cmd, func(c *apiclient.Client, ctx context.Context) error {
-			run, err := c.CancelRun(ctx, args[0])
+			result, err := c.CancelRun(ctx, args[0])
 			if err != nil {
 				return apisessions.APIClientError(err)
 			}
-			return apisessions.PrintAPISingle(cmd, run)
+			return apisessions.PrintAPICancellation(cmd, result)
 		})
 	}}
 }

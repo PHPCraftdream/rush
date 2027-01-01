@@ -27,11 +27,26 @@ func NewAPIInjectCmd() *cobra.Command {
 func NewAPICancelRunCmd() *cobra.Command {
 	return &cobra.Command{Use: "cancel RUN", Short: "Cancel a remote run", Long: "Request cancellation of a remote run. This is shorthand for `rush api runs cancel RUN`." + APILeafHelp, Example: "rush api cancel run123", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		return APIWithClient(cmd, func(c *apiclient.Client, ctx context.Context) error {
-			run, err := c.CancelRun(ctx, args[0])
+			result, err := c.CancelRun(ctx, args[0])
 			if err != nil {
 				return APIClientError(err)
 			}
-			return PrintAPISingle(cmd, run)
+			return PrintAPICancellation(cmd, result)
 		})
 	}}
+}
+
+// PrintAPICancellation prints the ended run, or only the state when the server just accepted the request.
+func PrintAPICancellation(cmd *cobra.Command, result apiclient.RunCancellation) error {
+	if result.Run != nil {
+		return PrintAPISingle(cmd, result.Run)
+	}
+	if APIJSON(cmd) {
+		return PrintAPIJSON(cmd, struct {
+			Status int    `json:"status"`
+			State  string `json:"state"`
+		}{result.Status, result.State})
+	}
+	_, err := fmt.Fprintf(cmd.OutOrStdout(), "Cancellation accepted (HTTP %d; state %s)\n", result.Status, result.State)
+	return err
 }

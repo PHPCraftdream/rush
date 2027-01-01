@@ -362,9 +362,7 @@ func apiDecodeSessionTitle(r *http.Request) (string, error) {
 	if len(body) == 0 {
 		return "", nil
 	}
-	var payload struct {
-		Title string `json:"title"`
-	}
+	var payload APISessionTitleRequest
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&payload); err != nil {

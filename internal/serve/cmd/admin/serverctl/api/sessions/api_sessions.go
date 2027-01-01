@@ -18,7 +18,10 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const APIPageCap = 10000
+const (
+	APIPageCap  = 10000
+	APIPageSize = 200
+)
 
 const APILeafHelp = "\n\nExit codes: 0 success, 1 network/TLS/server error, 2 usage/configuration error, 3 authentication or scope refused, 4 not found, 5 timeout, 6 paused, 130 interrupted."
 
@@ -33,7 +36,7 @@ func newAPISessionsListCmd() *cobra.Command {
 	var limit int
 	var all bool
 	cmd := &cobra.Command{Use: "list", Short: "List remote sessions", Long: "List remote sessions. --all follows pagination up to a hard cap of 10000 sessions." + APILeafHelp, Example: "rush api sessions list --limit 50", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
-		if err := validateAPIPageFlags(after, limit, all); err != nil {
+		if err := validateAPIPageFlags(after, limit, all, cmd.Flags().Changed("limit")); err != nil {
 			return APIConfigurationError(err)
 		}
 		return APIWithClient(cmd, func(c *apiclient.Client, ctx context.Context) error {
@@ -52,7 +55,7 @@ func newAPISessionsListCmd() *cobra.Command {
 		})
 	}}
 	cmd.Flags().StringVar(&after, "after", "", "Return items after this cursor")
-	cmd.Flags().IntVar(&limit, "limit", 0, "Maximum items to return (1-10000)")
+	cmd.Flags().IntVar(&limit, "limit", 0, "Maximum items to return (1-200)")
 	cmd.Flags().BoolVar(&all, "all", false, "Fetch all pages, up to 10000 items")
 	return cmd
 }
@@ -113,9 +116,9 @@ func newAPISessionsDeleteCmd() *cobra.Command {
 	}}
 }
 
-func validateAPIPageFlags(after string, limit int, all bool) error {
-	if limit < 0 || limit > APIPageCap {
-		return errors.New("--limit must be between 0 and 10000")
+func validateAPIPageFlags(after string, limit int, all, limitSet bool) error {
+	if limitSet && (limit < 1 || limit > APIPageSize) {
+		return errors.New("--limit must be between 1 and 200")
 	}
 	if all && after != "" {
 		return errors.New("--after cannot be combined with --all")
@@ -145,7 +148,7 @@ func NewAPIMessagesCmd() *cobra.Command {
 	var limit int
 	var all bool
 	cmd := &cobra.Command{Use: "messages SESSION", Short: "List messages in a remote session", Long: "List messages in a remote session. --all follows pages up to the 10000-item cap." + APILeafHelp, Example: "rush api messages abc123 --limit 50", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
-		if err := validateAPIPageFlags(after, limit, all); err != nil {
+		if err := validateAPIPageFlags(after, limit, all, cmd.Flags().Changed("limit")); err != nil {
 			return APIConfigurationError(err)
 		}
 		return APIWithClient(cmd, func(c *apiclient.Client, ctx context.Context) error {
@@ -164,7 +167,7 @@ func NewAPIMessagesCmd() *cobra.Command {
 		})
 	}}
 	cmd.Flags().StringVar(&after, "after", "", "Return items after this cursor")
-	cmd.Flags().IntVar(&limit, "limit", 0, "Maximum items to return (1-10000)")
+	cmd.Flags().IntVar(&limit, "limit", 0, "Maximum items to return (1-200)")
 	cmd.Flags().BoolVar(&all, "all", false, "Fetch all pages, up to 10000 items")
 	return cmd
 }

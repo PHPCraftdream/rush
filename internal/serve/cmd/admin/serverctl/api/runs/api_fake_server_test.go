@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -21,12 +22,16 @@ type fakeAPICall struct {
 // the CLI's run/events/permissions paths can be driven without a provider.
 type fakeRunServer struct {
 	*httptest.Server
-	mu          sync.Mutex
-	calls       []fakeAPICall
-	runStates   []string // consumed per GET /runs/r1; the last one repeats
-	runError    string   // failed-run summary
-	events      []string // raw SSE frames; the stream stays open afterwards
-	permissions bool     // GET /permissions returns one pending request
+	mu             sync.Mutex
+	calls          []fakeAPICall
+	runStates      []string // consumed per GET /runs/r1; the last one repeats
+	runError       string   // failed-run summary
+	events         []string // raw SSE frames; the stream stays open afterwards
+	permissions    bool     // GET /permissions returns one pending request
+	cancelAccepted bool     // POST cancel answers 202 with the state only
+	messageCount   int      // messages m-00000… served in pages of 200
+	finalMessageID string
+	finalText      string
 }
 
 func newFakeRunServer(t *testing.T, states ...string) *fakeRunServer {
@@ -90,12 +95,54 @@ func (f *fakeRunServer) serve(w http.ResponseWriter, r *http.Request) {
 		run := fmt.Sprintf(`{"id":"r1","session_id":"s1","state":%q,"created_at":"2026-01-01T00:00:00Z"`, state)
 		switch state {
 		case "succeeded":
-			run += `,"message_id":"m1"`
+			messageID := f.finalMessageID
+			if messageID == "" {
+				messageID = "m1"
+			}
+			run += fmt.Sprintf(`,"message_id":%q`, messageID)
 		case "failed":
 			run += fmt.Sprintf(`,"error":{"code":"provider_error","summary":%q}`, f.runError)
 		}
 		writeFakeJSON(w, http.StatusOK, run+"}")
 	case r.Method == http.MethodGet && path == "/sessions/s1/messages":
+		if f.messageCount > 0 {
+			start := 0
+			if after := r.URL.Query().Get("after"); after != "" {
+				index, err := strconv.Atoi(strings.TrimPrefix(after, "m-"))
+				if err != nil {
+					writeFakeJSON(w, http.StatusBadRequest, `{}`)
+					return
+				}
+				start = index + 1
+			}
+			if r.URL.Query().Get("limit") != "200" {
+				writeFakeJSON(w, http.StatusBadRequest, `{}`)
+				return
+			}
+			end := start + 200
+			if end > f.messageCount {
+				end = f.messageCount
+			}
+			items := make([]string, 0, end-start)
+			for i := start; i < end; i++ {
+				id := fmt.Sprintf("m-%05d", i)
+				parts := `[]`
+				if id == f.finalMessageID {
+					text := f.finalText
+					if text == "" {
+						text = "final answer"
+					}
+					parts = fmt.Sprintf(`[{"type":"text","text":%q}]`, text)
+				}
+				items = append(items, fmt.Sprintf(`{"id":%q,"session_id":"s1","role":"assistant","parts":%s,"created_at":"2026-01-01T00:00:01Z"}`, id, parts))
+			}
+			next := "null"
+			if end < f.messageCount {
+				next = fmt.Sprintf("%q", fmt.Sprintf("m-%05d", end-1))
+			}
+			writeFakeJSON(w, http.StatusOK, fmt.Sprintf(`{"items":[%s],"next_after":%s}`, strings.Join(items, ","), next))
+			return
+		}
 		writeFakeJSON(w, http.StatusOK, `{"items":[{"id":"m1","session_id":"s1","role":"assistant","parts":[{"type":"text","text":"final "},{"type":"text","text":"answer"}],"created_at":"2026-01-01T00:00:01Z"}],"next_after":null}`)
 	case r.Method == http.MethodGet && path == "/sessions/s1/events":
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -119,6 +166,10 @@ func (f *fakeRunServer) serve(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/problem+json")
 		writeFakeJSON(w, http.StatusNotFound, `{"type":"about:blank","title":"permission not found","status":404}`)
 	case r.Method == http.MethodPost && path == "/runs/r1/cancel":
+		if f.cancelAccepted {
+			writeFakeJSON(w, http.StatusAccepted, `{"state":"running"}`)
+			return
+		}
 		writeFakeJSON(w, http.StatusOK, `{"id":"r1","session_id":"s1","state":"cancelled","created_at":"2026-01-01T00:00:00Z"}`)
 	case r.Method == http.MethodPost && path == "/sessions/s1/inject":
 		writeFakeJSON(w, http.StatusAccepted, `{}`)

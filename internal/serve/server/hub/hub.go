@@ -131,6 +131,13 @@ func (h *Hub) Run(ctx context.Context) {
 			}
 
 		case c := <-h.register:
+			// readPump can close a client while its earlier registration is
+			// still queued. Since unregister is a separate channel, it may be
+			// selected first; never activate a client already known closed.
+			if c.closed.Load() {
+				c.closeSend()
+				continue
+			}
 			// Add to active set first so no broadcasts are lost after this point.
 			h.clients[c] = struct{}{}
 			// Sticky events go FIRST, before the replay. c.send is a bounded
