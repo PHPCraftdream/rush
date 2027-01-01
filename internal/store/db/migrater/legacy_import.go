@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"embed"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filelock"
@@ -84,6 +86,9 @@ func ImportLegacyStore(ctx context.Context, dataDir string, opts LegacyImportOpt
 	} else if err != nil {
 		return LegacyImportResult{}, fmt.Errorf("legacy import source: %w", err)
 	}
+	if err := refuseImportDestinationSidecars(dest); err != nil {
+		return LegacyImportResult{}, err
+	}
 	if opts.Schema == nil {
 		return LegacyImportResult{}, errors.New("legacy import: schema source is required")
 	}
@@ -109,6 +114,10 @@ func ImportLegacyStore(ctx context.Context, dataDir string, opts LegacyImportOpt
 	}
 	old.SetMaxOpenConns(1)
 	defer old.Close()
+	updatedAtDigests, err := snapshotUpdatedAtDigests(ctx, old)
+	if err != nil {
+		return LegacyImportResult{}, fmt.Errorf("legacy import capture updated_at digests: %w", err)
+	}
 	if err := migrateLegacySnapshot(ctx, old); err != nil {
 		return LegacyImportResult{}, err
 	}
@@ -141,7 +150,7 @@ func ImportLegacyStore(ctx context.Context, dataDir string, opts LegacyImportOpt
 		_ = fresh.Close()
 		return LegacyImportResult{}, err
 	}
-	if err := verifyImportedDatabase(ctx, old, fresh); err != nil {
+	if err := verifyImportedDatabase(ctx, old, fresh, updatedAtDigests); err != nil {
 		_ = fresh.Close()
 		return LegacyImportResult{}, err
 	}
@@ -274,6 +283,22 @@ func verifyLegacyFilesUnchanged(legacy string, want []sourceFileState) error {
 	return nil
 }
 
+func refuseImportDestinationSidecars(dest string) error {
+	var present []string
+	for _, suffix := range []string{"-wal", "-shm"} {
+		name := filepath.Base(dest) + suffix
+		if _, err := os.Lstat(filepath.Join(filepath.Dir(dest), name)); err == nil {
+			present = append(present, name)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("legacy import destination sidecar %s: %w", name, err)
+		}
+	}
+	if len(present) > 0 {
+		return fmt.Errorf("legacy import refused: destination sidecars present: %s", strings.Join(present, ", "))
+	}
+	return nil
+}
+
 func removeImportArtifacts(path string) {
 	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
 		_ = os.Remove(path + suffix)
@@ -338,13 +363,25 @@ func migrateLegacySnapshot(ctx context.Context, snapshot *sql.DB) error {
 	if unknown := subtractVersions(applied, embedded); len(unknown) > 0 {
 		return fmt.Errorf("%w: %s", ErrLegacyImportFutureVersion, formatVersions(unknown))
 	}
+	if err := disableLegacyTimestampTriggers(ctx, snapshot); err != nil {
+		return fmt.Errorf("legacy import disable snapshot timestamp triggers: %w", err)
+	}
 	if err := ApplyLocked(ctx, snapshot, "", fsys, MigrateOptions{MayMigrate: true}); err != nil {
 		return fmt.Errorf("legacy import snapshot migration: %w", err)
 	}
 	return nil
 }
 
-// sweepImportDebris removes artifacts of a previous crashed import. Every
+func disableLegacyTimestampTriggers(ctx context.Context, snapshot *sql.DB) error {
+	for _, name := range []string{"update_sessions_updated_at", "update_files_updated_at", "update_messages_updated_at"} {
+		if _, err := snapshot.ExecContext(ctx, `DROP TRIGGER IF EXISTS `+quoteIdentifier(name)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// sweepImportDebris removes only exact names produced by Go's temp-file APIs.
 // importer holds the store-v1 migrate lock while running, so nothing live
 // owns the names; removal is best-effort because a crashed process's file
 // handles can outlive it briefly on Windows.
@@ -355,17 +392,111 @@ func sweepImportDebris(dataDir string) {
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if !strings.HasPrefix(name, ".rush-import-snapshot-") &&
-			!strings.HasPrefix(name, ".rush-host-probe-") &&
-			!strings.HasPrefix(name, ".rush-import-building-") {
+		path := filepath.Join(dataDir, name)
+		if entry.IsDir() && generatedTempName(name, ".rush-import-snapshot-", "") {
+			_ = os.RemoveAll(path)
 			continue
 		}
-		if entry.IsDir() {
-			_ = os.RemoveAll(filepath.Join(dataDir, name))
+		if entry.Type().IsRegular() && generatedTempName(name, ".rush-import-building-", ".db") {
+			_ = os.Remove(path)
 			continue
 		}
-		_ = os.Remove(filepath.Join(dataDir, name))
+		for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+			if entry.Type().IsRegular() && strings.HasSuffix(name, suffix) && generatedTempName(strings.TrimSuffix(name, suffix), ".rush-import-building-", ".db") {
+				_ = os.Remove(path)
+				break
+			}
+		}
 	}
+}
+
+func snapshotUpdatedAtDigests(ctx context.Context, snapshot *sql.DB) (map[string][32]byte, error) {
+	digests := make(map[string][32]byte)
+	for _, policy := range LegacyImportPolicy {
+		if !policy.Carry {
+			continue
+		}
+		cols, exists, err := tableColumnInfo(ctx, snapshot, policy.Name)
+		if err != nil {
+			return nil, err
+		}
+		if !exists || !hasColumn(cols, "id") || !hasColumn(cols, "updated_at") {
+			continue
+		}
+		digest, err := digestUpdatedAtRows(ctx, snapshot, policy.Name)
+		if err != nil {
+			return nil, err
+		}
+		digests[policy.Name] = digest
+	}
+	return digests, nil
+}
+
+func hasColumn(cols []columnInfo, name string) bool {
+	for _, col := range cols {
+		if col.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func digestUpdatedAtRows(ctx context.Context, conn *sql.DB, table string) ([32]byte, error) {
+	rows, err := conn.QueryContext(ctx, `SELECT id, updated_at FROM `+quoteIdentifier(table)+` ORDER BY id`)
+	if err != nil {
+		return [32]byte{}, fmt.Errorf("legacy import digest %s updated_at: %w", table, err)
+	}
+	defer rows.Close()
+	digest := sha256.New()
+	for rows.Next() {
+		var id string
+		var updatedAt int64
+		if err := rows.Scan(&id, &updatedAt); err != nil {
+			return [32]byte{}, fmt.Errorf("legacy import digest %s updated_at row: %w", table, err)
+		}
+		idBytes := []byte(id)
+		var length [8]byte
+		binary.BigEndian.PutUint64(length[:], uint64(len(idBytes)))
+		_, _ = digest.Write(length[:])
+		_, _ = digest.Write(idBytes)
+		var timestamp [8]byte
+		binary.BigEndian.PutUint64(timestamp[:], uint64(updatedAt))
+		binary.BigEndian.PutUint64(length[:], uint64(len(timestamp)))
+		_, _ = digest.Write(length[:])
+		_, _ = digest.Write(timestamp[:])
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return [32]byte{}, fmt.Errorf("legacy import digest %s updated_at rows: %w", table, err)
+	}
+	var sum [32]byte
+	copy(sum[:], digest.Sum(nil))
+	return sum, nil
+}
+
+func verifyUpdatedAtDigests(ctx context.Context, fresh *sql.DB, before map[string][32]byte) error {
+	for _, policy := range LegacyImportPolicy {
+		want, exists := before[policy.Name]
+		if !policy.Carry || !exists {
+			continue
+		}
+		got, err := digestUpdatedAtRows(ctx, fresh, policy.Name)
+		if err != nil {
+			return err
+		}
+		if got != want {
+			return fmt.Errorf("legacy import verify %s updated_at digest differs from pre-migration snapshot", policy.Name)
+		}
+	}
+	return nil
+}
+
+func generatedTempName(name, prefix, suffix string) bool {
+	if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, suffix) {
+		return false
+	}
+	number := strings.TrimSuffix(strings.TrimPrefix(name, prefix), suffix)
+	parsed, err := strconv.ParseUint(number, 10, 32)
+	return err == nil && strconv.FormatUint(parsed, 10) == number
 }
 
 type legacyQueryer interface {

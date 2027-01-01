@@ -35,7 +35,7 @@ func copyLegacyRows(ctx context.Context, old, fresh *sql.DB) error {
 			return err
 		}
 		if !sourceExists {
-			continue
+			return fmt.Errorf("legacy import: missing required carried table %q", policy.Name)
 		}
 		target, targetExists, err := tableColumnInfo(ctx, fresh, policy.Name)
 		if err != nil {
@@ -372,7 +372,10 @@ func recreateTriggers(ctx context.Context, tx *sql.Tx, triggers []triggerDefinit
 	return nil
 }
 
-func verifyImportedDatabase(ctx context.Context, old, fresh *sql.DB) error {
+func verifyImportedDatabase(ctx context.Context, old, fresh *sql.DB, updatedAtDigests map[string][32]byte) error {
+	if err := verifyUpdatedAtDigests(ctx, fresh, updatedAtDigests); err != nil {
+		return err
+	}
 	for _, p := range LegacyImportPolicy {
 		if !p.Carry {
 			continue
