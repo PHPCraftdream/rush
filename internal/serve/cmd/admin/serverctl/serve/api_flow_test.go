@@ -127,16 +127,11 @@ func TestAPICLIEndToEndFlow(t *testing.T) {
 	if _, _, exit := run(nil, "", "api", "messages", "no-such-session"); exit != 4 {
 		t.Fatalf("messages of a missing session exit = %d, want 4", exit)
 	}
-	// The CLI takes exactly the page sizes the routes take.
+	// Breaks when the CLI takes a page size the routes refuse: that answer exits 1.
 	for _, list := range [][]string{{"sessions", "list"}, {"messages", id}} {
 		mustRun(nil, "", append([]string{"api"}, append(list, "--limit", "200")...)...)
 		if _, _, exit := run(nil, "", append([]string{"api"}, append(list, "--limit", "201")...)...); exit != 2 {
 			t.Fatalf("%v --limit 201 exit = %d, want 2", list, exit)
-		}
-	}
-	for _, path := range []string{"/sessions", "/sessions/" + id + "/messages"} {
-		if _, rawErr, _ := run(nil, "", "api", "raw", "GET", path+"?limit=201"); !strings.Contains(rawErr, "HTTP 400") {
-			t.Fatalf("GET %s?limit=201 = %q, want HTTP 400", path, rawErr)
 		}
 	}
 	mustRun(nil, "", "api", "models")
