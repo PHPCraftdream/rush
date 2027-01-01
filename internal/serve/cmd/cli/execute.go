@@ -386,6 +386,9 @@ stuck holders, and waiters. Read-only: it never modifies a lock.`,
 						fmt.Fprintf(cmd.OutOrStdout(), "  STUCK: holder is left running. Inspect/resolve manually; use --on-stuck=release or --on-stuck=stop on the run command.\n%s\n", h.Snapshot)
 					}
 				}
+				if entry.HolderBroken {
+					fmt.Fprintln(cmd.OutOrStdout(), "  BROKEN: holder record is unreadable; inspect/resolve manually.")
+				}
 				for _, h := range entry.Quarantined {
 					fmt.Fprintf(cmd.OutOrStdout(), "  QUARANTINED stuck pid=%d checkout=%s command=%s\n%s\n", h.PID, h.Checkout, h.Command, h.Snapshot)
 				}

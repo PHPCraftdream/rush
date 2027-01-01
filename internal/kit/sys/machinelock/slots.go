@@ -319,8 +319,8 @@ func liveSlotWaiters(gate string) ([]slotWaiterEntry, error) {
 	var live []slotWaiterEntry
 	for _, name := range names {
 		path := filepath.Join(dir, name)
-		var w Waiter
-		if readJSON(path, &w) == nil && w.PID > 0 && !recordAlive(w.PID, w.StartKey) {
+		w, stale := readWaiterRecord(path)
+		if stale {
 			_ = removeRetry(path)
 			continue
 		}
@@ -426,7 +426,7 @@ func createSlotWaiter(ctx context.Context, gate, waitersDir string, waiter Waite
 	waiter.Since = time.Unix(0, seq)
 	name := fmt.Sprintf("%020d-%010d-%d.json", seq, waiter.PID, slotTokenCounter.Add(1))
 	path := filepath.Join(waitersDir, name)
-	if err := writeJSONExclusive(path, waiter); err != nil {
+	if err := writeWaiterExclusive(path, waiter); err != nil {
 		return "", err
 	}
 	return path, nil

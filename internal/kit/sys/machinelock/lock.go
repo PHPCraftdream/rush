@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -81,10 +82,11 @@ type Waiter struct {
 
 // Entry is a lock and its current holder and waiters.
 type Entry struct {
-	Name        string   `json:"name"`
-	Holder      *Record  `json:"holder,omitempty"`
-	Quarantined []Record `json:"quarantined,omitempty"`
-	Waiters     []Waiter `json:"waiters,omitempty"`
+	Name         string   `json:"name"`
+	Holder       *Record  `json:"holder,omitempty"`
+	HolderBroken bool     `json:"holder_broken,omitempty"`
+	Quarantined  []Record `json:"quarantined,omitempty"`
+	Waiters      []Waiter `json:"waiters,omitempty"`
 }
 
 // Options configures command supervision while a lock is held.
@@ -115,7 +117,7 @@ func Acquire(ctx context.Context, name string, record Record, wait time.Duration
 	startKey, _ := processStartKey(os.Getpid())
 	waiter := Waiter{PID: os.Getpid(), Since: now, Command: record.Command, StartKey: startKey}
 	wpath := filepath.Join(waitDir, fmt.Sprintf("%020d-%010d-%d.json", now.UnixNano(), os.Getpid(), time.Now().UnixNano()))
-	if err := writeJSONExclusive(wpath, waiter); err != nil {
+	if err := writeWaiterExclusive(wpath, waiter); err != nil {
 		return nil, err
 	}
 	// Retried like the holder record: another waiter's poll reading this file
@@ -177,8 +179,18 @@ func takeHolder(path string, record Record) (bool, error) {
 		return false, err
 	}
 	var held Record
-	if readJSON(path, &held) == nil && !recordAliveFrom(held) {
-		_ = os.Remove(path)
+	data, readErr := os.ReadFile(path)
+	if readErr == nil {
+		decodeErr := json.Unmarshal(data, &held)
+		if decodeErr == nil && (held.PID > 0 || held.OwnerPID > 0) {
+			if !recordAliveFrom(held) {
+				_ = removeRetry(path)
+			}
+		} else if !brokenRecordAlive(data) && isStaleByAge(path, time.Now(), slotStaleGrace) {
+			// Every writer holds the guard we hold, so this record is a crash's
+			// leftover; the age gives its command time to be seen and ended.
+			_ = removeRetry(path)
+		}
 	}
 	return false, nil
 }
@@ -233,11 +245,20 @@ func (h *Handle) Release() error {
 // waiter checking the holder record) makes the delete fail with a sharing
 // violation, which would leave the lock held by a live process; retry briefly.
 func removeRetry(path string) error {
+	err := retryShared(func() error { return os.Remove(path) })
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// retryShared repeats a remove or rename that a concurrent reader blocks.
+func retryShared(op func() error) error {
 	deadline := time.Now().Add(removeRetryWindow)
 	for {
-		err := os.Remove(path)
+		err := op()
 		if err == nil || errors.Is(err, os.ErrNotExist) {
-			return nil
+			return err
 		}
 		if runtime.GOOS != "windows" || !time.Now().Before(deadline) {
 			return err
@@ -264,8 +285,14 @@ func List() ([]Entry, error) {
 		var e Entry
 		e.Name = d.Name()
 		holderPath := filepath.Join(root, d.Name(), "holder.json")
-		if readJSON(holderPath, &e.Holder) != nil || (e.Holder != nil && !recordAliveFrom(*e.Holder)) {
-			e.Holder = nil
+		var h Record
+		holderErr := readJSON(holderPath, &h)
+		if errors.Is(holderErr, os.ErrNotExist) {
+			// No published holder.
+		} else if holderErr != nil || (h.PID <= 0 && h.OwnerPID <= 0) {
+			e.HolderBroken = true
+		} else if recordAliveFrom(h) {
+			e.Holder = &h
 		}
 		files, _ := os.ReadDir(filepath.Join(root, d.Name(), "quarantine"))
 		for _, f := range files {
@@ -282,7 +309,7 @@ func List() ([]Entry, error) {
 			}
 		}
 		sort.Slice(e.Waiters, func(i, j int) bool { return e.Waiters[i].Since.Before(e.Waiters[j].Since) })
-		if e.Holder != nil || len(e.Waiters) > 0 || len(e.Quarantined) > 0 {
+		if e.Holder != nil || e.HolderBroken || len(e.Waiters) > 0 || len(e.Quarantined) > 0 {
 			entries = append(entries, e)
 		}
 	}
@@ -348,6 +375,14 @@ func RunWithOptions(ctx context.Context, name string, record Record, options Opt
 	idle := newProgressIdleTracker(started, initialProgress, sampleAvailable, options.Idle)
 	warned := time.Time{}
 	diagnosed := false
+	stoppedExit := func(err error) (int, error) {
+		if options.OnStuck == StuckStop {
+			if waitErr := awaitGroup(ctx, h, cmd.Process.Pid); waitErr != nil {
+				return 1, waitErr
+			}
+		}
+		return commandExit(err)
+	}
 	var timeoutAt time.Time
 	if options.Timeout > 0 {
 		timeoutAt = started.Add(options.Timeout)
@@ -355,6 +390,9 @@ func RunWithOptions(ctx context.Context, name string, record Record, options Opt
 	for {
 		select {
 		case err := <-result:
+			if diagnosed {
+				return stoppedExit(err)
+			}
 			return commandExit(err)
 		default:
 		}
@@ -377,7 +415,7 @@ func RunWithOptions(ctx context.Context, name string, record Record, options Opt
 					terminateProcess(cmd, options.Grace, options.ForceSafe, stderr)
 					select {
 					case err := <-result:
-						return commandExit(err)
+						return stoppedExit(err)
 					case <-time.After(options.Grace + time.Second):
 					}
 				}
@@ -400,7 +438,7 @@ func RunWithOptions(ctx context.Context, name string, record Record, options Opt
 			}
 			select {
 			case err := <-result:
-				return commandExit(err)
+				return stoppedExit(err)
 			case <-ctx.Done():
 				return 1, ctx.Err()
 			case <-time.After(pollInterval):
@@ -478,11 +516,24 @@ func updateRecord(h *Handle, fn func(*Record)) error {
 		return nil
 	}
 	fn(&r)
-	b, err := json.Marshal(r)
-	if err != nil {
-		return err
+	return writeHolderAtomic(h.path, r)
+}
+
+var recordPID = regexp.MustCompile(`"(?:owner_)?pid":(\d+)`)
+
+// brokenRecordAlive reports whether a process named by a cut record still runs.
+func brokenRecordAlive(data []byte) bool {
+	for _, m := range recordPID.FindAllSubmatch(data, -1) {
+		if pid, err := strconv.Atoi(string(m[1])); err == nil && pid > 0 && recordAlive(pid, "") {
+			return true
+		}
 	}
-	return os.WriteFile(h.path, b, 0o600)
+	return false
+}
+
+func isStaleByAge(path string, now time.Time, grace time.Duration) bool {
+	st, err := os.Stat(path)
+	return err == nil && now.Sub(st.ModTime()) > grace
 }
 
 func lockDir(name string) string {
@@ -502,6 +553,31 @@ func lockRoot() string {
 	return root
 }
 
+// readWaiterRecord also reports whether the record is a leftover. A broken one is
+// when the process in its name is dead, or when nobody can still be writing it.
+func readWaiterRecord(path string) (Waiter, bool) {
+	var waiter Waiter
+	data, err := os.ReadFile(path)
+	name := filepath.Base(path)
+	if err != nil {
+		return waiter, waiterPIDFromNameDead(name)
+	}
+	decodeErr := json.Unmarshal(data, &waiter)
+	if decodeErr == nil && waiter.PID > 0 {
+		return waiter, !recordAlive(waiter.PID, waiter.StartKey)
+	}
+	return waiter, waiterPIDFromNameDead(name) || isStaleByAge(path, time.Now(), slotStaleGrace)
+}
+
+func waiterPIDFromNameDead(name string) bool {
+	parts := strings.SplitN(strings.TrimSuffix(name, filepath.Ext(name)), "-", 3)
+	if len(parts) < 2 {
+		return false
+	}
+	pid, err := strconv.Atoi(parts[1])
+	return err == nil && pid > 0 && !recordAlive(pid, "")
+}
+
 func firstWaiter(dir string) (string, error) {
 	files, err := os.ReadDir(dir)
 	if err != nil {
@@ -512,18 +588,82 @@ func firstWaiter(dir string) (string, error) {
 			continue
 		}
 		path := filepath.Join(dir, f.Name())
-		// A waiter whose process died (killed lane, crash, hard timeout) never
-		// acquires and never removes its record; at the head of the FIFO it
-		// would block every later waiter forever. An unreadable or half-written
-		// record is treated as alive.
-		var w Waiter
-		if readJSON(path, &w) == nil && w.PID > 0 && !recordAlive(w.PID, w.StartKey) {
-			_ = os.Remove(path)
+		_, stale := readWaiterRecord(path)
+		if stale {
+			_ = removeRetry(path)
 			continue
 		}
 		return path, nil
 	}
 	return "", nil
+}
+
+var linkFile = os.Link // test seam
+
+// waiterPublishBeforeLink is a test seam between staging and publication.
+var waiterPublishBeforeLink func(tempPath, finalPath string) error
+
+// writeWaiterExclusive publishes a complete record with a hard link: atomic, and
+// it never replaces a name. Without hard links it writes in place; firstWaiter
+// clears what a crash leaves then.
+func writeWaiterExclusive(path string, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	queueDir := filepath.Dir(path)
+	f, err := os.CreateTemp(filepath.Dir(queueDir), ".rush-waiter-*.tmp")
+	if err != nil {
+		return err
+	}
+	tempPath := f.Name()
+	defer func() { _ = os.Remove(tempPath) }()
+	if _, err := f.Write(b); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if waiterPublishBeforeLink != nil {
+		if err := waiterPublishBeforeLink(tempPath, path); err != nil {
+			return err
+		}
+	}
+	if err := linkFile(tempPath, path); err == nil || errors.Is(err, os.ErrExist) {
+		return err
+	}
+	return writeJSONExclusive(path, v)
+}
+
+// holderReplaceBeforeCommit is a test seam for interruption after a complete
+// replacement image is staged but before it replaces the published record.
+var holderReplaceBeforeCommit func(tempPath string) error
+
+func writeHolderAtomic(path string, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".rush-holder-*.tmp")
+	if err != nil {
+		return err
+	}
+	tempPath := f.Name()
+	defer func() { _ = os.Remove(tempPath) }()
+	if _, err := f.Write(b); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if holderReplaceBeforeCommit != nil {
+		if err := holderReplaceBeforeCommit(tempPath); err != nil {
+			return err
+		}
+	}
+	return retryShared(func() error { return os.Rename(tempPath, path) })
 }
 
 func writeJSONExclusive(path string, v any) error {
@@ -627,6 +767,24 @@ func terminateProcess(cmd *exec.Cmd, grace time.Duration, forceSafe bool, stderr
 		forceStop(cmd)
 	} else {
 		fmt.Fprintln(stderr, "Force-kill skipped: command class is not declared --force-safe.")
+	}
+}
+
+// awaitGroup holds the lock while a process of the stopped command's group
+// lives: its leader may obey the stop before its children do. Canceled, it
+// leaves the record on such a process, so the lock outlives this one.
+func awaitGroup(ctx context.Context, h *Handle, leader int) error {
+	for {
+		member := groupMember(leader)
+		if member == 0 {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			_ = updateRecord(h, func(r *Record) { recordChildPID(r, member) })
+			return ctx.Err()
+		case <-time.After(pollInterval):
+		}
 	}
 }
 

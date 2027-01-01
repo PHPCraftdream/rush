@@ -6,12 +6,88 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filelock"
 )
+
+// Breaks if waiter publication exposes a partial final file before its complete JSON is ready.
+func TestSlotWaiterPublicationIsAtomic(t *testing.T) {
+	gate := t.TempDir()
+	waitersDir := slotWaitersDir(gate)
+	if err := os.MkdirAll(waitersDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	injected := errors.New("simulated interruption before publication")
+	previous := waiterPublishBeforeLink
+	waiterPublishBeforeLink = func(tempPath, finalPath string) error {
+		if _, err := os.Stat(finalPath); !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("final waiter visible before commit: %v", err)
+		}
+		data, err := os.ReadFile(tempPath)
+		if err != nil || !strings.Contains(string(data), `"pid"`) {
+			return fmt.Errorf("staged waiter is incomplete: %q, %v", data, err)
+		}
+		return injected
+	}
+	defer func() { waiterPublishBeforeLink = previous }()
+	_, err := createSlotWaiter(context.Background(), gate, waitersDir, Waiter{PID: os.Getpid(), Command: "publication"}, time.Now)
+	if !errors.Is(err, injected) {
+		t.Fatalf("create waiter err = %v, want injected interruption", err)
+	}
+	entries, err := os.ReadDir(waitersDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("published queue entries = %v, want none after interruption", entries)
+	}
+}
+
+// Breaks if malformed recovery drops a fresh legacy writer or retains an aged record.
+func TestSlotMalformedWaiterRecoveryPreservesFreshLegacyWriter(t *testing.T) {
+	gate := t.TempDir()
+	waitersDir := slotWaitersDir(gate)
+	if err := os.MkdirAll(waitersDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(waitersDir, fmt.Sprintf("%020d-%010d-%d.json", 1, os.Getpid(), 1))
+	if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if first, err := firstWaiter(waitersDir); err != nil || first != path {
+		t.Fatalf("fresh legacy waiter first=%q err=%v, want preserved %q", first, err, path)
+	}
+	old := time.Now().Add(-slotStaleGrace - time.Second)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if first, err := firstWaiter(waitersDir); err != nil || first != "" {
+		t.Fatalf("aged malformed waiter first=%q err=%v, want cleared", first, err)
+	}
+}
+
+// Breaks if waiter publication replaces an existing final filename on collision.
+func TestSlotWaiterPublicationDoesNotReplaceCollision(t *testing.T) {
+	waitersDir := filepath.Join(t.TempDir(), "waiters")
+	if err := os.MkdirAll(waitersDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(waitersDir, "committed.json")
+	if err := os.WriteFile(path, []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeWaiterExclusive(path, Waiter{PID: os.Getpid(), Command: "replacement"}); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("write collision err = %v, want os.ErrExist", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || string(data) != "original" {
+		t.Fatalf("existing waiter = %q, %v; want unchanged original", data, err)
+	}
+}
 
 // Breaking line: early `limit <= 0` must return without gate writes.
 func TestAcquireRequestSlotUnlimitedDoesNotResolveOrCreateDirectory(t *testing.T) {

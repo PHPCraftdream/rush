@@ -322,3 +322,6 @@ func cancelStop(cmd *exec.Cmd, _ time.Duration) { forceStop(cmd) }
 func forceStopPID(pid int) {
 	_ = platform.Command(context.Background(), "taskkill", "/F", "/T", "/PID", fmt.Sprint(pid)).Run()
 }
+
+// groupMember is always 0: the job object ends the whole tree with this process.
+func groupMember(int) int { return 0 }
