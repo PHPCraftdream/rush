@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 // cliFailureEvidence is separate from arbitrary JSON and noisy stderr diagnostics.
@@ -48,59 +49,119 @@ func isTurnEnd(name string, line []byte) bool {
 	})
 }
 
-// cliFailureText accepts only explicit failure channels, never content events.
-func cliFailureText(name string, line []byte) (string, bool) {
-	var ev struct {
-		Type     string          `json:"type"`
-		IsError  bool            `json:"is_error"`
-		Result   string          `json:"result"`
-		Message  string          `json:"message"`
-		Error    json.RawMessage `json:"error"`
-		Status   string          `json:"status"`
-		Severity string          `json:"severity"`
-		Subtype  string          `json:"subtype"`
+// eventFields returns the complete top-level fields of a JSON object. For a cut
+// line it also names the field the cut is in and returns what is left of it.
+func eventFields(line []byte) (fields map[string]json.RawMessage, cutKey string, cutValue []byte, cut bool) {
+	fields = map[string]json.RawMessage{}
+	dec := json.NewDecoder(bytes.NewReader(line))
+	if start, err := dec.Token(); err != nil || start != json.Delim('{') {
+		return fields, "", nil, true
 	}
-	if json.Unmarshal(line, &ev) != nil {
+	for dec.More() {
+		token, err := dec.Token()
+		key, ok := token.(string)
+		if err != nil || !ok {
+			return fields, "", nil, true
+		}
+		at := dec.InputOffset()
+		var value json.RawMessage
+		if dec.Decode(&value) != nil {
+			return fields, key, bytes.TrimLeft(line[at:], ": \t"), true
+		}
+		fields[key] = value
+	}
+	_, err := dec.Token()
+	return fields, "", nil, err != nil
+}
+
+// cliFailureText accepts only explicit failure channels, never content events.
+// A cut final event is a failure unless its complete part says success.
+func cliFailureText(name string, line []byte) (string, bool) {
+	fields, cutKey, cutValue, cut := eventFields(line)
+	if cut && !isTurnEnd(name, line) {
 		return "", false
 	}
-	errorText := func() string {
+	str := func(key string) string {
 		var text string
-		if json.Unmarshal(ev.Error, &text) == nil {
+		_ = json.Unmarshal(fields[key], &text)
+		return text
+	}
+	errorText := func() string {
+		if text := str("error"); text != "" {
 			return text
 		}
 		var obj struct {
 			Message string `json:"message"`
 		}
-		if json.Unmarshal(ev.Error, &obj) == nil {
-			return obj.Message
-		}
-		return ""
+		_ = json.Unmarshal(fields["error"], &obj)
+		return obj.Message
 	}
-	switch name {
+	status := str("status")
+	known := func(text string) (string, bool) {
+		if text == "" && cut {
+			text = cutFailureText(cutKey, cutValue)
+		}
+		if text == "" && status != "" {
+			text = "result status " + status
+		}
+		return text, true
+	}
+	switch kind := str("type"); name {
 	case "codex":
-		switch ev.Type {
+		switch kind {
 		case "error":
-			return ev.Message, true
+			return str("message"), true
 		case "turn.failed":
-			return errorText(), true
+			return known(errorText())
 		}
 	case "gemini":
-		switch {
-		case ev.Type == "error" && ev.Severity == "error":
-			return ev.Message, true
-		case ev.Type == "result" && ev.Status == "error":
-			return errorText(), true
+		if kind == "error" && str("severity") == "error" {
+			return str("message"), true
+		}
+		if kind == "result" && status != "success" && (status != "" || cut) {
+			return known(errorText())
 		}
 	case "claude", "qwen":
-		// The spend cap of --max-budget-usd ends the run with its own subtype.
-		if ev.Type == "result" && ev.Subtype == "error_max_budget_usd" {
-			return ev.Subtype + ": the max-cost cap passed to the CLI is spent", true
+		if kind != "result" {
+			return "", false
 		}
-		if ev.Type == "result" && ev.IsError {
-			return strings.TrimSpace(strings.Join([]string{ev.Result, errorText(), ev.Message}, "\n")), true
+		// The spend cap of --max-budget-usd ends the run with its own subtype.
+		if subtype := str("subtype"); subtype == "error_max_budget_usd" {
+			return subtype + ": the max-cost cap passed to the CLI is spent", true
+		}
+		isError := string(fields["is_error"])
+		if isError == "true" || status != "" && status != "success" || cut && isError != "false" {
+			return known(strings.TrimSpace(strings.Join([]string{str("result"), errorText(), str("message")}, "\n")))
 		}
 	}
 	return "", false
+}
+
+// cutFailureText saves the readable start of the field a cut event ends in.
+func cutFailureText(key string, value []byte) string {
+	const unknown = "the final event of the CLI is cut"
+	if !slices.Contains([]string{"error", "message", "result"}, key) || len(value) == 0 {
+		return unknown
+	}
+	if value[0] == '{' {
+		fields, innerKey, innerValue, _ := eventFields(value)
+		var text string
+		if json.Unmarshal(fields["message"], &text) == nil && text != "" {
+			return text
+		}
+		if innerKey != "message" {
+			return unknown
+		}
+		value = innerValue
+	}
+	// The cut may split an escape; a surrogate pair takes 12 bytes.
+	for drop := 0; drop <= 12 && drop < len(value); drop++ {
+		var text string
+		if json.Unmarshal(append(slices.Clone(value[:len(value)-drop]), '"'), &text) == nil && strings.TrimSpace(text) != "" {
+			return strings.TrimSpace(text)
+		}
+	}
+	return unknown
 }
 
 // failed: codex and gemini also emit "error" for troubles they recover from, so
@@ -108,22 +169,16 @@ func cliFailureText(name string, line []byte) (string, bool) {
 func (e *cliFailureEvidence) failed() bool { return e.seen || e.unresolved }
 
 func (e *cliFailureEvidence) add(name string, line []byte) {
-	var ev struct {
-		Type   string `json:"type"`
-		Status string `json:"status"`
-	}
-	_ = json.Unmarshal(line, &ev)
-	completed := name == "codex" && ev.Type == "turn.completed" ||
-		name == "gemini" && ev.Type == "result" && ev.Status != "error"
-	if completed && !e.seen {
-		*e = cliFailureEvidence{}
+	text, failed := cliFailureText(name, line)
+	recovers := name == "codex" || name == "gemini"
+	ended := isTurnEnd(name, line)
+	if !failed {
+		if recovers && ended && !e.seen {
+			*e = cliFailureEvidence{}
+		}
 		return
 	}
-	text, ok := cliFailureText(name, line)
-	if !ok {
-		return
-	}
-	if (name == "codex" || name == "gemini") && ev.Type == "error" {
+	if recovers && !ended {
 		e.unresolved = true
 	} else {
 		e.seen = true
@@ -137,20 +192,44 @@ func (e *cliFailureEvidence) add(name string, line []byte) {
 	e.hard = e.hard || hard
 }
 
+func lowerASCII(text string) string {
+	lower := []byte(text)
+	for i, b := range lower {
+		if b >= 'A' && b <= 'Z' {
+			lower[i] += 'a' - 'A'
+		}
+	}
+	return string(lower)
+}
+
 // boundedFailureText reserves keyword/reset contexts before clipping noisy text.
 func boundedFailureText(text string) string {
 	if len(text) <= maxExitDiagnostics {
 		return text
 	}
-	lower := strings.ToLower(text)
-	out := text[:1024]
+	lower := lowerASCII(text)
+	prefixEnd := 1024
+	for prefixEnd > 0 && !utf8.RuneStart(text[prefixEnd]) {
+		prefixEnd--
+	}
+	out := text[:prefixEnd]
 	for _, word := range []string{"usage limit", "hit your limit", "hit your usage limit", "limit reached", "limit will reset", "reset at", "resets ", "try again at", "quota", "usage_limit_reached", "per minute", "overloaded", "requests"} {
 		if i := strings.Index(lower, word); i >= 0 {
 			start, end := max(0, i-64), min(len(text), i+320)
+			for start > 0 && !utf8.RuneStart(text[start]) {
+				start--
+			}
+			for end < len(text) && !utf8.RuneStart(text[end]) {
+				end++
+			}
 			out += "\n...\n" + text[start:end]
 		}
 	}
-	out += "\n...\n" + text[len(text)-1024:]
+	suffixStart := len(text) - 1024
+	for suffixStart < len(text) && !utf8.RuneStart(text[suffixStart]) {
+		suffixStart++
+	}
+	out += "\n...\n" + text[suffixStart:]
 	return out
 }
 

@@ -342,10 +342,7 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 		// stdout and does not buffer output internally. go-pty supports both
 		// Unix PTY and Windows ConPTY transparently.
 		//
-		// On Windows, ClosePseudoConsole (called by p.Close) is what signals
-		// EOF on the output pipe — the process exiting alone does not do it.
-		// We therefore run Wait in a goroutine and close the PTY afterwards,
-		// which guarantees the scanner always sees EOF on both platforms.
+		// Run in a goroutine; p.Close is deferred so buffered output can drain.
 		p, ptyErr := gopty.New()
 		if ptyErr == nil {
 			// Resize to a very wide terminal to prevent the PTY from hard-wrapping
@@ -424,29 +421,12 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 						"promptLen", len(prompt),
 					)
 				}
-				// go-pty's unixPty.Start() (cmd_unix.go) gives the child the slave
-				// end while our process keeps its own open handle to it. Unless we
-				// close OUR copy, the master read NEVER sees EOF, even after the
-				// child and any grandchildren exit: the kernel keeps the master
-				// alive while any slave fd is open. Without this close the scanner
-				// blocks forever on every normal exit (a CI hang: TestStreamExitError
-				// timed out after 10m in Read()). A grandchild that legitimately
-				// holds the tty still delays EOF, as with stderr in the pipe branch.
-				// Windows ConPTY has no separate slave fd (the UnixPty assertion
-				// fails there): the eager-close goroutine below covers it.
+				// Close the slave copy so the master can observe EOF after child exit.
 				if up, ok := p.(gopty.UnixPty); ok {
 					_ = up.Slave().Close()
 				}
 
-				// ptycmd.Wait() runs eagerly in a background goroutine for zombie
-				// reaping. p.Close() (closing the master too) is deliberately
-				// deferred to wait() — NOT called eagerly here — so a
-				// fast-exiting child's already-buffered output can still be
-				// drained via the natural EOF above before the master itself
-				// is torn down. On Windows ConPTY, the child exit does NOT
-				// deliver EOF on the master read pipe at all, so a separate
-				// goroutine closes the PTY after the process exits to unblock
-				// the scanner.
+				// Wait eagerly; leave the PTY open until buffered output is drained.
 				var ptyWaitErr error
 				ptyWaitDone := make(chan struct{})
 				go func() {
@@ -458,10 +438,7 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 				closePTY := func() { closeOnce.Do(func() { _ = p.Close() }) }
 
 				if runtime.GOOS == "windows" {
-					// ConPTY: child exit alone does not signal EOF on the master
-					// read pipe. Close the PTY as soon as the process exits so
-					// the scanner sees EOF. (Not exercised by the test suite —
-					// testDisablePTY=true on Windows forces pipe mode.)
+					// ConPTY needs an explicit close after process exit to unblock reads.
 					go func() {
 						select {
 						case <-ptyWaitDone:
@@ -690,14 +667,14 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 		// hung: killed because the output stayed open after the final event.
 		var turnEnded, hung bool
 		var exitGrace <-chan time.Time
+		var retainedDone <-chan struct{}
+		ready := retained.ready(linesSeen)
 		for !scanDone {
-			if turnEnded && !hung {
-				exitGrace = time.After(cliExitGrace) // measures silence only
-			}
 			select {
 			case <-exitGrace:
 				if !hung {
 					if tracker.Busy() {
+						exitGrace = time.After(cliExitGrace)
 						continue // background work after the result
 					}
 					hung = true
@@ -722,6 +699,9 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 				return
 
 			case ev := <-toolCh:
+				if turnEnded && !hung {
+					exitGrace = time.After(cliExitGrace)
+				}
 				// Emit ToolInputStart + Delta + End from the MCP tool event.
 				id := ev.ID
 				if ev.Name != "" {
@@ -744,17 +724,21 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 					}
 				}
 
-			case <-retained.ready(linesSeen):
+			case <-retainedDone:
+				scanDone = true
+			case <-ready:
 				res, ok := retained.next(ctx, linesSeen)
 				if !ok {
 					continue
 				}
 				if res.done {
-					scanDone = true
+					ready = nil
+					retainedDone = retained.done
 					scanErr = res.err
-					break
+					continue
 				}
 				linesSeen++
+				ready = retained.ready(linesSeen)
 
 				// Strip ANSI/VT sequences that PTY drivers (especially Windows ConPTY)
 				// inject into the output stream. JSON parsers need clean bytes.
@@ -775,6 +759,9 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 					turnEnded, hung, exitGrace = true, true, time.After(cliExitGrace)
 				}
 				turnEnded = turnEnded || isTurnEnd(endName, line)
+				if turnEnded && !hung {
+					exitGrace = time.After(cliExitGrace)
+				}
 
 				// Capture CLI session ID from the system init event for --resume.
 				if cliSessionKey != "" {

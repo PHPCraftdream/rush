@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"charm.land/fantasy"
@@ -539,4 +540,151 @@ func TestStreamSpentCapFailsASummary(t *testing.T) {
 	if _, err := model.Generate(ctx, fantasy.Call{}); err == nil {
 		t.Fatal("a spent cap must fail the summary")
 	}
+}
+
+// Revert: set scanDone on res.done and the active exit-grace timer is skipped.
+func TestStreamExitGraceWaitsForRetainedCompletion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reader, writer := io.Pipe()
+		waitStarted, releaseWait, killed := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		self, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := &cliModel{spec: CLISpec{ModelID: "cli-claude-grace", Binary: self, BuildArgs: func(bool) []string { return nil }, NewPartParser: clipspec.ClaudePartParser}, streamProcess: func(bool, []string) procHandle {
+			return procHandle{stdout: reader, kill: func() { close(killed) }, wait: func() (string, error) { close(waitStarted); <-releaseWait; return "", nil }}
+		}}
+		session, err := m.StartStream(context.Background(), fantasy.Call{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		parts := make(chan fantasy.StreamPart, 8)
+		streamDone := make(chan struct{})
+		go func() {
+			for part := range session.Stream() {
+				parts <- part
+			}
+			close(streamDone)
+		}()
+		if _, err := io.WriteString(writer, `{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"answer"}}}`+"\n"+`{"type":"result"}`+"\n"); err != nil {
+			t.Fatal(err)
+		}
+		_ = writer.Close()
+		synctest.Wait()
+		select {
+		case <-waitStarted:
+		default:
+			t.Fatal("EOF was not consumed and wait did not start")
+		}
+		answerSeen := false
+		for {
+			select {
+			case part := <-parts:
+				if part.Type == fantasy.StreamPartTypeTextDelta && strings.Contains(part.Delta, "answer") {
+					answerSeen = true
+					goto answerDelivered
+				}
+			default:
+				t.Fatal("answer was not delivered before EOF grace")
+			}
+		}
+	answerDelivered:
+		select {
+		case <-session.Done():
+			t.Fatal("retained session completed before grace elapsed")
+		default:
+		}
+		<-time.After(cliExitGrace)
+		synctest.Wait()
+		select {
+		case <-killed:
+		default:
+			t.Fatal("EOF grace did not remain active after scan completion")
+		}
+		close(releaseWait)
+		synctest.Wait()
+		select {
+		case <-streamDone:
+		default:
+			t.Fatal("stream did not finish after process exit")
+		}
+		var finishSeen bool
+		for len(parts) > 0 {
+			part := <-parts
+			finishSeen = finishSeen || part.Type == fantasy.StreamPartTypeFinish
+		}
+		result, err := session.Wait(context.Background())
+		if err != nil || result.Err != nil || !answerSeen || !finishSeen {
+			t.Fatalf("successful exit result = %+v, error = %v, answer=%v finish=%v", result, err, answerSeen, finishSeen)
+		}
+	})
+}
+
+// Revert: stop the EOF grace on res.done and a nonzero CLI exit can lose its failure.
+func TestStreamExitGracePreservesFailureEvidence(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reader, writer := io.Pipe()
+		waitStarted, releaseWait, killed := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		failure := errors.New("CLI exited non-zero")
+		self, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := &cliModel{spec: CLISpec{ModelID: "cli-claude-grace", Binary: self, BuildArgs: func(bool) []string { return nil }, NewPartParser: clipspec.ClaudePartParser}, streamProcess: func(bool, []string) procHandle {
+			return procHandle{stdout: reader, kill: func() { close(killed) }, wait: func() (string, error) { close(waitStarted); <-releaseWait; return "", failure }}
+		}}
+		session, err := m.StartStream(context.Background(), fantasy.Call{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		parts := make(chan fantasy.StreamPart, 8)
+		streamDone := make(chan struct{})
+		go func() {
+			for part := range session.Stream() {
+				parts <- part
+			}
+			close(streamDone)
+		}()
+		if _, err := io.WriteString(writer, `{"type":"result","is_error":true,"result":"boom"}`+"\n"); err != nil {
+			t.Fatal(err)
+		}
+		_ = writer.Close()
+		synctest.Wait()
+		select {
+		case <-waitStarted:
+		default:
+			t.Fatal("EOF was not consumed and wait did not start")
+		}
+		<-time.After(cliExitGrace)
+		synctest.Wait()
+		select {
+		case <-killed:
+		default:
+			t.Fatal("EOF grace did not remain active after scan completion")
+		}
+		close(releaseWait)
+		synctest.Wait()
+		select {
+		case <-streamDone:
+		default:
+			t.Fatal("stream did not finish after process exit")
+		}
+		result, err := session.Wait(context.Background())
+		if err != nil || !errors.Is(result.Err, failure) {
+			t.Fatalf("failure exit result = %+v, error = %v", result, err)
+		}
+		var streamErr error
+		for len(parts) > 0 {
+			part := <-parts
+			if part.Type == fantasy.StreamPartTypeFinish {
+				t.Fatal("failure ended with Finish")
+			}
+			if part.Type == fantasy.StreamPartTypeError {
+				streamErr = part.Error
+			}
+		}
+		if streamErr == nil || !strings.Contains(strings.Join(strings.Fields(streamErr.Error()), " "), "boom") {
+			t.Fatalf("stream failure evidence = %v", streamErr)
+		}
+	})
 }
