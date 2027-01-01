@@ -84,7 +84,7 @@ func TestToAIMessage_CorruptedMediaData(t *testing.T) {
 
 	textContent, ok := part.Output.(fantasy.ToolResultOutputContentText)
 	require.True(t, ok, "corrupted media should be downgraded to text")
-	require.Equal(t, mediaLoadFailedPlaceholder, textContent.Text)
+	require.Equal(t, "Loaded image/png content\n"+mediaLoadFailedPlaceholder, textContent.Text)
 }
 
 func TestToAIMessage_ValidMediaData(t *testing.T) {
@@ -147,7 +147,46 @@ func TestToAIMessage_ASCIIButInvalidBase64(t *testing.T) {
 
 	textContent, ok := part.Output.(fantasy.ToolResultOutputContentText)
 	require.True(t, ok, "ASCII but invalid base64 should be downgraded to text")
-	require.Equal(t, mediaLoadFailedPlaceholder, textContent.Text)
+	require.Equal(t, "Loaded image/png content\n"+mediaLoadFailedPlaceholder, textContent.Text)
+}
+
+// Breaking line: dropping result.Content loses the spill reference on history replay.
+func TestToAIMessage_ReplayedMixedToolResultKeepsSpillText(t *testing.T) {
+	t.Parallel()
+
+	_, q := newTestMessageDB(t)
+	svc := NewService(q)
+	spillPath := "[output saved to file: artifacts/report.txt (30001 bytes)]"
+	created, err := svc.Create(t.Context(), "test-session-123", CreateMessageParams{
+		Role: Tool,
+		Parts: []ContentPart{ToolResult{
+			ToolCallID: "spill-call", Name: "view", Content: spillPath,
+			Data: base64.StdEncoding.EncodeToString([]byte("image")), MIMEType: "image/png",
+		}},
+	})
+	require.NoError(t, err)
+	loaded, err := svc.Get(t.Context(), created.SessionID, created.ID)
+	require.NoError(t, err)
+
+	messages := loaded.ToAIMessage()
+	require.Len(t, messages, 1)
+	require.Len(t, messages[0].Content, 1)
+	result, ok := messages[0].Content[0].(fantasy.ToolResultPart)
+	require.True(t, ok)
+	media, ok := result.Output.(fantasy.ToolResultOutputContentMedia)
+	require.True(t, ok)
+	require.Equal(t, spillPath, media.Text)
+
+	loaded.Parts = []ContentPart{ToolResult{
+		ToolCallID: "spill-call", Name: "view", Content: spillPath, Data: "bad data!", MIMEType: "image/png",
+	}}
+	messages = loaded.ToAIMessage()
+	result, ok = messages[0].Content[0].(fantasy.ToolResultPart)
+	require.True(t, ok)
+	text, ok := result.Output.(fantasy.ToolResultOutputContentText)
+	require.True(t, ok)
+	require.Contains(t, text.Text, spillPath)
+	require.Contains(t, text.Text, mediaLoadFailedPlaceholder)
 }
 
 func TestToolEventStampsOmittedFromLegacyJSON(t *testing.T) {

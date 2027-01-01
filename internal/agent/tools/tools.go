@@ -415,7 +415,13 @@ func (m *Tool) Run(ctx context.Context, params fantasy.ToolCall) (fantasy.ToolRe
 	case "image", "media":
 		if !toolcore.GetSupportsImagesFromContext(ctx) {
 			modelName := toolcore.GetModelNameFromContext(ctx)
-			return fantasy.NewTextErrorResponse(fmt.Sprintf("This model (%s) does not support image data.", modelName)), nil
+			note := fmt.Sprintf("This model (%s) does not support image data.", modelName)
+			if result.Content == "" {
+				return fantasy.NewTextErrorResponse(note), nil
+			}
+			response := fantasy.NewTextResponse(result.Content + "\n" + note)
+			response.IsError = result.IsError
+			return response, nil
 		}
 
 		var response fantasy.ToolResponse

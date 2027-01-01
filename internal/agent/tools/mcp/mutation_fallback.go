@@ -1,13 +1,39 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"log/slog"
+	"net/http"
 	"reflect"
+	"strings"
 
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 )
+
+func mediaMatchesMagic(data []byte, mediaType string) bool {
+	mediaType = strings.ToLower(strings.TrimSpace(strings.SplitN(mediaType, ";", 2)[0]))
+	if strings.HasPrefix(mediaType, "image/") {
+		// Any image: servers mix up the subtype.
+		return strings.HasPrefix(http.DetectContentType(data), "image/") ||
+			mediaType == "image/svg+xml" && bytes.Contains(data[:min(len(data), 1024)], []byte("<svg"))
+	}
+	switch mediaType {
+	case "audio/wav", "audio/x-wav", "audio/wave":
+		return len(data) >= 12 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WAVE"
+	case "audio/ogg":
+		return bytes.HasPrefix(data, []byte("OggS"))
+	case "audio/flac", "audio/x-flac":
+		return bytes.HasPrefix(data, []byte("fLaC"))
+	case "audio/mpeg", "audio/mp3":
+		return bytes.HasPrefix(data, []byte("ID3")) || (len(data) >= 2 && data[0] == 0xff && data[1]&0xe0 == 0xe0)
+	case "audio/mp4", "audio/m4a":
+		return len(data) >= 12 && string(data[4:8]) == "ftyp"
+	default:
+		return false
+	}
+}
 
 func startFallbackAfterRetirement(
 	name string,

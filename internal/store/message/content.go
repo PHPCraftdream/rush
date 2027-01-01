@@ -811,12 +811,17 @@ func (m *Message) ToAIMessageFor(targetFamily string) []fantasy.Message {
 			} else if result.Data != "" {
 				if stringext.IsValidBase64(result.Data) {
 					content = fantasy.ToolResultOutputContentMedia{
+						Text:      result.Content,
 						Data:      result.Data,
 						MediaType: result.MIMEType,
 					}
 				} else {
+					text := result.Content
+					if text != "" {
+						text += "\n"
+					}
 					content = fantasy.ToolResultOutputContentText{
-						Text: mediaLoadFailedPlaceholder,
+						Text: text + mediaLoadFailedPlaceholder,
 					}
 				}
 			} else {

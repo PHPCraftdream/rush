@@ -63,7 +63,7 @@ respectively); the rows below reflect the closed state.
 | INV-24 | A published session is retired only when its own effective definition diverges from what it was connected with — unrelated config writes, other servers' mutations, and no-op reloads must not disturb it. | `committedValidLocked`, `mcpConnectionConfigEqual` (`admission.go`); pre-ping committed-session fence in `getOrRenewClientOnceForOwner` (`lease.go`) | TestPublishedHTTPNotificationSurvivesUnrelatedReload, TestGetOrRenewFencesStaleCommittedSessionBeforePing, TestReloadFencesPublishedSessionAfterRelevantMCPChange, TestRenewedSessionNotificationSurvivesConfigMutations, TestMCPAdmissionSurvivesUnrelatedCOWUpdate | `f2914d53c` ("preserve MCP session identity across revisions") |
 | INV-25 | The source bytes a session is admitted from are captured under the server lease and revalidated at the final publication boundary; a no-op reload does not invalidate the candidate, but a semantic change to the definition or its resolved values fails the admission (stale) and the caller retries with a fresh disk snapshot a bounded number of times. | `withMCPAdmissionFinalTurn` (`init.go`); `sourceConfigValidLocked`, `configSnapshotStaleLocked` (`admission.go`); retry limit and retry path in `initClientAdmittedWithRetry`, `retryAdmission` (`init.go`) | TestMCPAdmissionFinalSourceLinearizationRejectsInPlaceChanges, TestMCPAdmissionFinalSourceLinearizationRejectsExpectedAbsentCreation, TestInitializeSlowCandidateSurvivesNoOpReload, TestReplaceAllowsNoOpReloadDuringPreparation, TestInitializeRejectsSemanticResolverChangeAndRetriesFreshCandidate, TestMCPAdmissionFinalTurnValidatesAfterLifecycleAcquisition, TestCreateTransport_PassesLifetimeContextToEveryRuntimeField, TestGetOrRenewClientBoundsCrossStoreChurn | `779802b2` (revisions; introduced CH5-3 over-fencing), `00c9911f5` (no-op vs semantic distinction — CH5-3 closed), `87de26a7` (revalidate all sources), `d2288666` (final source linearization) |
 | INV-26 | A ping that gets no answer while operations are running does not mean the server is dead: the session stays published and the caller goes on unchecked. Concurrent health probes are not operations. A ping that fails any other way, or times out on an idle session, still retires it. | `ClientSession.busyUnanswered`, `ClientSession.countCall` (`tools.go`); `newClientLease` (`session.go`); `getOrRenewClientOnceForOwner`, `currentClientLeaseFor` (`lease.go`) | TestUnansweredPingKeepsSessionWithRunningCall, TestUnansweredPingReplacesSessionThatOnlyProbesPin | audit P1-10 (2026-12-24) |
-| INV-27 | An enabled server left in the error state without a session is reconnected by the next operation, one attempt at a time per name, with a pause after a failed attempt; a canceled caller starts no pause. | `Owner.reconnect` (`tools.go`); `getOrRenewClientForOwner` (`lease.go`) | TestNextCallReconnectsAfterFailedRenewal, TestReconnectAfterFailedStartIsPaced | audit P1-11 (2026-12-24) |
+| INV-27 | An enabled server left in the error state without a session is reconnected by the next operation, one attempt at a time per name, with a pause only after an uncanceled failed attempt; success and canceled calls start no pause. | `Owner.reconnect` (`tools.go`); `getOrRenewClientForOwner` (`lease.go`) | TestNextCallReconnectsAfterFailedRenewal, TestReconnectAfterFailedStartIsPaced, TestSuccessfulReconnectDoesNotPaceLaterFailure | audit P1-11 (2026-12-24); success pacing correction from audit #51 (2026-12-31) |
 
 
 ## Classification: S / M / X (stage 1.3)
@@ -194,14 +194,15 @@ Task #903, stage 1.2. One row per test function in
 
 | Verdict | Count |
 |---|---|
-| INV-NN (one primary per test) | 225 |
-| MACHINERY | 10 |
+| INV-NN (one primary per test) | 226 |
+| MACHINERY | 12 |
 | VACUOUS | 0 |
-| Real tests | 235 |
+| Real tests | 238 |
 | Helpers named `Test*` (not tests) | 3 |
 
-The table includes 4 tests added 2026-12-24 (INV-26, INV-27) and 2 added
-2026-12-25 (INV-21); the baseline
+The table includes 4 tests added 2026-12-24 (INV-26, INV-27), 2 added
+2026-12-25 (INV-21), and 3 added 2026-12-31 (MCP media and reconnect
+regressions); media magic matching lives in `mutation_fallback.go`; the baseline
 below predates them.
 
 Count vs baseline (230 via `go test -list '.*'` on Windows, see
@@ -225,7 +226,7 @@ constraints): every test was read in full including setup and helpers; a test
 counts as INV-pinning only if an asserted postcondition would observably differ
 if the law's guard were removed. Where that judgment needed production code, the
 code was read: `startFallback`'s `reflect.DeepEqual` staleness guard
-(mutation_fallback.go:163) is what makes the `fallback_race_test.go` pair fail if removed;
+(mutation_fallback.go:189) is what makes the `fallback_race_test.go` pair fail if removed;
 `SetSkipPermissionRequests` (internal/config/store/cfgstore/core.go:558) performs a real
 store COW write, so `TestMCPAdmissionSurvivesUnrelatedCOWUpdate` genuinely
 discriminates definition-equality from snapshot identity. Caveats that are
@@ -266,11 +267,13 @@ deepest mechanism-coupled oracles: `TestRenewalRetainsLeaseIdentityUntilAfterPub
 
 | Test function | File | Verdict | Notes |
 |---|---|---|---|
-| TestEnsureRawBytes | tools_test.go | MACHINERY | base64-decode heuristic for tool output; table-driven, non-vacuous; stage-3 neutral |
+| TestEnsureRawBytes | tools_test.go | MACHINERY | SDK-decoded raw media stays intact; Docker-style base64 repair requires recognized MIME and matching magic |
+| TestRunToolDecodesDockerBase64Media | tools_test.go | MACHINERY | real MCP HTTP path repairs a base64 PNG envelope |
+| TestRunToolSpillsRawPCMWithoutRedecoding | tools_test.go | MACHINERY | real MCP HTTP path spills all 300,000 SDK PCM bytes unchanged |
 | TestFilterTools | tools_test.go | MACHINERY | enabled/disabled tool filtering unit; non-vacuous; stage-3 neutral |
 | TestCreateTransport_StdioProcessGroup | mcpdial/process_unix_test.go | INV-21 | pins Setpgid + Cancel attributes; `!windows` build tag |
 | TestConfigureStdioProcess_CancelTreeKillsOrphanedGrandchild_Windows | mcpdial/process_windows_test.go | INV-21 | behavioural tree-kill oracle: grandchild PID reaped after cancel |
-| TestStartFallbackDoesNotReplaceNewerSession | fallback_race_test.go | INV-08 | fails without the DeepEqual staleness guard at mutation_fallback.go:163 (verified against production) |
+| TestStartFallbackDoesNotReplaceNewerSession | fallback_race_test.go | INV-08 | fails without the DeepEqual staleness guard at mutation_fallback.go:189 (verified against production) |
 | TestStartFallbackLetsQueuedMutationWinBeforeStaleResult | fallback_race_test.go | INV-08 | queued same-name mutation under the lease wins over stale fallback |
 | TestAcquireReclaimsEmptyImplicitOwnerWorkers | implicit_owner_reclaim_test.go | INV-02 (INV-04) | implicit owner's workers joined before Acquire returns |
 | TestConcurrentAcquireReclaimsImplicitOwnerOnce | implicit_owner_reclaim_test.go | INV-02 | 8 contenders: exactly one winner, rest ErrOwnerBusy |
@@ -502,6 +505,7 @@ deepest mechanism-coupled oracles: `TestRenewalRetainsLeaseIdentityUntilAfterPub
 | TestUnansweredPingKeepsSessionWithRunningCall | operation_lease_test.go | INV-26 | unanswered ping beside a running call keeps the session |
 | TestUnansweredPingReplacesSessionThatOnlyProbesPin | operation_lease_test.go | INV-26 | a pinned probe alone does not keep a silent session |
 | TestNextCallReconnectsAfterFailedRenewal | operation_lease_test.go | INV-27 | a failed renewal is followed by a working call |
+| TestSuccessfulReconnectDoesNotPaceLaterFailure | operation_lease_test.go | INV-27 | successful reconnect does not pace the later failed-session recovery |
 | TestReconnectAfterFailedStartIsPaced | operation_lease_test.go | INV-27 | failed start is retried once, then paced |
 
 ## Schema and tool-call test map
@@ -515,6 +519,8 @@ deepest mechanism-coupled oracles: `TestRenewalRetainsLeaseIdentityUntilAfterPub
 | TestMCPToolInfoKeepsKindsOverTheRefBudget | tools/mcp-tools_test.go | MACHINERY | aliases, lists and unions over the budget still accept every value the target accepts |
 | TestMCPToolInfoKeepsSatisfiableRefs | tools/mcp-tools_test.go | MACHINERY | boolean, missing and recursive targets never make a property impossible |
 | TestRunToolPreservesExactNumericArguments | mcp/tools_test.go | MACHINERY | nested integer arguments retain exact int64 values through RunTool |
+| TestMCPToolInfoUnescapesRefFragmentsBeforePointerSplitting | tools/mcp-tools_test.go | MACHINERY | URI fragments unescape once before pointer splitting, preserving percent-encoded keys, plus and slash semantics |
+| TestMCPToolInfoKeepsRecursiveUnionKinds | tools/mcp-tools_test.go | MACHINERY | recursive unknown kind does not narrow an anyOf union from its properties |
 
 ## NO-TEST findings — closed by stage 1.4 (task #905)
 
