@@ -23,15 +23,15 @@ var sessionsDiffCmd = &cobra.Command{
 	Short: "Show files touched by a session",
 	Long: `Analyze tool calls in a session to find files that were created, edited,
 or written by the agent. Works by scanning messages for ToolCall parts
-where the tool name is edit, write, multiedit, or create — no database
+where the tool name is edit, write, multiedit, create, download, fs_write, fs_write_lines,
+fs_replace, fs_delete, or delete_files — no database
 migration needed.
 
 For each file found, tries git diff --name-status HEAD to show the
 current working-tree change (M/A/D). If not in a git repo or git fails,
 the file is listed without a status letter.
 
-Use --stat to include line-change statistics per file.
-Use --json for machine-readable output.`,
+Use --stat to include line-change statistics per file. Use --json for machine-readable output.`,
 	Example: `
 # Show files touched by a session
 rush sessions diff myid-123
@@ -62,9 +62,12 @@ func NewSessionsDiffCmd(setup func(*cobra.Command) (*app.App, error)) *cobra.Com
 	return cmd
 }
 
-// fileWritingTools are tool names that write to files.
+// fileWritingTools lists the known file-writing tools whose input schema has
+// a target path that can be extracted here.
 var fileWritingTools = map[string]bool{
-	"edit": true, "write": true, "multiedit": true, "create": true,
+	"edit": true, "write": true, "multiedit": true, "create": true, "download": true,
+	"fs_write": true, "fs_write_lines": true, "fs_replace": true,
+	"fs_delete": true, "delete_files": true,
 }
 
 type diffFile struct {
@@ -174,31 +177,66 @@ func sessionsDiffCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Com
 	return nil
 }
 
-// extractFilePaths parses the JSON input of a tool call to find file_path
-// values. For multiedit, iterates the edits array.
+// ExtractFilePaths parses the JSON input of a file-writing tool call and
+// returns each target path. Legacy multiedit inputs may put paths on edits.
 func ExtractFilePaths(toolName, input string) []string {
+	toolName = strings.ToLower(toolName)
+	if !fileWritingTools[toolName] {
+		return nil
+	}
 	var object map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(input), &object); err != nil {
 		return nil
 	}
-	if strings.ToLower(toolName) != "multiedit" {
-		fp := decodeJSONString(object["file_path"])
-		if fp == "" {
+	switch toolName {
+	case "fs_write", "fs_write_lines", "fs_replace", "fs_delete":
+		return extractJSONValues(object["items"], "path")
+	case "delete_files":
+		return extractJSONValues(object["paths"], "")
+	default:
+		if fp := decodeJSONString(object["file_path"]); fp != "" {
+			return []string{fp}
+		}
+		if toolName != "multiedit" {
 			return nil
 		}
-		return []string{fp}
+		var edits []map[string]json.RawMessage
+		if err := json.Unmarshal(object["edits"], &edits); err != nil {
+			return nil
+		}
+		var paths []string
+		for _, edit := range edits {
+			if fp := decodeJSONString(edit["file_path"]); fp != "" {
+				paths = append(paths, fp)
+			}
+		}
+		return paths
 	}
-	var edits []map[string]json.RawMessage
-	if err := json.Unmarshal(object["edits"], &edits); err != nil {
+}
+
+func extractJSONValues(raw json.RawMessage, key string) []string {
+	var entries []json.RawMessage
+	if json.Unmarshal(raw, &entries) != nil {
 		return nil
 	}
-	var paths []string
-	for _, edit := range edits {
-		if fp := decodeJSONString(edit["file_path"]); fp != "" {
-			paths = append(paths, fp)
+	var values []string
+	for _, entry := range entries {
+		if key == "" {
+			var value string
+			if json.Unmarshal(entry, &value) == nil && value != "" {
+				values = append(values, value)
+			}
+			continue
+		}
+		var object map[string]json.RawMessage
+		if json.Unmarshal(entry, &object) != nil {
+			continue
+		}
+		if value := decodeJSONString(object[key]); value != "" {
+			values = append(values, value)
 		}
 	}
-	return paths
+	return values
 }
 
 func decodeJSONString(raw json.RawMessage) string {
@@ -207,33 +245,6 @@ func decodeJSONString(raw json.RawMessage) string {
 		return ""
 	}
 	return value
-}
-
-// extractJSONStringValue extracts a single string value for a key from JSON.
-func extractJSONStringValue(jsonStr, key string) string {
-	var object map[string]json.RawMessage
-	if json.Unmarshal([]byte(jsonStr), &object) != nil {
-		return ""
-	}
-	return decodeJSONString(object[key])
-}
-
-func extractJSONStringValues(jsonStr, key string) []string {
-	var object map[string]json.RawMessage
-	if json.Unmarshal([]byte(jsonStr), &object) != nil {
-		return nil
-	}
-	var entries []map[string]json.RawMessage
-	if json.Unmarshal(object["edits"], &entries) != nil {
-		return nil
-	}
-	var values []string
-	for _, entry := range entries {
-		if value := decodeJSONString(entry[key]); value != "" {
-			values = append(values, value)
-		}
-	}
-	return values
 }
 
 func isGitAvailable() bool {
