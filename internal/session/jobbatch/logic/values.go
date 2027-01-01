@@ -224,13 +224,13 @@ func PublishOutputs(declared, facts string, used int) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	var have map[string]string
-	if err := json.Unmarshal([]byte(facts), &have); err != nil {
+	values, ok := decodeStringObject(facts)
+	if !ok {
 		return "", diag("output_missing", "outputs", "outputs", 0)
 	}
 	out := make(map[string]string, len(sources))
 	for alias, source := range sources {
-		value, ok := have[source]
+		value, ok := values[source]
 		if !ok {
 			return "", diag("output_missing", "outputs."+alias, "outputs", 0)
 		}
@@ -255,8 +255,8 @@ func CheckPublished(declared, published string) error {
 	if err != nil {
 		return err
 	}
-	var values map[string]string
-	if err := json.Unmarshal([]byte(published), &values); err != nil || len(values) != len(sources) {
+	values, ok := decodeStringObject(published)
+	if !ok || len(values) != len(sources) {
 		return diag("output_missing", "outputs", "outputs", 0)
 	}
 	for alias := range sources {
@@ -265,6 +265,26 @@ func CheckPublished(declared, published string) error {
 		}
 	}
 	return nil
+}
+
+func decodeStringObject(encoded string) (map[string]string, bool) {
+	value, _, code := decodeStrict(encoded, 2, len(encoded))
+	if code != "" {
+		return nil, false
+	}
+	object, ok := value.(map[string]any)
+	if !ok {
+		return nil, false
+	}
+	out := make(map[string]string, len(object))
+	for key, raw := range object {
+		text, ok := raw.(string)
+		if !ok {
+			return nil, false
+		}
+		out[key] = text
+	}
+	return out, true
 }
 
 func canonicalJSON(v any, feature string) (string, error) {

@@ -54,4 +54,12 @@ func TestBatchHelp_DescribesInputAndControlBoundaries(t *testing.T) {
 	require.NotNil(t, batchValidateCmd.Flags().Lookup("json"))
 }
 
+// Fails if answer help omits the new first-answer conflict contract.
+func TestBatchAnswerHelpExplainsExpiredAndStoppedConflict(t *testing.T) {
+	answer := NewBatchAnswerCmd()
+	help := strings.Join(strings.Fields(answer.Long), " ")
+	require.Contains(t, help, "An expired or stopped question cannot accept a first answer (exit 7, conflict)")
+	require.Contains(t, help, "an unavailable store remains exit 8")
+}
+
 func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }

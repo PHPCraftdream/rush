@@ -5,7 +5,6 @@ package logic
 // to the evaluation budget; data is only ever data, never source.
 
 import (
-	"encoding/json"
 	"maps"
 	"slices"
 	"strings"
@@ -179,10 +178,9 @@ func evalOutput(a *ast, c *evalctx) (Value, error) {
 	if !c.charge(len(published)) {
 		return Value{}, c.limitErr()
 	}
-	var values map[string]string
-	err := json.Unmarshal([]byte(published), &values)
+	values, ok := decodeStringObject(published)
 	v, found := values[a.value.String]
-	if err != nil || !found {
+	if !ok || !found {
 		return Value{}, diag("condition_error", c.path, "needs."+a.name+".outputs", a.offset)
 	}
 	return Value{Kind: String, String: v}, nil
@@ -242,8 +240,11 @@ func evalData(a *ast, c *evalctx) (Value, error) {
 	}
 	for _, item := range list {
 		equal, err := equalBoxes(item, want, c)
-		if err != nil || equal {
-			return boolean(equal)
+		if err != nil {
+			return Value{}, err
+		}
+		if equal {
+			return boolean(true)
 		}
 	}
 	return boolean(false)
