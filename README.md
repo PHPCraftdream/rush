@@ -356,9 +356,10 @@ For a non-terminal pipe that remains open without producing any bytes for 3 seco
   file to that prompt without replacing it.
 - **`--stream`** — streams every token to stdout for live wrappers.
 - **`--err <file>`** — mirrors stderr into a file as it is written.
-- **`--stall-timeout <duration>`** (default `30m`, `0` disables) — aborts a
-  turn that has made no durable progress (tool call or result, step finish,
-  checkpoint) for this long.
+- **`--stall-timeout <duration>`** (default `30m`, or the configured
+  `turn_stall_timeout_seconds` when set; explicit `0` disables the abort and
+  its stall retries) — aborts a turn that has made no durable progress (tool
+  call or result, step finish, checkpoint) for this long.
 - **`--all-mcp`** — starts every configured, non-disabled MCP server for this
   run, ignoring `enabled_in_cli`.
 - **`--max-agent-depth <n>`** (default `2`, `0..32`) — remaining agent

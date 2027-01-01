@@ -5,8 +5,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/app"
+	"github.com/PHPCraftdream/rush/internal/app/appbatch"
+	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/stretchr/testify/require"
 )
 
@@ -19,6 +23,42 @@ func TestRunReportRetryFlagIsWired(t *testing.T) {
 	var overrides app.RunOverrides
 	require.NoError(t, applyReportRetryOverride(cmd, &overrides))
 	require.Zero(t, overrides.ReportRetries, "the CLI flag value passed into RunOverrides must be zero")
+}
+
+// Breaking line: direct `int(timeout.Seconds())` assignment overwrites omitted config and truncates zero/fractions.
+func TestRunStallTimeoutFlagResolution(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		flagValue   string
+		setFlag     bool
+		configValue int
+		want        time.Duration
+	}{
+		{name: "omitted", configValue: 75, want: 75 * time.Second},
+		{name: "zero disables", flagValue: "0", setFlag: true, configValue: 90, want: 0},
+		{name: "positive", flagValue: "2s", setFlag: true, configValue: 90, want: 2 * time.Second},
+		{name: "fraction rounds up", flagValue: "500ms", setFlag: true, configValue: 90, want: time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := NewRunCmd()
+			flag := cmd.Flags().Lookup("stall-timeout")
+			previousValue, previousChanged := flag.Value.String(), flag.Changed
+			t.Cleanup(func() {
+				_ = flag.Value.Set(previousValue)
+				flag.Changed = previousChanged
+			})
+			flag.Changed = false
+			if tc.setFlag {
+				require.NoError(t, cmd.Flags().Set("stall-timeout", tc.flagValue))
+			}
+
+			opts := &config.Options{TurnStallTimeoutSeconds: tc.configValue}
+			require.NoError(t, applyStallTimeoutFlag(cmd, opts))
+			call := &agent.CallOptions{TurnStallTimeout: time.Minute}
+			appbatch.ApplyTurnStallCallTimeout(call, opts)
+			require.Equal(t, tc.want, call.TurnStallTimeout)
+		})
+	}
 }
 
 func TestRunReviewerOutputLimitRefusalUsesSlotHarness(t *testing.T) {

@@ -60,9 +60,26 @@ func TestTurnStallCallTimeoutResolvesDefault(t *testing.T) {
 	require.Equal(t, 30*time.Minute, TurnStallCallTimeout(&config.Options{TurnStallTimeoutSeconds: -5}))
 }
 
+// Breaking line: `return 30 * time.Minute` before checking the disable sentinel.
+func TestTurnStallCallTimeoutExplicitDisableSentinel(t *testing.T) {
+	opts := &config.Options{TurnStallTimeoutSeconds: TurnStallTimeoutDisabledSeconds}
+	require.Zero(t, TurnStallCallTimeout(opts))
+	call := &agent.CallOptions{}
+	ApplyTurnStallCallTimeout(call, opts)
+	require.Zero(t, call.TurnStallTimeout)
+}
+
 func TestTurnStallCallTimeoutPositiveOverrideSeconds(t *testing.T) {
 	require.Equal(t, 45*time.Second, TurnStallCallTimeout(&config.Options{TurnStallTimeoutSeconds: 45}))
 	require.Equal(t, 90*time.Minute, TurnStallCallTimeout(&config.Options{TurnStallTimeoutSeconds: 5400}))
+}
+
+// Breaking line: `int(timeout.Seconds())` truncates positive fractions to off.
+func TestApplyTurnStallTimeoutFlagPositiveSubsecondRoundsUp(t *testing.T) {
+	opts := &config.Options{}
+	require.NoError(t, ApplyTurnStallTimeoutFlag(opts, 500*time.Millisecond, true))
+	require.Equal(t, 1, opts.TurnStallTimeoutSeconds)
+	require.Equal(t, time.Second, TurnStallCallTimeout(opts))
 }
 
 func TestApplyTurnStallCallTimeoutAssignsCallOptions(t *testing.T) {

@@ -75,7 +75,7 @@ func restoreTurnStallPolicy(prev any) {
 func newStallPolicyClock(t *testing.T, abortTimeout time.Duration) (*StallClock, *context.Context, *[]time.Duration, func(time.Time)) {
 	t.Helper()
 	prev := turnStallPolicy.Load()
-	installTurnStallPolicy()
+	setTurnStallPolicy(turnStallAbortPolicy)
 	t.Cleanup(func() { restoreTurnStallPolicy(prev) })
 	t0 := time.Now()
 	set := InstallFakeStallNow(t)
@@ -170,7 +170,70 @@ func TestTurnStallDumpFileModeAndPrefix(t *testing.T) {
 	}
 }
 
-func TestTurnStallProviderRetriesAreSpaced(t *testing.T) {
+// Breaking changes: restore the 10m gate and this 1m request no longer retries;
+// drop the restart of the window in ArmAttemptCancel and it retries too early.
+func TestTurnStallOneMinuteTimeoutActsBeforeWarning(t *testing.T) {
+	sc, _, aborts, set := newStallPolicyClock(t, time.Minute)
+	sc.SetPhase("provider", "test-model", "")
+	attemptCtx, attemptCancel := context.WithCancel(context.Background())
+	t.Cleanup(attemptCancel)
+	sc.ArmAttemptCancel(attemptCancel)
+	t0 := stallNow()
+
+	fireStallSampler(t, set, t0, time.Minute-stallSamplerTick)
+	require.NoError(t, attemptCtx.Err())
+	require.Zero(t, sc.stallRetries.Load())
+	fireStallSampler(t, set, t0, time.Minute)
+	require.ErrorIs(t, attemptCtx.Err(), context.Canceled)
+	require.Equal(t, int32(1), sc.stallRetries.Load())
+	// Half a minute passes before the new request is on its way.
+	set(t0.Add(90 * time.Second))
+	sc.ArmAttemptCancel(attemptCancel)
+	fireStallSampler(t, set, t0, 150*time.Second-stallSamplerTick)
+	require.Equal(t, int32(1), sc.stallRetries.Load(), "the reissued request gets a full minute")
+	fireStallSampler(t, set, t0, 150*time.Second)
+	require.Equal(t, int32(2), sc.stallRetries.Load())
+	require.Empty(t, *aborts)
+	require.Zero(t, sc.lastWarnNanos.Load(), "short policy timeout must not trigger the 10m warning")
+}
+
+// Breaking change: remove both positive-timeout guards and zero starts retrying.
+func TestTurnStallZeroTimeoutSkipsPolicyButStillWarns(t *testing.T) {
+	sc, ctx, aborts, set := newStallPolicyClock(t, 0)
+	sc.SetPhase("provider", "test-model", "")
+	log.SetLogDirForTest(t, t.TempDir())
+	t.Cleanup(stallDumpWrites.Wait)
+	t0 := stallNow()
+	set(t0.Add(11 * time.Minute))
+	stallSamplerTickOnce()
+
+	require.NoError(t, (*ctx).Err())
+	require.Zero(t, sc.stallRetries.Load())
+	require.Empty(t, *aborts)
+	require.NotZero(t, sc.lastWarnNanos.Load())
+}
+
+// Breaking change: gate tool dispatch on abortTimeout and the 10m detach disappears.
+func TestTurnStallToolDispatchKeepsTenMinuteGate(t *testing.T) {
+	sc, _, _, set := newStallPolicyClock(t, 0)
+	sc.SetPhase("tool", "bash", "call-tool")
+	log.SetLogDirForTest(t, t.TempDir())
+	t.Cleanup(stallDumpWrites.Wait)
+	var detached atomic.Int32
+	sc.toolStalled.Store(func(string, string, time.Duration) string {
+		detached.Add(1)
+		return "detached"
+	})
+	t0 := stallNow()
+
+	fireStallSampler(t, set, t0, 10*time.Minute-stallSamplerTick)
+	require.Zero(t, detached.Load())
+	fireStallSampler(t, set, t0, 10*time.Minute)
+	require.Equal(t, int32(1), detached.Load())
+}
+
+// Breaking change: restore 10m retry spacing instead of the call timeout.
+func TestTurnStallProviderRetriesUseTheCallTimeout(t *testing.T) {
 	sc, _, aborts, set := newStallPolicyClock(t, 5*time.Minute)
 	sc.SetPhase("provider", "test-model", "")
 	t0 := time.Now()
@@ -179,10 +242,10 @@ func TestTurnStallProviderRetriesAreSpaced(t *testing.T) {
 	require.Equal(t, int32(1), sc.stallRetries.Load())
 
 	fireStallSampler(t, set, t0, 11*time.Minute+stallSamplerTick)
-	require.Equal(t, int32(1), sc.stallRetries.Load(), "a retry needs a full warn window before the next one")
-	require.Empty(t, *aborts)
-
-	fireStallSampler(t, set, t0, 11*time.Minute+StreamIdleTimeoutDefault+stallSamplerTick)
+	require.Equal(t, int32(1), sc.stallRetries.Load(), "a retry needs its full call timeout")
+	fireStallSampler(t, set, t0, 16*time.Minute-stallSamplerTick)
+	require.Equal(t, int32(1), sc.stallRetries.Load())
+	fireStallSampler(t, set, t0, 16*time.Minute)
 	require.Equal(t, int32(2), sc.stallRetries.Load())
 	require.Empty(t, *aborts)
 }
