@@ -62,12 +62,12 @@ func NewAPIRunCmd() *cobra.Command {
 			}
 			return apisessions.APIClientError(err)
 		}
+		if apisessions.APIJSON(cmd) {
+			return apisessions.PrintAPISingle(cmd, run)
+		}
 		text, err := apiRunFinalText(ctx, client, run)
 		if err != nil {
 			return apisessions.APIClientError(err)
-		}
-		if apisessions.APIJSON(cmd) {
-			return apisessions.PrintAPISingle(cmd, run)
 		}
 		_, err = fmt.Fprintln(cmd.OutOrStdout(), text)
 		return err
@@ -215,22 +215,20 @@ func apiRunFinalText(ctx context.Context, client *apiclient.Client, run *apiclie
 	if run.MessageID == "" {
 		return "", nil
 	}
-	messages, err := client.AllMessages(ctx, run.SessionID, apisessions.APIPageCap)
+	message, err := client.FindMessage(ctx, run.SessionID, run.MessageID)
 	if err != nil {
 		return "", err
 	}
-	for _, message := range messages {
-		if message.ID == run.MessageID {
-			var parts []string
-			for _, part := range message.Parts {
-				if part.Type == "text" {
-					parts = append(parts, part.Text)
-				}
-			}
-			return strings.Join(parts, ""), nil
+	if message == nil {
+		return "", errors.New("final run message missing")
+	}
+	var parts []string
+	for _, part := range message.Parts {
+		if part.Type == "text" {
+			parts = append(parts, part.Text)
 		}
 	}
-	return "", errors.New("final run message missing")
+	return strings.Join(parts, ""), nil
 }
 
 // apiCancelRemoteRun asks the server to cancel a run this invocation submitted,

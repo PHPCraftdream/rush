@@ -17,7 +17,7 @@ import (
 
 const (
 	apiBatchRetryAfter        = 5 * time.Second
-	apiBatchTrustedAgentDepth = 2
+	apiBatchTrustedAgentDepth = api.BatchTrustedAgentDepth
 )
 
 // APIBatchNode is the explicit DTO of one batch node: never a raw row.
@@ -76,13 +76,7 @@ type APIBatchAccepted struct {
 	Replayed bool   `json:"replayed,omitempty"`
 }
 
-type apiTaskRequest struct {
-	Role            agent.RequestedModelRole `json:"role,omitempty"`
-	Prompt          string                   `json:"prompt"`
-	ResumeSessionID string                   `json:"resume_session_id,omitempty"`
-	TimeoutSeconds  int                      `json:"timeout_seconds,omitempty"`
-	MaxAgentDepth   *int                     `json:"max_agent_depth,omitempty"`
-}
+type apiTaskRequest = api.APIBatchTaskRequest
 
 func batchStateDone(state string) bool {
 	switch state {
@@ -388,9 +382,7 @@ func (s *APIBatchService) stopHandler(node bool) http.HandlerFunc {
 	}
 }
 
-type apiBatchAnswerRequest struct {
-	Text string `json:"text"`
-}
+type apiBatchAnswerRequest = api.APIBatchAnswerRequest
 
 func (s *APIBatchService) answerHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {

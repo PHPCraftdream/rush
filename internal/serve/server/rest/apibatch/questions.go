@@ -162,12 +162,7 @@ func (s *APIBatchService) SubmitWithPrincipalForTest(ctx context.Context, princi
 
 // apiBatchAnswerExactRequest is the exact answer body: the three identity
 // numbers arrive as canonical decimal strings.
-type apiBatchAnswerExactRequest struct {
-	Token         string `json:"token"`
-	Sequence      string `json:"sequence"`
-	RouteRevision string `json:"route_revision"`
-	Text          string `json:"text"`
-}
+type apiBatchAnswerExactRequest = api.APIBatchExactAnswerRequest
 
 // apiBatchAnswerExactResponse is the receipt on the wire. First accept is a
 // 202; an identical authorized retry is a 200 with replayed=true.

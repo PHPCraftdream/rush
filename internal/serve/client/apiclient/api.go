@@ -468,13 +468,32 @@ func (c *Client) WaitRun(ctx context.Context, id string, overall time.Duration) 
 	}
 }
 
-// CancelRun requests cancellation of a run.
-func (c *Client) CancelRun(ctx context.Context, id string) (*Run, error) {
-	var run Run
-	if err := c.mutateJSON(ctx, http.MethodPost, "/runs/"+url.PathEscape(id)+"/cancel", struct{}{}, "", &run); err != nil {
-		return nil, err
+// CancelRun requests cancellation of a run and preserves the server's 200/202 response shape.
+func (c *Client) CancelRun(ctx context.Context, id string) (RunCancellation, error) {
+	status, _, data, err := c.do(ctx, http.MethodPost, "/runs/"+url.PathEscape(id)+"/cancel", nil, struct{}{}, reqOpts{})
+	if err != nil {
+		return RunCancellation{}, err
 	}
-	return &run, nil
+	result := RunCancellation{Status: status}
+	if len(data) == 0 {
+		return result, nil
+	}
+	if status == http.StatusAccepted {
+		var body struct {
+			State string `json:"state"`
+		}
+		if err := json.Unmarshal(data, &body); err != nil {
+			return RunCancellation{}, fmt.Errorf("decode API response: %w", err)
+		}
+		result.State = body.State
+		return result, nil
+	}
+	var run Run
+	if err := json.Unmarshal(data, &run); err != nil {
+		return RunCancellation{}, fmt.Errorf("decode API response: %w", err)
+	}
+	result.Run = &run
+	return result, nil
 }
 
 // Inject adds a message to an active run.
@@ -572,6 +591,31 @@ func (c *Client) ListMessages(ctx context.Context, sessionID, after string, limi
 		return nil, err
 	}
 	return &page, nil
+}
+
+// FindMessage reads bounded pages until it finds id or reaches the end of the session.
+func (c *Client) FindMessage(ctx context.Context, sessionID, id string) (*Message, error) {
+	after := ""
+	seen := make(map[string]struct{})
+	for {
+		page, err := c.ListMessages(ctx, sessionID, after, 200)
+		if err != nil {
+			return nil, err
+		}
+		for i := range page.Items {
+			if page.Items[i].ID == id {
+				return &page.Items[i], nil
+			}
+		}
+		if page.NextAfter == nil {
+			return nil, nil
+		}
+		if _, duplicate := seen[*page.NextAfter]; duplicate || *page.NextAfter == after {
+			return nil, errors.New("pagination cursor repeated")
+		}
+		seen[*page.NextAfter] = struct{}{}
+		after = *page.NextAfter
+	}
 }
 
 // AllMessages reads all messages for a session, stopping if max items would be exceeded.
