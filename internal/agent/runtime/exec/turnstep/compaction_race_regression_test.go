@@ -134,6 +134,7 @@ func compactionRaceDeps(f compactionRaceFixture) SummarizeBodyDeps {
 		CompletionTokens:   provauth.SummaryCompletionTokens,
 		SessionHeaders:     func(string) map[string]string { return nil },
 		NormalizeUsage:     provauth.NormalizeProviderUsage,
+		OpenrouterCost:     func(fantasy.ProviderMetadata) *float64 { return nil },
 		UpdateSessionUsage: func(_ agentcall.Model, sess *coresession.Session, usage fantasy.Usage, _ *float64) float64 {
 			provauth.UpdateSessionTokenCounters(sess, usage)
 			return 0
