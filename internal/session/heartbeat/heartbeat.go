@@ -308,6 +308,7 @@ type record struct {
 	owner            *Owner `json:"-"`
 	dirty            bool   `json:"-"`
 	generation       uint64 `json:"-"`
+	finalAttempts    uint8  `json:"-"`
 }
 
 // SetDirFunc installs a lazily evaluated output directory.

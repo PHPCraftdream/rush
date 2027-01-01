@@ -567,6 +567,30 @@ func TestRunTurnIncompleteStreamDrainAfterToolRetried(t *testing.T) {
 	require.Equal(t, 1, fake.count(), "a first-step cut leaves the debt open: the launch gate retries it")
 }
 
+// Break: start refreshSpent with false; the rebuilt call is no Drain any more and has no prompt.
+func TestRunTurnDrainRetryLeavesUnauthorizedToItsAccounting(t *testing.T) {
+	t.Setenv("DRAIN_RETRY_KEY", "fresh-key")
+	tool := fantasy.NewAgentTool("probe_tool", "probe", func(context.Context, struct{}, fantasy.ToolCall) (fantasy.ToolResponse, error) {
+		return fantasy.NewTextResponse("probe-result"), nil
+	})
+	fake := &incompleteStreamModel{steps: [][]fantasy.StreamPart{
+		append(incompleteProbeToolParts(), fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonToolCalls}),
+		incompleteReasoningParts(),
+		{{Type: fantasy.StreamPartTypeError, Error: &fantasy.ProviderError{StatusCode: http.StatusUnauthorized, Message: "expired"}}},
+	}}
+	f, pinned := newIncompleteStreamFixture(t, fake, tool)
+	pinned.providerCfg.APIKeyTemplate = "$DRAIN_RETRY_KEY"
+	f.coord.cfg.SetProviderRuntimeConfig(pinned.providerCfg.ID, pinned.providerCfg)
+	f.sa.coord = f.coord
+	bindBatchNodeFacts(t, f.coord, f.env.conn, f.env.dbDir)
+	seedFixtureJobDebt(t, f.env.conn, f.sessID, "call-"+f.sessID, true)
+
+	_, err := f.coord.runInternal(sessionprompt.WithDrainCall(t.Context()), f.sessID, "", pinned)
+	require.True(t, modelkit.IsUnauthorized(err), "%v", err)
+	require.NotErrorIs(t, err, ErrEmptyPrompt)
+	require.Equal(t, 3, fake.count(), "tool step, cut step, one retry")
+}
+
 func userTexts(prompt fantasy.Prompt) []string {
 	var texts []string
 	for _, msg := range prompt {

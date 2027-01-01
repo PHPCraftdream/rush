@@ -213,3 +213,29 @@ func TestCancelLoopWakeSchedulesPartialSuccessThenCancelError(t *testing.T) {
 	require.False(t, fx.notified(), "a partially failed cancel must not notify the scheduler")
 	require.Equal(t, 0, fx.noticeCount("sess-1"), "no wake_fired notice may be produced by a failed cancel")
 }
+
+// Mutation: disable the upper bound via false &&.
+func TestScheduleWakeLoopChecksSecondsBeforeMultiplication(t *testing.T) {
+	fx := newSchedFx(t)
+	scheduler := newWakeScheduler(fx.store, "loop-validation", func(_ context.Context, _ string) {})
+	scheduler.now = fx.now
+	maxSeconds := int64(sessionwake.MaxWakeHorizon / time.Second)
+
+	_, err := scheduler.ScheduleWakeLoop(fx.ctx, "sess-1", 300, "minimum", nil, nil)
+	require.NoError(t, err)
+	view, err := scheduler.ScheduleWakeLoop(fx.ctx, "sess-1", maxSeconds, "maximum", nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, maxSeconds, view.EverySeconds)
+	before, err := fx.store.ListSchedules(fx.ctx, "sess-1")
+	require.NoError(t, err)
+	require.Len(t, before, 2)
+
+	for _, seconds := range []int64{299, maxSeconds + 1, 18446744674} {
+		_, err := scheduler.ScheduleWakeLoop(fx.ctx, "sess-1", seconds, "invalid", nil, nil)
+		require.Error(t, err, "every_seconds=%d", seconds)
+	}
+	after, err := fx.store.ListSchedules(fx.ctx, "sess-1")
+	require.NoError(t, err)
+	require.Len(t, after, 2, "invalid seconds must not insert a schedule")
+	require.Equal(t, []string{before[0].ID, before[1].ID}, []string{after[0].ID, after[1].ID})
+}
