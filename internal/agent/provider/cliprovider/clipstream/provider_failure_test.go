@@ -123,10 +123,40 @@ func TestCLIFailureNoFinalEvent(t *testing.T) {
 			}
 		}
 	}
-	// A wrapped final line still ends the turn.
-	got, finish := runFailureScript(t, "claude", `{"type":"result","result":"cut`, "", 0, false)
-	if got != nil || !finish {
-		t.Fatalf("wrapped result: finish=%v error=%v", finish, got)
+}
+
+// Revert: drop `cut &&` and what follows it from the claude and gemini conditions.
+func TestCLIFailureTruncatedResults(t *testing.T) {
+	for _, name := range []string{"claude", "qwen", "gemini"} {
+		for line, want := range map[string]string{
+			`{"type":"result","result":"cut`:             "failure: cut",
+			`{"type":"result","error":"boom`:             "failure: boom",
+			`{"type":"result","error":{"message":"bo\u0`: "failure: bo",
+			`{"type":"result","usage":{"secret":"x`:      "failure: the final event of the CLI is cut",
+		} {
+			got, finish := runFailureScript(t, name, line, "", 0, false)
+			collapsed := ""
+			if got != nil {
+				collapsed = strings.Join(strings.Fields(got.Error()), " ")
+			}
+			if got == nil || finish || !strings.Contains(collapsed, want) {
+				t.Errorf("%s %s: finish=%v error=%q", name, line, finish, collapsed)
+			}
+		}
+	}
+}
+
+// Revert: make a cut event a failure whatever its complete part says.
+func TestCLITruncatedSuccessStaysSuccess(t *testing.T) {
+	for name, line := range map[string]string{
+		"claude": `{"type":"result","subtype":"success","is_error":false,"result":"a long answer cut by the termi`,
+		"qwen":   `{"type":"result","subtype":"success","is_error":false,"result":"a long answer cut by the termi`,
+		"gemini": `{"type":"error","severity":"error","message":"retried"}` + "\n" + `{"type":"result","status":"success","stats":{"total`,
+		"codex":  `{"type":"turn.completed","usage":{"input_tok`,
+	} {
+		if got, finish := runFailureScript(t, name, line, "", 0, false); got != nil || !finish {
+			t.Errorf("%s: finish=%v error=%v", name, finish, got)
+		}
 	}
 }
 
@@ -236,6 +266,67 @@ func TestCLIFailureBounds(t *testing.T) {
 	var transientPE *fantasy.ProviderError
 	if finish || got == nil || errors.As(got, &transientPE) {
 		t.Fatalf("late transient did not veto quota mapping: finish=%v err=%v", finish, got)
+	}
+}
+
+// Revert: return "", false from cliFailureText for every cut event.
+func TestCLIFailureCodexTurnFailedAnyShape(t *testing.T) {
+	for line, want := range map[string]string{
+		`{"type":"turn.failed","error":{"message":"cut`:                       "failure: cut",
+		`{"error":{"message":"boom"},"type":"turn.failed","result":{}}`:       "failure: boom",
+		`{"type":"turn.failed","message":["odd"],"error":{"message":"boom"}}`: "failure: boom",
+	} {
+		partial := `{"type":"item.completed","item":{"type":"agent_message","text":"partial answer"}}` + "\n"
+		got, finish := runFailureScript(t, "codex", partial+line, "", 0, false)
+		if got == nil || finish || !strings.Contains(strings.Join(strings.Fields(got.Error()), " "), want) {
+			t.Errorf("%s: finish=%v error=%v", line, finish, got)
+		}
+	}
+}
+
+// Revert: return "", false from cliFailureText for every cut event.
+func TestCLIFailureOverlongMessage(t *testing.T) {
+	line := `{"type":"turn.failed","error":{"message":"quota reached ` + strings.Repeat("x", 33<<20) + `"}}`
+	got, finish := runFailureScript(t, "codex", line, "", 0, false)
+	collapsed := ""
+	if got != nil {
+		collapsed = strings.Join(strings.Fields(got.Error()), " ")
+	}
+	if got == nil || finish || !strings.Contains(collapsed, "quota reached") {
+		t.Fatalf("overlong failure context lost: finish=%v error=%q", finish, collapsed)
+	}
+}
+
+// Revert: accept every status other than "error".
+func TestCLIFailureUnknownResultOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		name, line, want string
+	}{
+		{"gemini", `{"type":"result","status":"partial"}`, "result status partial"},
+		{"claude", `{"type":"result","status":"partial"}`, "result status partial"},
+		{"qwen", `{"type":"result","status":"partial"}`, "result status partial"},
+	} {
+		got, finish := runFailureScript(t, tc.name, tc.line, "", 0, false)
+		collapsed := ""
+		if got != nil {
+			collapsed = strings.Join(strings.Fields(got.Error()), " ")
+		}
+		if got == nil || finish || !strings.Contains(collapsed, tc.want) {
+			t.Errorf("%s %s: finish=%v error=%q", tc.name, tc.line, finish, collapsed)
+		}
+	}
+}
+
+// Revert: provider_failure.go: restore lower := strings.ToLower(text) instead of lowerASCII(text).
+func TestCLIFailureUnicodeBoundsDoesNotPanic(t *testing.T) {
+	text := strings.Repeat("Ⱥ", 4096) + " quota"
+	got, finish := runFailureScript(t, "claude", failureEvent("claude", text), "", 0, false)
+	collapsed := ""
+	if got != nil {
+		collapsed = strings.Join(strings.Fields(got.Error()), " ")
+	}
+	if got == nil || finish || !strings.Contains(collapsed, "quota") {
+		t.Fatalf("finish=%v error=%q", finish, collapsed)
 	}
 }
 
