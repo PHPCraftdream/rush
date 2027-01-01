@@ -143,6 +143,22 @@ func TestReadAllStates(t *testing.T) {
 	}
 }
 
+func TestSummarizeExcludesStaleFromLiveAndKeepsHistory(t *testing.T) {
+	// Breaking line: count Alive without excluding State stale; reused PIDs inflate Live.
+	es := []Entry{
+		{Alive: true, State: "stale", Models: map[string]*model{"p/m": {Provider: "p", Model: "m", Requests: 2, Input: 10}}},
+		{Alive: true, State: "idle", Models: map[string]*model{"p/m": {Provider: "p", Model: "m", Requests: 3, Output: 4}}},
+	}
+	summaries := Summarize(es)
+	if len(summaries) != 1 {
+		t.Fatalf("summaries=%+v; want one model", summaries)
+	}
+	got := summaries[0]
+	if got.Live != 1 || got.Entries != 2 || got.Requests != 5 || got.Input != 10 || got.Output != 4 {
+		t.Fatalf("summary=%+v; want one live of two entries and all historical counters", got)
+	}
+}
+
 func TestProcinfoTriStateSelfAndDeadChild(t *testing.T) {
 	requireStartTokens(t)
 	alive, token, known := procinfo.Probe(os.Getpid())

@@ -330,7 +330,7 @@ func Summarize(es []Entry) []ModelSummary {
 				m[k] = s
 			}
 			s.Entries++
-			if e.Alive {
+			if e.Alive && e.State != "stale" {
 				s.Live++
 			}
 			s.Requests += x.Requests
