@@ -80,7 +80,8 @@ func loadLocked() (*ProjectList, error) {
 	}
 	for i := range list.Projects {
 		project := &list.Projects[i]
-		if project.DataDir == "" || filepath.IsAbs(project.DataDir) {
+		// A rooted path without a drive is not relative to the project.
+		if project.DataDir == "" || filepath.IsAbs(project.DataDir) || os.IsPathSeparator(project.DataDir[0]) {
 			continue
 		}
 		base := project.Path

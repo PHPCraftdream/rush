@@ -271,9 +271,6 @@ func RelinkProject(oldRoot, newRoot string) error {
 		return pointerErr
 	}
 	if pointed != "" {
-		if storeRelinked(pointed) {
-			return nil // relinked before; the old root may have a new store since
-		}
 		oldInfo, oldErr := os.Stat(oldData)
 		if oldErr != nil && !errors.Is(oldErr, os.ErrNotExist) {
 			return oldErr

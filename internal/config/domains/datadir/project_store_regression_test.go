@@ -52,8 +52,6 @@ func TestUserProjectStoreMovesAsideFromRelinkedStore(t *testing.T) {
 	err = ValidateCentralStore(oldRoot, oldStore)
 	require.ErrorIs(t, err, ErrRelinked)
 
-	require.NoError(t, RelinkProject(oldRoot, newRoot), "a repeated relink is not a conflict with the new store")
-
 	secondRoot := t.TempDir()
 	secondPointer := filepath.Join(secondRoot, ".rush", projectStorePointer)
 	require.NoError(t, os.MkdirAll(filepath.Dir(secondPointer), 0o700))
