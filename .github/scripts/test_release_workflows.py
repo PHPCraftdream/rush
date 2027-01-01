@@ -155,11 +155,11 @@ class CoverageWorkflowTests(unittest.TestCase):
         gate = (ROOT / ".github/scripts/ci_gate_decide.py").read_text(encoding="utf-8")
         self.assertIn('for part in ("core", "app", "app-config")', gate)
 
-    # Revert-check: giving both parts the same half leaves tests unrun and fails this.
+    # Revert-check: giving both parts -run leaves tests unrun and fails this.
     def test_race_halves_of_app_cover_every_test(self):
         job = self.read("ci-tests.yml").split("\n  race-ubuntu:\n", 1)[1]
-        self.assertIn("HALF: ${{ matrix.part == 'app' && '0' || '1' }}", job)
-        self.assertIn("NR % 2 == half", job)
+        self.assertIn("SELECT: ${{ matrix.part == 'app' && '-run' || '-skip' }}", job)
+        self.assertIn('-timeout 30m "$SELECT" "^($(paste', job)
 
     # Revert-check: deleting any of these steps fails this.
     def test_hook_selftests_run_in_ci(self):

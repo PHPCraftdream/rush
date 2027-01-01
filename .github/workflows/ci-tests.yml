@@ -447,19 +447,20 @@ jobs:
         run: |
           f="$GROUP_DIR/r-jobbatch-batchlab.txt"; [ -s "$f" ] || exit 0
           go test -race -short -failfast -timeout 15m $(cat "$f")
-      # Every second test of the sorted source list; the two parts together run all.
+      # app runs every second test of the sorted source list, app-config skips exactly
+      # those: a name this pattern does not see (Fuzz, Example, non-ASCII) still runs.
       - name: go test -race -short -failfast (half of the internal/app root)
         shell: bash
         env:
-          HALF: ${{ matrix.part == 'app' && '0' || '1' }}
+          SELECT: ${{ matrix.part == 'app' && '-run' || '-skip' }}
         run: |
           set -euo pipefail
           f="$GROUP_DIR/r-app-root.txt"; [ -s "$f" ] || exit 0
           names="$(sed -n -E 's/^func (Test[A-Za-z0-9_]+)\(.*/\1/p' internal/app/*_test.go \
-            | sed '/^TestMain$/d' | LC_ALL=C sort -u | awk -v half="$HALF" 'NR % 2 == half')"
+            | sed '/^TestMain$/d' | LC_ALL=C sort -u | awk 'NR % 2 == 0')"
           [ -n "$names" ] || { echo "::error::no internal/app tests were extracted"; exit 1; }
-          echo "$(wc -l <<<"$names") tests"
-          go test -race -short -failfast -timeout 30m -run "^($(paste -sd'|' <<<"$names"))\$" ./internal/app
+          echo "$SELECT $(wc -l <<<"$names") tests"
+          go test -race -short -failfast -timeout 30m "$SELECT" "^($(paste -sd'|' <<<"$names"))\$" ./internal/app
       - name: go test -race -short -failfast (everything else selected for race)
         shell: bash
         run: |

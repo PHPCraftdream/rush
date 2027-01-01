@@ -179,6 +179,7 @@ def prepare_cli(args):
     plan = promote_plan(plan, graphs, policy, args.force_full)
     changed = []
     if args.base and args.head:
+        # --no-renames: a file moved out of web/ must list its old path too.
         # NUL-separated and byte-decoded UTF-8 so non-ASCII paths arrive
         # verbatim: plain `git diff --name-only` applies core.quotePath and
         # the locale codec would mangle e.g. "web/src/café.ts" into
@@ -186,7 +187,7 @@ def prepare_cli(args):
         # the bytes with text=True/ascii locale at ci_gate_decide.py line
         # ~161 makes test_web_changed_non_ascii_path_nul_separated fail).
         raw = subprocess.run(
-            ["git", "diff", "--name-only", "-z", args.base, args.head],
+            ["git", "diff", "--name-only", "--no-renames", "-z", args.base, args.head],
             check=True, capture_output=True,
         ).stdout
         changed = [x for x in raw.decode("utf-8", "surrogateescape").split("\0") if x]
