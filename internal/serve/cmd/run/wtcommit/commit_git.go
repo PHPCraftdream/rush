@@ -358,8 +358,8 @@ func headSHA(ctx context.Context, wt string) (string, error) {
 	return gitcmd.In(ctx, wt, "rev-parse", "HEAD")
 }
 
-// currentBranch returns the checked-out branch name of wt (the literal
-// "HEAD" when detached).
+// currentBranch resolves HEAD symbolically and returns a short branch name.
 func currentBranch(ctx context.Context, wt string) (string, error) {
-	return gitcmd.In(ctx, wt, "rev-parse", "--abbrev-ref", "HEAD")
+	branch, err := gitcmd.In(ctx, wt, "symbolic-ref", "--quiet", "HEAD")
+	return strings.TrimPrefix(branch, "refs/heads/"), err
 }

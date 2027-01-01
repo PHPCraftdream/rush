@@ -7,6 +7,7 @@ package wtcommit
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -181,12 +182,14 @@ func compileExcludeGlobs(globs []string) ([]excludeGlob, error) {
 
 // compileOneExcludeGlob translates one glob into an anchored regexp.
 func compileOneExcludeGlob(glob string) (*regexp.Regexp, error) {
+	if !utf8.ValidString(glob) {
+		return nil, fmt.Errorf("glob is not valid UTF-8")
+	}
 	var b strings.Builder
 	b.WriteString(`\A`)
-	i := 0
-	for i < len(glob) {
-		c := glob[i]
-		switch c {
+	for i := 0; i < len(glob); {
+		r, size := utf8.DecodeRuneInString(glob[i:])
+		switch r {
 		case '*':
 			if i+1 < len(glob) && glob[i+1] == '*' {
 				if i+2 < len(glob) && glob[i+2] == '/' {
@@ -197,13 +200,13 @@ func compileOneExcludeGlob(glob string) (*regexp.Regexp, error) {
 					b.WriteString(`.*`)
 					i += 2
 				}
-				continue
+			} else {
+				b.WriteString(`[^/]*`)
+				i += size
 			}
-			b.WriteString(`[^/]*`)
-			i++
 		case '?':
 			b.WriteString(`[^/]`)
-			i++
+			i += size
 		case '[':
 			end := strings.IndexByte(glob[i+1:], ']')
 			if end < 0 {
@@ -215,12 +218,14 @@ func compileOneExcludeGlob(glob string) (*regexp.Regexp, error) {
 				b.WriteString("^")
 				class = class[1:]
 			}
-			b.WriteString(regexp.QuoteMeta(class))
+			for _, classRune := range class {
+				b.WriteString(regexp.QuoteMeta(string(classRune)))
+			}
 			b.WriteString("]")
 			i += end + 2
 		default:
-			b.WriteString(regexp.QuoteMeta(string(c)))
-			i++
+			b.WriteString(regexp.QuoteMeta(glob[i : i+size]))
+			i += size
 		}
 	}
 	b.WriteString(`\z`)
@@ -340,21 +345,19 @@ func archiveStamps(dir, id string) []time.Time {
 }
 
 // lastRunSelection builds the staging selection from the lane session's
-// last run envelope: exactly changed_files paths (plus rename sources)
-// and deleted_files paths. The envelope is resolved via cliout, checked
-// for staleness, synthesized emptiness, missing lists and truncation,
-// and every path is validated, checked against .gitignore, expanded when
-// it names a directory, and dropped when it neither exists nor is
-// tracked. Exclude globs are applied last.
+// last run envelope at <mainRoot>/.rush/stdin/<slug>.out: exactly changed_files
+// paths (plus rename sources) and deleted_files paths. It checks staleness,
+// synthesized emptiness, missing lists and truncation, and validates every path.
+// Exclude globs are applied last.
 func lastRunSelection(
-	ctx context.Context, slug, wt string, globs []excludeGlob,
+	ctx context.Context, slug, mainRoot, wt string, globs []excludeGlob,
 ) ([]string, error) {
-	path, err := cliout.ResolveEnvelopePath(slug)
-	if err != nil {
-		return nil, fmt.Errorf("--from-last-run: %w", err)
-	}
+	path := filepath.Join(mainRoot, ".rush", "stdin", slug+".out")
 	_, env, m, err := cliout.LoadEnvelope(path)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("--from-last-run: no envelope for session %q: %w", slug, err)
+		}
 		return nil, fmt.Errorf("--from-last-run: %w", err)
 	}
 	session := env.SessionID

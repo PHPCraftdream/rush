@@ -126,6 +126,21 @@ func TestChangedFiles_UntrackedUnknownReportsAll(t *testing.T) {
 	require.Contains(t, r.Warnings[0], "untracked")
 }
 
+func TestReviewEvidence_TrackedDirtyContentChangedWithoutNumstatChange(t *testing.T) {
+	// Regression: relying on status and numstat alone hides a same-line-count tracked rewrite from reviewer evidence.
+	dir := committedRepo(t)
+	writeRepoFile(t, dir, "tracked.txt", "one\n")
+	basis := CaptureReviewBasis(context.Background(), dir, true, "do it", time.Now())
+	writeRepoFile(t, dir, "tracked.txt", "two\n")
+
+	out := BuildReviewEvidence(basis, ReadGitSnapshot(context.Background(), dir), nil, nil)
+	_, rest, ok := strings.Cut(out, "changed_during_run:\n")
+	require.True(t, ok)
+	changed, _, ok := strings.Cut(rest, "dirty_before_run:\n")
+	require.True(t, ok)
+	require.Equal(t, "   M tracked.txt 1\t1\n", changed)
+}
+
 func TestReviewEvidence_UntrackedOnlyWhatTheRunTouched(t *testing.T) {
 	dir := committedRepo(t)
 	writeRepoFile(t, dir, "olddir/keep.txt", "keep\n")

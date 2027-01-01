@@ -225,6 +225,49 @@ func TestIsGitIgnored(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestResolveCommitUsesExplicitBranchRef(t *testing.T) {
+	t.Parallel()
+	// Breaking change: calling rev-parse with topic instead of refs/heads/topic resolves the shadowing tag.
+	root := testRepo(t, "resolve")
+	ctx := context.Background()
+	testGit(t, root, "branch", "topic")
+	lane := testGit(t, root, "rev-parse", "refs/heads/topic")
+	testGit(t, root, "commit", "--allow-empty", "-q", "-m", "advance")
+	testGit(t, root, "tag", "topic", "HEAD")
+	tag, err := ResolveCommit(ctx, root, "refs/tags/topic")
+	require.NoError(t, err)
+	require.NotEqual(t, lane, tag, "the tag must actually shadow the short branch name")
+
+	got, err := ResolveCommit(ctx, root, "refs/heads/topic")
+	require.NoError(t, err)
+	require.Equal(t, lane, got)
+	_, err = ResolveCommit(ctx, root, "refs/heads/missing")
+	require.Error(t, err)
+}
+
+func TestHasMergeHeadTracksState(t *testing.T) {
+	t.Parallel()
+	// Breaking change: treating an existing MERGE_HEAD as absent reports an unfinished merge complete.
+	root := testRepo(t, "merge-state")
+	ctx := context.Background()
+	base := testGit(t, root, "symbolic-ref", "--short", "HEAD")
+	testGit(t, root, "checkout", "-q", "-b", "topic")
+	require.NoError(t, os.WriteFile(filepath.Join(root, "lane.txt"), []byte("lane\n"), 0o644))
+	testGit(t, root, "add", "lane.txt")
+	testGit(t, root, "commit", "-q", "-m", "lane")
+	testGit(t, root, "checkout", "-q", base)
+	testGit(t, root, "merge", "--no-commit", "--no-ff", "refs/heads/topic")
+
+	inProgress, err := HasMergeHead(ctx, root)
+	require.NoError(t, err)
+	require.True(t, inProgress)
+	testGit(t, root, "merge", "--abort")
+	testGit(t, root, "tag", "MERGE_HEAD") // a revision lookup would find this
+	inProgress, err = HasMergeHead(ctx, root)
+	require.NoError(t, err)
+	require.False(t, inProgress)
+}
+
 func TestCommandArgvFSMonitorAndHooks(t *testing.T) {
 	for _, args := range [][]string{
 		{"status"},

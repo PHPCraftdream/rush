@@ -52,7 +52,7 @@ func removeGitBranch(ctx context.Context, dir, branch string, force bool) error 
 	if force {
 		flag = "-D"
 	}
-	_, err := GitIn(ctx, dir, "branch", flag, branch)
+	_, err := GitIn(ctx, dir, "branch", flag, "--", branch)
 	return err
 }
 
