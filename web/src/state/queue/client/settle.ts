@@ -68,8 +68,9 @@ export const applyReceipt = (state: OpState, p: QueueReceiptPayload): ReceiptAct
   if (p.outcome === "accepted" || p.outcome === "dispatched") {
     state.refusal = undefined;
   } else if (p.outcome !== "uncertain") {
-    state.refusal = { outcome: p.outcome, error: p.error ?? p.outcome, itemId: p.itemId };
-    retain(state, op);
+    const refusal = { outcome: p.outcome, error: p.error ?? p.outcome, itemId: p.itemId };
+    state.refusal = refusal;
+    retain(state, op, undefined, refusal);
   }
   return { kind: "settled", opID: op.opID };
 };

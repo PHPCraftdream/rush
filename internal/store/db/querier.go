@@ -176,7 +176,7 @@ type Querier interface {
 	// Their held refs go first, while the intent still names them.
 	CancelWebQueueStoppedIntentRefs(ctx context.Context, arg CancelWebQueueStoppedIntentRefsParams) (int64, error)
 	CancelWebQueueStoppedIntents(ctx context.Context, arg CancelWebQueueStoppedIntentsParams) (int64, error)
-	// Any other lease without a matching pump row never started.
+	// Any other lease without a matching claimed pump row never started.
 	CancelWebQueueStoppedLeasedItems(ctx context.Context, arg CancelWebQueueStoppedLeasedItemsParams) (int64, error)
 	// Pending work (including confirmed priority interrupts) never ran.
 	CancelWebQueueStoppedPendingItems(ctx context.Context, arg CancelWebQueueStoppedPendingItemsParams) (int64, error)
@@ -911,8 +911,7 @@ type Querier interface {
 	// leased -> executing guarded on the attempt fence. 0 rows means the lease
 	// was superseded (execution must not start; plan 3.1 fresh identity rule).
 	MarkWebQueueExecutionStarted(ctx context.Context, arg MarkWebQueueExecutionStartedParams) (int64, error)
-	// The pump row will be deleted with the other stop signals; preserve any
-	// ordinary lease identity as the possibly-started marker.
+	// Preserve only a claimed execution; a promoted pending row never started.
 	MarkWebQueueStoppedExecutions(ctx context.Context, arg MarkWebQueueStoppedExecutionsParams) (int64, error)
 	// Returns the row id of an enabled "always allow" rule that matches the
 	// given (sessionID, toolName, action, path) tuple, or sql.ErrNoRows.

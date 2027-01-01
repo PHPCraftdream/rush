@@ -18,6 +18,7 @@ import type {
   WireAttachment,
 } from "./wire.ts";
 import type { AttachmentDescriptor } from "./wire.ts";
+import { isAttachmentCountWithinLimit } from "../../../domain/attachmentLimit/isAttachmentCountWithinLimit.ts";
 
 export type {
   AttachmentDescriptor,
@@ -73,6 +74,7 @@ interface SessionState {
   error?: string;
   refusal?: QueueRefusal;
   rejected: RejectedDraft[];
+  restoredDraft?: RejectedDraft;
   pending: Map<string, Op>;
   recovery: Recovery;
   probeID?: string;
@@ -90,9 +92,11 @@ interface FrameReg {
   opID?: string;
   /** Snapshot correlation: generation plus expected continuation token. */
   page?: PageCorr;
+  sentAt?: number;
 }
 
 const PROTOCOL = 1;
+const SNAPSHOT_PATIENCE_MS = 15_000;
 
 /**
  * Converts a composer attachment to the wire descriptor: the legacy `data`
@@ -113,6 +117,12 @@ const copyInput = (a: WireAttachment): WireAttachment => ({ fileName: a.fileName
 
 /** A foldable row: eligible rows only (plan §4.3). */
 const isSendable = (item: QueueItem): boolean => item.state === "pending";
+
+const addAttachments = (sum: number, row: QueueItem): number => sum + (row.attachments?.length ?? 0);
+
+/** The server counts the attachments of the folded rows and of the draft as one message. */
+const fitsTogether = (rows: readonly QueueItem[], attachments: readonly WireAttachment[]): boolean =>
+  isAttachmentCountWithinLimit(rows.reduce(addAttachments, attachments.length));
 
 const toRef = (item: QueueItem): { itemId: string; expectRevision: number } => ({
   itemId: item.id,
@@ -150,13 +160,7 @@ export class QueueClient {
   private selected?: string;
   private counter = 0;
 
-  /**
-   * Builds a client over the given transport callbacks.
-   *
-   * @param send - writes one frame, false when offline
-   * @param blocked - reports a UI-blocked session
-   * @param changed - notifies view owners of any state change
-   */
+  /** Creates a client over transport, gate and change callbacks. */
   public constructor(send: SendFn, blocked: BlockedFn, changed: ChangedFn) {
     this.send = send;
     this.blockedFn = blocked;
@@ -206,11 +210,7 @@ export class QueueClient {
     this.changed();
   }
 
-  /**
-   * Selects the session this tab drives and starts its probe/refresh.
-   *
-   * @param sessionID - the session to select
-   */
+  /** Selects and refreshes one session. */
   public select(sessionID: string): void {
     this.selected = sessionID;
     // An explicit selection retries a failed probe at once. An owned session on an
@@ -300,13 +300,7 @@ export class QueueClient {
     }
   }
 
-  /**
-   * Whether the client owns the session; sticky once the correlated probe
-   * reply granted it, across disconnects.
-   *
-   * @param sessionID - the session to test
-   * @returns true when owned
-   */
+  /** Returns sticky ownership for a session. */
   public owns(sessionID: string): boolean {
     return this.owned.has(sessionID);
   }
@@ -345,6 +339,7 @@ export class QueueClient {
    * @returns whether the client took the draft
    */
   public enqueue(sessionID: string, content: string, attachments: readonly WireAttachment[]): boolean {
+    if (!isAttachmentCountWithinLimit(attachments.length)) return false;
     if (QUEUE_ROLLBACK || !this.owns(sessionID) || this.sessions.get(sessionID)?.probeUnsupported) return false;
     const state = this.session(sessionID);
     const opID = this.opID();
@@ -379,6 +374,7 @@ export class QueueClient {
     content: string,
     attachments: readonly WireAttachment[],
   ): boolean {
+    if (!isAttachmentCountWithinLimit(attachments.length)) return false;
     if (QUEUE_ROLLBACK || !this.owns(sessionID) || this.sessions.get(sessionID)?.probeUnsupported) return false;
     const state = this.session(sessionID);
     const target = state.activeTarget;
@@ -390,7 +386,9 @@ export class QueueClient {
       this.changed();
       return true;
     }
-    const refs = state.items.filter(isSendable).map(toRef);
+    const rows = state.items.filter(isSendable);
+    if (!fitsTogether(rows, attachments)) return false;
+    const refs = rows.map(toRef);
     const draft: Draft = { content, attachments: attachments.map(copyInput) };
     return this.sendFold(sessionID, mode, refs, draft, target, state);
   }
@@ -417,6 +415,7 @@ export class QueueClient {
     const state = this.session(sessionID);
     const clientOpId = this.opID();
     if (action === "edit") {
+      if (!isAttachmentCountWithinLimit(attachments.length)) return false;
       const payload: Record<string, unknown> = {
         sessionID,
         clientOpId,
@@ -452,6 +451,7 @@ export class QueueClient {
       mode: action,
     };
     if (action !== "idle") {
+      if (!fitsTogether(state.items.filter((row) => row.id === item.id), attachments)) return false;
       // Active modes need a live token; honest absence, never a guess.
       if (!state.activeTarget) return false;
       if (!state.capActive) return false;
@@ -465,12 +465,7 @@ export class QueueClient {
     return ok;
   }
 
-  /**
-   * Whether any session still holds LOCAL work: retained drafts or parked
-   * ops. Server-side items are not this client's work.
-   *
-   * @returns true when local work exists anywhere
-   */
+  /** Whether this client holds local drafts or pending operations. */
   public hasWork(): boolean {
     for (const state of this.sessions.values()) {
       if (state.rejected.length) return true;
@@ -489,20 +484,29 @@ export class QueueClient {
     return count;
   }
 
+  /** True while an answer to the last snapshot of a session may still come. */
+  private snapshotRecent(sessionID: string): boolean {
+    const since = Date.now() - SNAPSHOT_PATIENCE_MS;
+    for (const { sessionID: owner, sentAt } of this.frames.values()) {
+      if (owner === sessionID && sentAt !== undefined && sentAt > since) return true;
+    }
+    return false;
+  }
+
   /**
-   * Periodically refreshes the active session and owned sessions with pending
-   * work or a failed probe, and polls every sent pending op for its outcome.
-   * Missing receipts replay safely; only active-control stays open, not replayed.
+   * Periodically polls every sent op and refreshes the active session and owned
+   * sessions with work. A recent snapshot is left alone: asking again supersedes
+   * it, and with slow answers none would ever arrive.
    *
    * @param activeID - the active session, if any
    */
   public recoverOwned(activeID?: string | null): void {
     if (QUEUE_ROLLBACK) return;
-    if (activeID) this.refresh(activeID);
+    if (activeID && !this.snapshotRecent(activeID)) this.refresh(activeID);
     for (const sessionID of this.owned) {
       if (sessionID === activeID) continue;
       const state = this.sessions.get(sessionID);
-      if (state?.pending.size || state?.probeFailed) this.refresh(sessionID);
+      if ((state?.pending.size || state?.probeFailed) && !this.snapshotRecent(sessionID)) this.refresh(sessionID);
     }
     this.pollStatus();
     this.changed();
@@ -523,12 +527,27 @@ export class QueueClient {
     this.changed();
   }
 
-  /**
-   * Sends the read-only probe snapshot — always the first queue frame of a
-   * connection and the ownership attempt for one session.
-   *
-   * @param sessionID - the session to probe
-   */
+  /** Hands a rejected draft back to the composer of its session. */
+  public restoreDraft(sessionID: string, id: string): boolean {
+    const state = this.sessions.get(sessionID);
+    if (!state || state.restoredDraft) return false;
+    const draft = state.rejected.find((entry) => entry.id === id);
+    if (!draft) return false;
+    state.rejected = state.rejected.filter((entry) => entry.id !== id);
+    state.restoredDraft = { ...draft, attachments: draft.attachments.map(copyInput) };
+    this.changed();
+    return true;
+  }
+
+  /** Takes a restored draft once the session's composer is active. */
+  public takeRestoredDraft(sessionID: string): RejectedDraft | undefined {
+    const state = this.sessions.get(sessionID);
+    const draft = state?.restoredDraft;
+    if (state) state.restoredDraft = undefined;
+    return draft;
+  }
+
+  /** Sends the initial ownership probe. */
   private probe(sessionID: string): void {
     const state = this.session(sessionID);
     if (state.recovery.probing(state.probeID)) return;
@@ -540,7 +559,7 @@ export class QueueClient {
       return;
     }
     state.recovery.probeAt = Date.now();
-    this.frames.set(id, { sessionID, kind: "probe", page: corr });
+    this.frames.set(id, { sessionID, kind: "probe", page: corr, sentAt: Date.now() });
     this.supersedeStalePages(sessionID, id);
   }
 
@@ -559,18 +578,7 @@ export class QueueClient {
     }
   }
 
-  /**
-   * Sends one combined fold/send op, parking it with its exact payload when
-   * offline.
-   *
-   * @param sessionID - target session
-   * @param mode - idle | inject | interrupt
-   * @param refs - CAS item refs
-   * @param draft - the new draft
-   * @param target - the opaque active token
-   * @param state - the session state
-   * @returns true when sent or parked
-   */
+  /** Sends one combined active-control operation. */
   private sendFold(
     sessionID: string,
     mode: string,
@@ -671,7 +679,7 @@ export class QueueClient {
     const corr = state.pager.head();
     const ok = this.send("queue_snapshot", { sessionID }, keep);
     if (ok) {
-      this.frames.set(keep, { sessionID, kind: "snapshot", page: corr });
+      this.frames.set(keep, { sessionID, kind: "snapshot", page: corr, sentAt: Date.now() });
       this.supersedeStalePages(sessionID, keep);
     }
   }
@@ -726,7 +734,6 @@ export class QueueClient {
       if (state.negotiated) this.replayParked(p.sessionID);
     } else {
       if (action.kind === "settled") {
-        // The op settled: its outstanding frame registration goes with it.
         for (const [fid, fr] of this.frames) if (fr.opID === action.opID) this.frames.delete(fid);
       }
       if (this.owned.has(p.sessionID)) this.refresh(p.sessionID);
@@ -831,6 +838,7 @@ export class QueueClient {
         revision: 0,
         epoch: 0,
         rejected: [],
+        restoredDraft: undefined,
         pending: new Map(),
         recovery: new Recovery(),
         pager: new SnapshotPager(),
@@ -874,7 +882,7 @@ export class QueueClient {
     }
     const id = this.frameID();
     const ok = this.send(type, payload, id);
-    if (ok) this.frames.set(id, { sessionID, kind, opID, page: corr });
+    if (ok) this.frames.set(id, { sessionID, kind, opID, page: corr, sentAt: corr ? Date.now() : undefined });
     return ok;
   }
 

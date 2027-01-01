@@ -178,6 +178,7 @@ WHERE web_queue_items.session_id = ? AND web_queue_items.state = 'leased'
           SELECT 1 FROM session_run_queue r
           WHERE r.session_id = web_queue_items.session_id
             AND r.id = web_queue_items.execution_id
+            AND r.status = 'leased'
       )
   )
 `
@@ -187,7 +188,7 @@ type CancelWebQueueStoppedLeasedItemsParams struct {
 	SessionID string `json:"session_id"`
 }
 
-// Any other lease without a matching pump row never started.
+// Any other lease without a matching claimed pump row never started.
 func (q *Queries) CancelWebQueueStoppedLeasedItems(ctx context.Context, arg CancelWebQueueStoppedLeasedItemsParams) (int64, error) {
 	result, err := q.exec(ctx, q.cancelWebQueueStoppedLeasedItemsStmt, cancelWebQueueStoppedLeasedItems, arg.UpdatedAt, arg.SessionID)
 	if err != nil {
@@ -1167,6 +1168,7 @@ WHERE web_queue_items.session_id = ? AND web_queue_items.state = 'leased'
       SELECT 1 FROM session_run_queue r
       WHERE r.session_id = web_queue_items.session_id
         AND r.id = web_queue_items.execution_id
+        AND r.status = 'leased'
   )
 `
 
@@ -1175,8 +1177,7 @@ type MarkWebQueueStoppedExecutionsParams struct {
 	SessionID string `json:"session_id"`
 }
 
-// The pump row will be deleted with the other stop signals; preserve any
-// ordinary lease identity as the possibly-started marker.
+// Preserve only a claimed execution; a promoted pending row never started.
 func (q *Queries) MarkWebQueueStoppedExecutions(ctx context.Context, arg MarkWebQueueStoppedExecutionsParams) (int64, error) {
 	result, err := q.exec(ctx, q.markWebQueueStoppedExecutionsStmt, markWebQueueStoppedExecutions, arg.UpdatedAt, arg.SessionID)
 	if err != nil {

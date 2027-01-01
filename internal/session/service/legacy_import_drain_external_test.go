@@ -111,6 +111,41 @@ func TestLegacyImportNormalizedProcessingOutboxIsDrainedEndToEnd(t *testing.T) {
 	require.False(t, drainedAgain, "a second drain of the same id must report nothing to do")
 }
 
+// MUTATION: removing r.status = 'leased' marks promoted-but-unclaimed work executing.
+func TestPurgeCancelsPromotedPendingWebQueue(t *testing.T) {
+	ctx := t.Context()
+	conn := openSQLite(t, filepath.Join(t.TempDir(), "promoted-pending.db"))
+	require.NoError(t, migrater.Migrate(ctx, conn))
+	svc := session.NewService(db.New(conn), conn)
+	sess, err := svc.Create(ctx, "promoted but not claimed")
+	require.NoError(t, err)
+	store := queueplan.NewStore(queueplan.DefaultQuota())
+	item, err := store.Admit(ctx, conn, queueplan.Admit{SessionID: sess.ID, ClientOpID: "promoted-op", Content: "not started"})
+	require.NoError(t, err)
+	dispatch := queueplan.NewDispatcher(store, func(context.Context, string) (*sql.DB, func(), error) {
+		return conn, func() {}, nil
+	}, nil, nil)
+	promotion, promoted, err := dispatch.Promote(ctx, sess.ID)
+	require.NoError(t, err)
+	require.True(t, promoted)
+	require.Equal(t, []string{item.Item.ID}, promotion.ItemIDs)
+	var pumpStatus string
+	require.NoError(t, conn.QueryRowContext(ctx, `SELECT status FROM session_run_queue WHERE id = ?`, promotion.ExecutionID).Scan(&pumpStatus))
+	require.Equal(t, "pending", pumpStatus)
+	purged, err := svc.PurgeQueuedWorkForSession(ctx, sess.ID)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), purged.RunQueue)
+	var state, lastError string
+	require.NoError(t, conn.QueryRowContext(ctx,
+		`SELECT state, last_error FROM web_queue_items WHERE id = ?`, item.Item.ID).Scan(&state, &lastError))
+	require.Equal(t, queueplan.StateCanceled, state)
+	require.Equal(t, "session_stopped", lastError)
+	var outcome string
+	require.NoError(t, conn.QueryRowContext(ctx,
+		`SELECT outcome FROM web_queue_ops WHERE session_id = ? AND client_op_id = 'promoted-op'`, sess.ID).Scan(&outcome))
+	require.Equal(t, string(queueplan.OutcomeCanceled), outcome)
+}
+
 // Removing MarkWebQueueStoppedExecutions lets reconciliation requeue the lease.
 func TestPurgePreservesAmbiguousOrdinaryLeaseForReconciliation(t *testing.T) {
 	ctx := t.Context()

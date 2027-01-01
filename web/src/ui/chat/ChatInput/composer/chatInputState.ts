@@ -6,6 +6,10 @@ import { isAttachmentPayloadWithinLimit } from "../../../../domain/attachmentLim
 import type { PendingAttachment } from "../attachments/PendingAttachment";
 import type { ISkillsState } from "../../../../state/config/SkillsCarburetor";
 import { sessionsCarburetor } from "../../../../state/sessions/sessions";
+/** The server queue counts the folded queued messages too. */
+export const ATTACHMENT_COUNT_ERROR =
+  "The server takes at most 10 attachments per message, queued messages sent along included.";
+
 /** Shown when the draft plus attachments would not fit one frame. */
 export const PAYLOAD_BUDGET_ERROR =
   "Message exceeds the 19 MiB payload budget. Shorten the text or remove attachments before sending.";
@@ -22,6 +26,8 @@ export interface IChatInputState {
   text: string;
   attachments: PendingAttachment[];
   attachmentError: string;
+  /** True while a file of the open session is being read: sending waits. */
+  attachmentReading: boolean;
   /** -1 = live draft, 0..N-1 = a prompt from myPrompts (newest = 0). */
   histIdx: number;
   /**
