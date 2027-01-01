@@ -412,7 +412,7 @@ func TestCLIOfflineRoundTrip(t *testing.T) {
 		AssistantMessageID: "seed-assistant-1", ToolCallID: "seed-call-1", CallPosition: 1,
 		QuestionText: "Proceed with deploy?", OptionsJson: `["yes","no"]`,
 		RouteRevision: 1, Phase: resume.PhaseWaiting, CreatedAt: 100,
-		ExpiresAt: sql.NullInt64{Int64: 100 + resume.RouteTTLSeconds, Valid: true}, TimeFloor: 100,
+		ExpiresAt: sql.NullInt64{Int64: time.Now().Unix() + resume.RouteTTLSeconds, Valid: true}, TimeFloor: 100,
 		EndpointKind: resume.EndpointInvokingProcess, EndpointID: "human-operator",
 	})
 	require.NoError(t, err, "seed human question")
@@ -435,7 +435,7 @@ func TestCLIOfflineRoundTrip(t *testing.T) {
 		AssistantMessageID: "seed-assistant-2", ToolCallID: "seed-call-2", CallPosition: 1,
 		QuestionText: "Rotate keys?", OptionsJson: `[]`,
 		RouteRevision: 1, Phase: resume.PhaseWaiting, CreatedAt: 100,
-		ExpiresAt: sql.NullInt64{Int64: 100 + resume.RouteTTLSeconds, Valid: true}, TimeFloor: 100,
+		ExpiresAt: sql.NullInt64{Int64: time.Now().Unix() + resume.RouteTTLSeconds, Valid: true}, TimeFloor: 100,
 		EndpointKind: resume.EndpointParentBatch, EndpointID: "batch-cli-owner",
 	})
 	require.NoError(t, err, "seed session question")

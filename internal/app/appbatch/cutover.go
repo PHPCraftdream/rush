@@ -627,7 +627,7 @@ func waitRootOrPause(ctx context.Context, p BatchCLIParams, owner, root string, 
 					slog.Debug("app: batch question expiry will be retried", "err", err)
 				}
 			}
-			paused, err := handoffPausedRoot(ctx, p, owner, root)
+			paused, err := handoffPausedRoot(ctx, p, owner, root, now)
 			if err != nil || paused != nil {
 				return paused, err
 			}
@@ -637,7 +637,7 @@ func waitRootOrPause(ctx context.Context, p BatchCLIParams, owner, root string, 
 
 // handoffPausedRoot hands a paused root to the handoff owner. A nil result
 // with a nil error means the root is not quiescent yet.
-func handoffPausedRoot(ctx context.Context, p BatchCLIParams, owner, root string) (*LocalResumeResult, error) {
+func handoffPausedRoot(ctx context.Context, p BatchCLIParams, owner, root string, now func() int64) (*LocalResumeResult, error) {
 	writer, read, release, err := ownerDB(ctx, p, owner)
 	if err != nil {
 		return nil, err
@@ -679,14 +679,17 @@ func handoffPausedRoot(ctx context.Context, p BatchCLIParams, owner, root string
 			res.State = jobbatch.State(node.State)
 		}
 	}
-	res.Questions, res.Answered, res.QuestionsErr = pausedQuestions(ctx, writer, root)
+	res.Questions, res.Answered, res.QuestionsErr = pausedQuestions(ctx, writer, root, now)
 	return res, nil
 }
 
 // pausedQuestions lists the operator's still unanswered questions; answered
 // reports that no question of the root waits any more. A failed read is an
 // error, not an empty list.
-func pausedQuestions(ctx context.Context, writer *sql.DB, root string) (out []LocalQuestion, answered bool, err error) {
+func pausedQuestions(ctx context.Context, writer *sql.DB, root string, now func() int64) (out []LocalQuestion, answered bool, err error) {
+	if now == nil {
+		now = nowUnix
+	}
 	var waiting int
 	err = writer.QueryRowContext(ctx,
 		`SELECT count(*) FROM batch_questions WHERE root_id = ? AND phase = ?`,
@@ -703,7 +706,7 @@ func pausedQuestions(ctx context.Context, writer *sql.DB, root string) (out []Lo
 	if err != nil {
 		return nil, answered, err
 	}
-	qs, _, err := ReadLocalRootQuestions(ctx, writer, scope, root, resume.LocalInboxMax)
+	qs, _, err := readLocalRootQuestionsAt(ctx, writer, scope, root, resume.LocalInboxMax, now())
 	if err != nil {
 		return nil, answered, err
 	}

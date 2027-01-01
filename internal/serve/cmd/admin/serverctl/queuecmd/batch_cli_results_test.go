@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/json"
+	"os"
 	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
 	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/session/batch/portable"
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
 	"github.com/PHPCraftdream/rush/internal/store/db"
@@ -53,6 +55,106 @@ func TestBatchRunResultIncludesEveryLeafOutcome(t *testing.T) {
 }
 
 func dbString(s string) sql.NullString { return sql.NullString{String: s, Valid: true} }
+
+// Fails if resume.ErrExpired or sessionbatch.ErrBatchControlStale leaves the conflict case of classifyBatchAnswerError.
+func TestBatchAnswerExpiredAndStoppedFirstAnswersAreConflict(t *testing.T) {
+	forceQueuecmdPrincipalChecked(t, &batchLocalPrincipalChecked, func() (resume.RoutePrincipal, error) {
+		return resume.RoutePrincipal{Kind: "human", ID: "operator"}, nil
+	})
+	for _, tc := range []struct {
+		name    string
+		expires int64
+		stop    bool
+		want    error
+	}{
+		{name: "expired", expires: 150, want: resume.ErrExpired},
+		{name: "stopped", stop: true, want: sessionbatch.ErrBatchControlStale},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			conn, err := db.Connect(ctx, dir)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, db.ReleaseConn(conn)) })
+			queries := db.New(conn)
+			_, err = queries.CreateSession(ctx, db.CreateSessionParams{ID: "owner", Title: "owner"})
+			require.NoError(t, err)
+			_, err = queries.CreateSession(ctx, db.CreateSessionParams{ID: "child", Title: "child"})
+			require.NoError(t, err)
+			store := sessionbatch.NewBatchStore(conn)
+			reservation, err := store.Reserve(ctx, sessionbatch.BatchReservation{
+				Owner: "owner", Host: "host", RunnerID: "runner", ToolCallID: "root-call", InputHash: "root-hash", Sequence: 1,
+				Root: sessionbatch.BatchReservationNode{Values: db.ReserveBatchNodeParams{
+					Kind: "batch", Mode: dbString("parallel"), State: "running", ControlState: "none",
+				}, Children: []sessionbatch.BatchReservationNode{{Values: db.ReserveBatchNodeParams{
+					Kind: "task", TaskKind: dbString("agent"), State: "running", ControlState: "none", Token: 1,
+					ChildSessionID: dbString("child"),
+				}}}},
+			})
+			require.NoError(t, err)
+			root, node := reservation.Snapshot.Root.RootID, reservation.Snapshot.Nodes[1].NodeID
+			phase, cause := "", ""
+			if tc.stop {
+				_, err = conn.ExecContext(ctx, `INSERT INTO batch_adoptions
+(root_id, epoch, claim_host_id, state, dispatch_host_id, dispatch_epoch, created_at, updated_at)
+VALUES (?, 1, ?, 'claimed', '', 0, 100, 100)`, root, portable.HandoffClaimHost)
+				require.NoError(t, err)
+			}
+			callID := "question-call"
+			assistantID := "assistant-" + callID
+			_, err = queries.CreateMessage(ctx, db.CreateMessageParams{
+				ID: assistantID, SessionID: "child", Role: "assistant",
+				Parts: `[{"type":"tool_call","data":{"id":"question-call","name":"question","input":"{}","provider_executed":false,"finished":true}}]`,
+			})
+			require.NoError(t, err)
+			ask := resume.Ask{
+				RootID: root, NodeID: node, OwnerSessionID: "owner", Token: 1, AttemptOrdinal: 1,
+				ChildSessionID: "child", AssistantMessageID: assistantID, ToolCallID: callID,
+				CallPosition: 0, QuestionText: "Proceed?", RouteRevision: 1,
+				RoutePrincipalKind: "human", RoutePrincipalID: "operator", RouteReason: "initial",
+				EndpointKind: resume.EndpointParentBatch, CreatedAt: 100, ExpiresAt: tc.expires,
+			}
+			marker := "[batch-question node=" + node + " token=1 sequence=1 depth=1 child=child]\n"
+			require.NoError(t, store.BatchPublishQuestion(ctx, "owner", node, 1, marker, marker+"Proceed?", ask))
+			require.NoError(t, db.New(conn).InsertBatchParkImagesTx(ctx, "owner", root, 1, []db.BatchParkImageRow{{
+				NodeID: node, Token: 1, Seq: 1, Kind: "park_acknowledged",
+				State: db.BatchParkImageState{Phase: resume.PhaseWaiting, QuestionToken: 1, Charged: false, Quiesced: true}, ProjectionSequence: 1,
+			}}))
+			if tc.stop {
+				req := portable.StopRequest{OwnerSessionID: "owner", RootID: root, NodeID: node, RequestID: "test-stop", Now: 200, Ownership: portable.StopOwnershipHandedOff}
+				_, err = portable.StopAndProjectParkedRoot(ctx, conn, req)
+				require.NoError(t, err)
+				require.NoError(t, conn.QueryRowContext(ctx, `SELECT phase FROM batch_questions WHERE root_id=? AND node_id=?`, root, node).Scan(&phase))
+				require.Equal(t, resume.PhaseCancelled, phase)
+				require.NoError(t, conn.QueryRowContext(ctx, `SELECT cause FROM batch_nodes WHERE node_id=?`, node).Scan(&cause))
+				require.Equal(t, "stop", cause)
+			}
+
+			read, write, err := os.Pipe()
+			require.NoError(t, err)
+			_, err = write.Write([]byte("yes"))
+			require.NoError(t, err)
+			require.NoError(t, write.Close())
+			oldStdin := os.Stdin
+			os.Stdin = read
+			t.Cleanup(func() { os.Stdin = oldStdin; _ = read.Close() })
+			cmd := NewBatchAnswerCmd()
+			ensureRootFlagStandIns(cmd, dir)
+			cmd.SetArgs([]string{root, node, "--token", "1", "--sequence", "1", "--route-revision", "1", "--stdin"})
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+			err = cmd.Execute()
+			var refusal *batchAnswerError
+			require.ErrorAs(t, err, &refusal, out.String())
+			require.ErrorIs(t, err, tc.want)
+			require.Equal(t, 7, refusal.ExitCode())
+			require.Equal(t, "conflict", refusal.reason)
+			var answerCount int
+			require.NoError(t, conn.QueryRowContext(ctx, `SELECT count(*) FROM batch_answers`).Scan(&answerCount))
+			require.Zero(t, answerCount, "a refused first answer writes no receipt")
+		})
+	}
+}
 
 // TestBatchRunLeafResultJSONShape pins the literal JSON bytes of the
 // `rush batch run --json` leaf object (G4 LegacyOutputContract, #277 FIX-CLI-OUT):

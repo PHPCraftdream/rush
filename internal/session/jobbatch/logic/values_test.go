@@ -96,6 +96,21 @@ func TestValuesWorkIsCharged(t *testing.T) {
 	require.Equal(t, DecisionError, p.EvaluateWithBudget(done, MaxStringBytes+100).Outcome)
 }
 
+// Breaking change: returning false,nil for a budget error lets !contains incorrectly succeed.
+func TestContainsPropagatesComparisonBudgetError(t *testing.T) {
+	target := strings.Repeat("a", 2048)
+	listed := "[" + strings.TrimSuffix(strings.Repeat(`"x",`, 40), ",") + "," + fmt.Sprintf("%q", target) + "]"
+	inputs, err := ParseInputs([]byte(fmt.Sprintf(`{"listed":%q,"target":%q}`, listed, target)))
+	require.NoError(t, err)
+	predicate := "!contains(fromJSON(inputs.listed), inputs.target)"
+	decision := bindConsumer(t, inputs, predicate).Evaluate(map[string]StatusValue{"p": Completed})
+	require.Equal(t, DecisionError, decision.Outcome)
+	require.Equal(t, "condition_error", decision.Reason)
+	var diagnostic *Diagnostic
+	require.ErrorAs(t, decision.Err, &diagnostic)
+	require.Equal(t, "limit_eval_work", diagnostic.Code)
+}
+
 // Each bound is checked at the limit and one over. Fails if that bound is
 // removed.
 func TestValuesLimits(t *testing.T) {
@@ -155,6 +170,33 @@ func TestValuesLimits(t *testing.T) {
 	}
 }
 
+// Breaking change: map[string]string decoding turns a published null into the declared empty string.
+func TestPublishedValuesMustBeStrings(t *testing.T) {
+	declared := `{"kind":{"source":"resource_type","type":"string"}}`
+	done := map[string]StatusValue{"p": Completed}
+	program := bindConsumer(t, "", "needs.p.outputs.kind == ''")
+	for _, tc := range []struct {
+		published string
+		want      Outcome
+	}{
+		{`{"kind":"skill"}`, Skip},
+		{`{"kind":""}`, Ready},
+		{`{"kind":null}`, DecisionError},
+		{`{"kind":false}`, DecisionError},
+		{`{"kind":0}`, DecisionError},
+		{`{"kind":[]}`, DecisionError},
+		{`{"kind":{}}`, DecisionError},
+		{`null`, DecisionError},
+		{`[]`, DecisionError},
+		{`{"kind":"skill","kind":"other"}`, DecisionError},
+	} {
+		err := CheckPublished(declared, tc.published)
+		decision := program.WithOutputs(map[string]string{"p": tc.published}).Evaluate(done)
+		require.Equal(t, tc.want == DecisionError, err != nil, tc.published)
+		require.Equal(t, tc.want, decision.Outcome, tc.published)
+	}
+}
+
 // A success publishes every declared alias or nothing. Fails if a missing fact
 // publishes a partial or empty value.
 func TestPublishOutputsAllOrNothing(t *testing.T) {
@@ -166,7 +208,7 @@ func TestPublishOutputsAllOrNothing(t *testing.T) {
 	require.NoError(t, CheckPublished(declared, published))
 	require.Error(t, CheckPublished(declared, `{"a":""}`))
 	for _, facts := range []string{
-		"", "null", `{}`, `{"other":"x"}`, `{"resource_type":1}`,
+		"", "null", `{}`, `{"other":"x"}`, `{"resource_type":1}`, `{"resource_type":null}`,
 		`{"resource_type":"` + strings.Repeat("a", MaxStringBytes+1) + `"}`,
 	} {
 		out, err := PublishOutputs(declared, facts, 0)

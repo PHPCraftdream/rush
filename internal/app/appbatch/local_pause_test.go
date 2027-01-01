@@ -410,6 +410,7 @@ func TestDurableWaitPausesAndHandsOff(t *testing.T) {
 	dir := t.TempDir()
 	role := seedPauseSessions(t, dir)
 	host, exec := newPauseHost(t, dir)
+	exec.askedAt = time.Now().Unix()
 	submitPauseRoot(t, host, exec, "p1", role, pauseAsk)
 	out := receivePause(t, startPauseWait(t, t.Context(), host, "p1"))
 	require.NoError(t, out.err)
