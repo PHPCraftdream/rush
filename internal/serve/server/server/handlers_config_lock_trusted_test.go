@@ -104,7 +104,8 @@ func requireNoPlainBroadcast(t *testing.T, c *Client) {
 
 func TestLockedConfigHandlersTrustedUIClientApplies(t *testing.T) {
 	var defaultContextPaths, beforeContextPaths []string
-	var beforeSkillsPaths, projectSkillsPaths []string
+	// Only the paths of the global file: the folders of the project stay out of it.
+	savedSkillsPaths := []string{"kept_skills"}
 	checkSkillsDisk := func(t *testing.T, disk []byte, paths []string) {
 		t.Helper()
 		want, err := json.Marshal(paths)
@@ -113,14 +114,11 @@ func TestLockedConfigHandlersTrustedUIClientApplies(t *testing.T) {
 	}
 	checkSkillsWire := func(t *testing.T, payload gjson.Result, paths []string) {
 		t.Helper()
-		// A reload adds a project dir only when the saved list lacks it.
-		expected := slices.Clone(paths)
-		for _, dir := range projectSkillsPaths {
-			if !slices.Contains(expected, dir) {
-				expected = append(expected, dir)
-			}
+		if len(paths) == 0 {
+			require.False(t, payload.Get("skillsPaths").Exists())
+			return
 		}
-		want, err := json.Marshal(expected)
+		want, err := json.Marshal(paths)
 		require.NoError(t, err)
 		require.JSONEq(t, string(want), payload.Get("skillsPaths").Raw)
 	}
@@ -254,10 +252,10 @@ func TestLockedConfigHandlersTrustedUIClientApplies(t *testing.T) {
 				handleAddSkillsPath(a, c, WSMessage{ID: "x", Payload: p})
 			},
 			diskCheck: func(t *testing.T, disk []byte) {
-				checkSkillsDisk(t, disk, append(slices.Clone(beforeSkillsPaths), "added_skills"))
+				checkSkillsDisk(t, disk, append(slices.Clone(savedSkillsPaths), "added_skills"))
 			},
 			wireCheck: func(t *testing.T, payload gjson.Result) {
-				checkSkillsWire(t, payload, append(slices.Clone(beforeSkillsPaths), "added_skills"))
+				checkSkillsWire(t, payload, append(slices.Clone(savedSkillsPaths), "added_skills"))
 			},
 		},
 		{
@@ -271,11 +269,11 @@ func TestLockedConfigHandlersTrustedUIClientApplies(t *testing.T) {
 				handleRemoveSkillsPath(a, c, WSMessage{ID: "x", Payload: p})
 			},
 			diskCheck: func(t *testing.T, disk []byte) {
-				paths := slices.DeleteFunc(slices.Clone(beforeSkillsPaths), func(path string) bool { return path == "kept_skills" })
+				paths := slices.DeleteFunc(slices.Clone(savedSkillsPaths), func(path string) bool { return path == "kept_skills" })
 				checkSkillsDisk(t, disk, paths)
 			},
 			wireCheck: func(t *testing.T, payload gjson.Result) {
-				paths := slices.DeleteFunc(slices.Clone(beforeSkillsPaths), func(path string) bool { return path == "kept_skills" })
+				paths := slices.DeleteFunc(slices.Clone(savedSkillsPaths), func(path string) bool { return path == "kept_skills" })
 				checkSkillsWire(t, payload, paths)
 			},
 		},
@@ -440,12 +438,6 @@ func TestLockedConfigHandlersTrustedUIClientApplies(t *testing.T) {
 			beforeRev := lockedSyncRev(t, beforeDisk)
 
 			beforeContextPaths = slices.Clone(store.Config().Options.ContextPaths)
-			beforeSkillsPaths = slices.Clone(store.Config().Options.SkillsPaths)
-			projectSkillsPaths = config.ProjectPromptSkillsDirs(store.WorkingDir())
-			if tc.name == "add_skills_path" || tc.name == "remove_skills_path" {
-				require.Contains(t, beforeSkillsPaths, "kept_skills")
-				require.NotContains(t, beforeSkillsPaths, "added_skills")
-			}
 			require.Contains(t, beforeContextPaths, "kept")
 			require.NotContains(t, beforeContextPaths, "added")
 			client := newTestClient()

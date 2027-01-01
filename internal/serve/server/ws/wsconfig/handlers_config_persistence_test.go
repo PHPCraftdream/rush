@@ -1,11 +1,16 @@
 package wsconfig
 
 import (
+	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/config"
+	wirePkg "github.com/PHPCraftdream/rush/internal/serve/server/wire"
 	"github.com/stretchr/testify/require"
 )
 
@@ -39,6 +44,143 @@ func TestSkillsPathPersistenceFailuresDoNotMutateMemory(t *testing.T) {
 			assertNoConfigBroadcast(t, c)
 		})
 	}
+}
+
+// Breaks when readGlobalSkillsPaths returns store.Config().Options.SkillsPaths.
+func TestSkillsPathAddRemoveThroughWSRouter(t *testing.T) {
+	project := t.TempDir()
+	projectPath := filepath.Join(project, ".agents", "skills")
+	otherProjectPath := filepath.Join(t.TempDir(), ".rush", "skills")
+	addedPath := filepath.Join(t.TempDir(), "added-skills")
+	for _, path := range []string{projectPath, otherProjectPath, addedPath} {
+		require.NoError(t, os.MkdirAll(path, 0o700))
+	}
+	for _, skill := range []struct{ base, name string }{{projectPath, "only-a"}, {addedPath, "added-skill"}} {
+		dir := filepath.Join(skill.base, skill.name)
+		require.NoError(t, os.MkdirAll(dir, 0o700))
+		doc := "---\nname: " + skill.name + "\ndescription: regression skill\n---\nbody\n"
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(doc), 0o600))
+	}
+	a := newAttachmentsTestApp(t, project, t.TempDir())
+	store := a.Store()
+	require.NoError(t, store.SetConfigField(config.ScopeGlobal, "options.skills_paths", []string{otherProjectPath}))
+	configPath, err := store.ConfigPath(config.ScopeGlobal)
+	require.NoError(t, err)
+	client := newTestClient()
+
+	add, err := json.Marshal(AddSkillsPathPayload{Path: addedPath})
+	require.NoError(t, err)
+	dispatchSkillsPathCommand(t, a, client, wirePkg.CmdAddSkillsPath, add)
+	configWire, ok := BuildConfigWire(a)
+	require.True(t, ok)
+	require.Equal(t, []string{otherProjectPath, addedPath}, configWire.SkillsPaths)
+	snapshot := getSkillsThroughWSRouter(t, a)
+	require.Contains(t, skillNames(snapshot), "only-a")
+	require.Contains(t, skillNames(snapshot), "added-skill")
+
+	removeDiscovered, err := json.Marshal(RemoveSkillsPathPayload{Path: projectPath})
+	require.NoError(t, err)
+	dispatchSkillsPathCommand(t, a, client, wirePkg.CmdRemoveSkillsPath, removeDiscovered)
+	require.Equal(t, []string{otherProjectPath, addedPath}, readPersistedSkillsPaths(t, configPath))
+
+	removeAdded, err := json.Marshal(RemoveSkillsPathPayload{Path: addedPath})
+	require.NoError(t, err)
+	dispatchSkillsPathCommand(t, a, client, wirePkg.CmdRemoveSkillsPath, removeAdded)
+	require.Equal(t, []string{otherProjectPath}, readPersistedSkillsPaths(t, configPath))
+	require.Contains(t, store.Config().Options.SkillsPaths, projectPath)
+	snapshot = getSkillsThroughWSRouter(t, a)
+	require.Contains(t, skillNames(snapshot), "only-a")
+	require.NotContains(t, skillNames(snapshot), "added-skill")
+
+	removeOtherProject, err := json.Marshal(RemoveSkillsPathPayload{Path: otherProjectPath})
+	require.NoError(t, err)
+	dispatchSkillsPathCommand(t, a, client, wirePkg.CmdRemoveSkillsPath, removeOtherProject)
+	require.Empty(t, readPersistedSkillsPaths(t, configPath))
+	require.Contains(t, store.Config().Options.SkillsPaths, projectPath)
+}
+
+// Breaks when readGlobalSkillsPaths decodes an empty file.
+func TestGlobalSkillsPathsOfAnEmptyFileAreEmpty(t *testing.T) {
+	a := newAttachmentsTestApp(t, t.TempDir(), t.TempDir())
+	configPath, err := a.Store().ConfigPath(config.ScopeGlobal)
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(filepath.Dir(configPath), 0o700))
+	require.NoError(t, os.WriteFile(configPath, []byte("\n"), 0o600))
+	paths, err := readGlobalSkillsPaths(a.Store())
+	require.NoError(t, err)
+	require.Empty(t, paths)
+}
+
+// Breaks when Dispatch runs get_skills with run instead of runSkills.
+func TestSkillsCommandsWaitForTheEarlierOne(t *testing.T) {
+	a := newAttachmentsTestApp(t, t.TempDir(), t.TempDir())
+	client := newTestClient()
+	release := make(chan struct{})
+	client.DispatchOrdered("earlier", "", "config:skills", func() { <-release })
+	require.True(t, Dispatch(context.Background(), a, client, wirePkg.WSMessage{ID: "later", Type: wirePkg.CmdGetSkills}))
+	select {
+	case raw := <-client.SendChan():
+		close(release)
+		t.Fatalf("answered before the earlier command: %s", raw)
+	case <-time.After(2 * time.Second):
+	}
+	close(release)
+	require.Equal(t, "later", awaitTestReply(t, client).ID)
+}
+
+func dispatchSkillsPathCommand(t *testing.T, a *app.App, client *Client, command string, payload []byte) {
+	t.Helper()
+	id := "skills-path-command"
+	require.True(t, Dispatch(context.Background(), a, client, wirePkg.WSMessage{ID: id, Type: command, Payload: payload}))
+	reply := awaitTestReply(t, client)
+	require.Equal(t, id, reply.ID)
+	require.Equal(t, EventResponse, reply.Type)
+}
+
+func getSkillsThroughWSRouter(t *testing.T, a *app.App) wirePkg.SkillsSnapshot {
+	t.Helper()
+	client := newTestClient()
+	require.True(t, Dispatch(context.Background(), a, client, wirePkg.WSMessage{ID: "get-skills", Type: wirePkg.CmdGetSkills}))
+	reply := awaitTestReply(t, client)
+	require.Equal(t, wirePkg.EventSkills, reply.Type)
+	var snapshot wirePkg.SkillsSnapshot
+	require.NoError(t, json.Unmarshal(reply.Payload, &snapshot))
+	return snapshot
+}
+
+// awaitTestReply waits for a handler that runs on a worker.
+func awaitTestReply(t *testing.T, c *Client) WSMessage {
+	t.Helper()
+	select {
+	case raw := <-c.SendChan():
+		var reply WSMessage
+		require.NoError(t, json.Unmarshal(raw, &reply))
+		return reply
+	case <-time.After(30 * time.Second):
+		t.Fatal("handler did not reply")
+		return WSMessage{}
+	}
+}
+
+func skillNames(snapshot wirePkg.SkillsSnapshot) []string {
+	names := make([]string, 0, len(snapshot.Skills))
+	for _, skill := range snapshot.Skills {
+		names = append(names, skill.Name)
+	}
+	return names
+}
+
+func readPersistedSkillsPaths(t *testing.T, configPath string) []string {
+	t.Helper()
+	data, err := config.ReadConfigDocumentLight(configPath)
+	require.NoError(t, err)
+	var document struct {
+		Options struct {
+			SkillsPaths []string `json:"skills_paths"`
+		} `json:"options"`
+	}
+	require.NoError(t, json.Unmarshal(data, &document))
+	return document.Options.SkillsPaths
 }
 
 func TestCustomProviderPersistenceFailuresDoNotMutateMemory(t *testing.T) {

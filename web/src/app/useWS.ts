@@ -51,6 +51,7 @@ import { queueCarburetor } from "../state/transcript/queue";
 import type { IQueueState } from "../state/transcript/QueueCarburetor";
 import { sessionsCarburetor } from "../state/sessions/sessions";
 import { skillsCarburetor } from "../state/config/skills";
+import { skillsPathsChanged } from "../state/config/skillsPathsChanged";
 import { wakeCancelCarburetor } from "../state/live/wakeCancel";
 import { serverQueue, queueSignal, type IQueueSignalState } from "../state/queue/live";
 import { legacyGate } from "../state/queue/legacyGate";
@@ -598,7 +599,9 @@ const restoreRecentModels = (cfg: ConfigPayload): void => {
  */
 const onConfig = (msg: WSMessage): void => {
   const cfg = msg.payload as ConfigPayload;
+  const previousSkillsPaths = configCarburetor.getData().config?.skillsPaths;
   configCarburetor.setConfig(cfg);
+  if (skillsPathsChanged(previousSkillsPaths, cfg.skillsPaths)) sendReconnectHousekeeping("get_skills");
   // Apply theme from server (backend is source of truth)
   if (cfg.theme) {
     applyTheme(cfg.theme);
