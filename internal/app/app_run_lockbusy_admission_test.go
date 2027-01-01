@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
@@ -52,6 +53,26 @@ func TestRunNonInteractive_FirstTurnLockBusy_LeavesSessionStateUntouched(t *test
 	require.EqualValues(t, 200, sess.BudgetMaxTokens)
 	require.EqualValues(t, 300, sess.BudgetTimeoutSec)
 	require.Equal(t, "previous-run", sess.EndedReason, "ended_reason is not cleared by the refused turn")
+}
+
+// Breaking edit: clearing the session cancel before checking AutomaticRetry
+// lets a retry erase a real cancellation and launch another provider turn.
+func TestRunNonInteractive_AutomaticRetryHonorsPendingCancelAtAdmission(t *testing.T) {
+	application, sessionID, _ := newLockBusyCLITestApp(t, func(http.ResponseWriter, *http.Request) {
+		t.Error("provider must not be called after retry admission observes cancellation")
+	})
+	ctx := context.Background()
+	require.NoError(t, application.Sessions.RequestCancel(ctx, sessionID))
+
+	res, err := application.RunNonInteractiveWithResult(ctx, io.Discard, "retry",
+		RunOverrides{Origin: message.OriginCLI, AutomaticRetry: true}, true, RunModeJSON, sessionID, false)
+
+	require.ErrorIs(t, err, agent.ErrRequestCancelled)
+	require.NotNil(t, res)
+	require.Equal(t, "canceled", res.ExitReason)
+	pending, checkErr := application.Sessions.IsCancelRequested(ctx, sessionID)
+	require.NoError(t, checkErr)
+	require.False(t, pending, "an honoured request is spent")
 }
 
 // TestRunNonInteractive_AdmittedRunAppliesSetup: the same writes an ADMITTED

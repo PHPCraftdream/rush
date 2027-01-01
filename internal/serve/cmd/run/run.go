@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -237,7 +238,7 @@ var runCmd = &cobra.Command{
 		var maxCost float64
 		if maxCostStr != "" {
 			maxCost, err = strconv.ParseFloat(maxCostStr, 64)
-			if err != nil || maxCost <= 0 {
+			if err != nil || !(maxCost > 0) || math.IsInf(maxCost, 0) { // NaN fails every comparison
 				return fmt.Errorf("--max-cost: invalid value %q (must be a positive number like 0.50 or 2.00)", maxCostStr)
 			}
 		}
@@ -542,7 +543,7 @@ var runCmd = &cobra.Command{
 					if !runFlags.UntilReviewPass {
 						return a.RunNonInteractiveWithResult(ctx, out, prompt, overrides, hideSpinner, mode, sessionID, useLast)
 					}
-					return runopts.RunUntilPass(ctx, runopts.PassConfig{Output: out, Mode: mode, Prompt: prompt, SessionID: sessionID, UseLast: useLast, Role: role, ResumePlace: overrides.ResumePlace, MaxAttempts: runFlags.MaxAttempts, MaxCost: overrides.MaxCost, Hook: passHook, Canceled: runopts.TakeCancel(a.Sessions), Spent: func(c context.Context, id string) (float64, bool) {
+					return runopts.RunUntilPass(ctx, runopts.PassConfig{Output: out, Mode: mode, Prompt: prompt, SessionID: sessionID, UseLast: useLast, Role: role, ResumePlace: overrides.ResumePlace, MaxAttempts: runFlags.MaxAttempts, MaxCost: overrides.MaxCost, MaxTokens: overrides.MaxTokens, Overrides: &overrides, Hook: passHook, Canceled: runopts.TakeCancel(a.Sessions), Spent: func(c context.Context, id string) (float64, bool) {
 						spent, spendErr := a.Sessions.SubtreeBudget(c, id)
 						return spent, spendErr == nil
 					}, StopCheck: func() error { return checkQuietStop(cmd, a.Config().Options.DataDirectory) }, Run: func(c context.Context, w io.Writer, p, id string, ul bool, m app.RunMode) (*app.RunResult, error) {

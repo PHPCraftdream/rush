@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent/prompt"
@@ -573,6 +574,26 @@ func RateLimitNotifySinkFrom(ctx context.Context) io.Writer {
 	}
 	w, _ := ctx.Value(rateLimitNotifySinkKey{}).(io.Writer)
 	return w
+}
+
+type runTokenMeterKey struct{}
+
+// WithRunTokenMeter attaches the token count of one `rush run` over all its
+// turns. The session row holds only the last step's snapshot.
+func WithRunTokenMeter(ctx context.Context, meter *atomic.Int64) context.Context {
+	return context.WithValue(ctx, runTokenMeterKey{}, meter)
+}
+
+// AddRunTokens charges tokens of a call limited by maxTokens to the run's
+// meter. A delegated child inherits the context but has no such limit, so its
+// tokens stay out, as the limit is the root session's.
+func AddRunTokens(ctx context.Context, maxTokens, tokens int64) {
+	if maxTokens <= 0 {
+		return
+	}
+	if meter, ok := ctx.Value(runTokenMeterKey{}).(*atomic.Int64); ok && meter != nil {
+		meter.Add(tokens)
+	}
 }
 
 // readyGateContextKey names the context value used to scope asynchronous

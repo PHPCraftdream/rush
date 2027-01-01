@@ -13,6 +13,29 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestRunCmdMaxCostRejectsNonFiniteAndKeepsTinyPositive(t *testing.T) {
+	// Breaking edit: drop math.IsNaN and math.IsInf from the --max-cost guard.
+	for _, value := range []string{"NaN", "+Inf", "-Inf"} {
+		t.Run(value, func(t *testing.T) {
+			fx := newSlotFixture(t, nil)
+			_, err := fx.runSlotOnce(t, []string{"--max-cost", value}, nil, "must not run")
+			require.Error(t, err)
+			normalizedErr := strings.Join(strings.Fields(err.Error()), " ")
+			require.Contains(t, normalizedErr, "--max-cost: invalid value")
+			require.Zero(t, fx.requests(), "invalid cost must be rejected before a provider call")
+		})
+	}
+
+	t.Run("tiny positive", func(t *testing.T) {
+		fx := newSlotFixture(t, nil)
+		_, err := fx.runSlotOnce(t, []string{"--max-cost", "1e-300"}, nil, "reach provider")
+		require.Error(t, err)
+		normalizedErr := strings.Join(strings.Fields(err.Error()), " ")
+		require.NotContains(t, normalizedErr, "--max-cost: invalid value")
+		require.Positive(t, fx.requests(), "a representable positive cost must be accepted by the real CLI")
+	})
+}
+
 func withStdin(t *testing.T, f *os.File) {
 	t.Helper()
 	prev := os.Stdin

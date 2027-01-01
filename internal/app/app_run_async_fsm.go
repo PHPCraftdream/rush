@@ -152,6 +152,9 @@ func (l *cliLoop) applyTotals(final *RunResult) {
 		l.flushQueuedUsage(l.sessionUsage())
 	}
 	l.tot.applyTo(final, l.started)
+	if l.runTokenMeter != nil {
+		final.Usage.DeltaTokens = l.runTokenMeter.Load()
+	}
 	final.SlotWaitMs, final.CopiedFiles = l.overrides.SlotWaitMs, l.overrides.CopiedFiles
 	// The run's cost is the SUBTREE spend from the claim to now (#1130):
 	// sum of cost_self over the delegation subtree minus nothing else — the
@@ -622,7 +625,7 @@ func (l *cliLoop) finish(err error) (*RunResult, error) {
 		if l.lastFailed != nil && errors.Is(err, l.runErr) {
 			failed = l.lastFailed
 		}
-		if l.shouldRecoverEmptyReport(failed, err) {
+		if l.shouldRecoverEmptyReport(failed, err) && l.turnBudgetError() == nil {
 			originalErr := err
 			originalReason := l.final.ExitReason
 			originalError := l.final.Error
@@ -636,7 +639,7 @@ func (l *cliLoop) finish(err error) (*RunResult, error) {
 				l.final.ExitReason, l.final.Error = originalReason, originalError
 				// Report recovery completes the missing answer, so honor the
 				// configured automatic reviewer pass just as for a clean answer.
-				if apprun.ShouldRunReviewerPass(l.overrides.ModelRole, l.env.Config.Config()) {
+				if apprun.ShouldRunReviewerPass(l.overrides.ModelRole, l.env.Config.Config()) && l.turnBudgetError() == nil {
 					review, _, reviewErr := l.runReviewerTurn()
 					l.tot.add(review)
 					if review != nil {

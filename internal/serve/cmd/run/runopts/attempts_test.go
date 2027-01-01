@@ -650,6 +650,28 @@ func TestRunUntilPassCancelBetweenAttemptsStops(t *testing.T) {
 	require.Contains(t, out.String(), "cancelled by user before attempt 2")
 }
 
+// Breaking edit: leave AutomaticRetry or MaxTokens of cfg.Overrides alone between the attempts.
+func TestRunUntilPassRepeatedAttemptGetsTheRestOfTheLimit(t *testing.T) {
+	t.Parallel()
+
+	overrides := app.RunOverrides{MaxTokens: 25}
+	type seen struct {
+		retry  bool
+		tokens int64
+	}
+	var attempts []seen
+	_, err := RunUntilPass(context.Background(), PassConfig{
+		Output: io.Discard, Mode: app.RunModeJSON, Prompt: "p", SessionID: "s-1", MaxAttempts: 5,
+		MaxTokens: overrides.MaxTokens, Overrides: &overrides,
+		Run: func(context.Context, io.Writer, string, string, bool, app.RunMode) (*app.RunResult, error) {
+			attempts = append(attempts, seen{overrides.AutomaticRetry, overrides.MaxTokens})
+			return fakeResult("s-1", "end_turn", "fail", "f", nil, 0), nil // 10 tokens each
+		},
+	})
+	require.ErrorContains(t, err, "token budget exhausted before attempt 4")
+	require.Equal(t, []seen{{false, 25}, {true, 15}, {true, 5}}, attempts)
+}
+
 // Breaking edit: remove lastRes.ExitReason = preAttemptExitReason(err).
 func TestRunUntilPassPreAttemptRefusalUpdatesReasonOnce(t *testing.T) {
 	for _, reason := range []string{"canceled", "timeout", "max_cost"} {

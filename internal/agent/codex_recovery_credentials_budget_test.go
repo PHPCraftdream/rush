@@ -63,6 +63,7 @@ type credentialRecoveryHarness struct {
 	tool      *overflowRecoveryTool
 	facts     *credentialRecoveryFacts
 	tenantURL string
+	meter     atomic.Int64 // what one rush run would count
 }
 
 func newCredentialRecoveryHarness(t *testing.T, acceptedTool bool) *credentialRecoveryHarness {
@@ -276,7 +277,7 @@ func (h *credentialRecoveryHarness) call(t *testing.T, creds *CredentialSet, max
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), codexRecoveryHangGuard)
 	defer cancel()
-	_, err := h.f.sa.Run(ctx, SessionAgentCall{
+	_, err := h.f.sa.Run(WithRunTokenMeter(ctx, &h.meter), SessionAgentCall{
 		SessionID: h.f.sessID, Prompt: "Continue the original request.", SmartModel: &h.model, FastModel: &h.model,
 		Tools: []fantasy.AgentTool{h.tool}, Credentials: creds, MaxTokens: maxTokens, MaxCost: maxCost,
 	})
@@ -375,6 +376,7 @@ func TestCodexRecoveryPerCallMaxTokensCountsSummaryOnce(t *testing.T) {
 		continues bool
 	}{
 		{name: "summary crosses cap", maxTokens: 119},
+		{name: "summary reaches cap", maxTokens: 120},
 		{name: "primary and summary leave room for continuation", maxTokens: 148, continues: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -383,6 +385,8 @@ func TestCodexRecoveryPerCallMaxTokensCountsSummaryOnce(t *testing.T) {
 			err := h.call(t, credentialRecoverySet(true, false, h.tenantURL), tc.maxTokens, 0)
 			if tc.continues {
 				require.NoError(t, err, "primary 28 tokens plus summary 92 and continuation 28 fit the cap exactly")
+				// Breaking edit: drop an AddRunTokens call of summarize_flow.go or applyStepUsage.
+				require.EqualValues(t, 148, h.meter.Load())
 				require.EqualValues(t, 3, h.facts.codexCalls.Load(), "continuation is permitted at the exact cumulative token cap")
 				require.EqualValues(t, 1, h.tool.calls.Load())
 				require.EqualValues(t, 1, h.facts.tenantCalls.Load())
@@ -393,6 +397,7 @@ func TestCodexRecoveryPerCallMaxTokensCountsSummaryOnce(t *testing.T) {
 				return
 			}
 			require.Error(t, err)
+			require.EqualValues(t, 120, h.meter.Load(), "a refused summary was paid for too")
 			require.EqualValues(t, 2, h.facts.codexCalls.Load(), "no Codex continuation after summary crosses token cap")
 			require.EqualValues(t, 1, h.tool.calls.Load(), "accepted primary tool step is not replayed")
 			require.EqualValues(t, 1, h.facts.tenantCalls.Load(), "cap refusal follows actual worker summary inference")

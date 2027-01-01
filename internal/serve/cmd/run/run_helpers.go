@@ -3,6 +3,7 @@ package run
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -158,28 +159,39 @@ func absoluteCwd(cmd *cobra.Command) (string, error) {
 func refuseEarlyNewWork(cmd *cobra.Command, stopped stopctl.Stop) error {
 	message := stopctl.Format(stopped)
 	jsonMode, _ := cmd.Flags().GetBool("json")
-	if !jsonMode {
+	refuse := func() error {
+		if jsonMode {
+			return writeStoppedEnvelope(cmd, message)
+		}
 		return StopError{Message: message}
 	}
 	if flag := cmd.Flags().Lookup("out"); flag == nil || strings.TrimSpace(flag.Value.String()) == "" {
-		return writeStoppedEnvelope(cmd, message)
+		return refuse()
 	}
 	outFiles, err := wtree.ResolveOutFiles(cmd)
 	if err != nil {
 		return err
 	}
 	if outFiles == nil {
-		return writeStoppedEnvelope(cmd, message)
+		return refuse()
 	}
-	result := app.RunResult{ExitReason: "stopped", Error: message, ToolCalls: []app.ToolCallStat{}, Usage: app.UsageInfo{}}
+	// Without --json the file still gets an envelope, so that it never shows
+	// the result of an earlier run.
+	var result any = app.RunResult{ExitReason: "stopped", Error: message, ToolCalls: []app.ToolCallStat{}, Usage: app.UsageInfo{}}
+	stdout := cmd.OutOrStdout()
+	if !jsonMode {
+		sessionID, _ := cmd.Flags().GetString("session")
+		result = newRunWorktreeSynthesizedEnvelope(sessionID, nil, runWorktreeExit{reason: "stopped", code: 75, codeKnown: true})
+		stdout = io.Discard
+	}
 	b, err := json.Marshal(result)
 	if err != nil {
 		return err
 	}
-	if err := outFiles.WriteEarlyStop(b, cmd.OutOrStdout()); err != nil {
+	if err := outFiles.WriteEarlyStop(b, stdout); err != nil {
 		return err
 	}
-	return StopError{Message: message, JSON: true}
+	return StopError{Message: message, JSON: jsonMode}
 }
 
 func refuseNewWork(cmd *cobra.Command, stopped stopctl.Stop) error {

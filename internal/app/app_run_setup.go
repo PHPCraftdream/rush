@@ -38,8 +38,10 @@ import (
 func prepareAdmittedRun(env RunEnv, ctx context.Context, sessionID string, overrides RunOverrides) {
 	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if err := env.Sessions().ClearCancelRequest(actx, sessionID); err != nil {
-		slog.Warn("Failed to clear cancel request flag", "session_id", sessionID, "err", err)
+	if !overrides.AutomaticRetry {
+		if err := env.Sessions().ClearCancelRequest(actx, sessionID); err != nil {
+			slog.Warn("Failed to clear cancel request flag", "session_id", sessionID, "err", err)
+		}
 	}
 	if err := env.Sessions().SetBudget(actx, sessionID, overrides.MaxCost, overrides.MaxTokens, int64(overrides.Timeout.Seconds())); err != nil {
 		slog.Warn("Failed to persist budget", "session_id", sessionID, "err", err)
@@ -859,7 +861,7 @@ func (l *cliLoop) runReviewerTurn() (*RunResult, *bytes.Buffer, error) {
 	// The loop-private controls travel through the exported control API
 	// (design §3.3).
 	req := RunRequest{
-		Overrides: l.turnOverrides, Mode: l.mode,
+		Overrides: l.turnOverridesForNextTurn(), Mode: l.mode,
 		ContinueSessionID: l.sessionID,
 		Origin:            l.overrides.Origin, Stdout: turnOutput, Stderr: l.errOut(),
 		HideSpinner: l.hideSpinner,
