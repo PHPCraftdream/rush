@@ -139,20 +139,23 @@ func subscribeAndBroadcast(ctx context.Context, a *appPkg.App, h *Hub, gate sess
 		}
 	}()
 
-	// MCP state changes — broadcast a full snapshot of all servers on each
-	// event. Read/broker surfaces are process-wide by design (shared
-	// name-keyed registry + shared event bus); isolation via IsConfigured
-	// filtering in buildMCPSnapshot below.
+	// MCP state changes — retain the current full snapshot as sticky state and
+	// refresh it on every event. The runtime registry and event bus are shared
+	// process-wide; per-client visibility is enforced by the hub's filter.
+	mcpEvents := mcp.SubscribeEvents(ctx)
+	// Publish the initial MCP snapshot before returning from subscription setup,
+	// so clients registering immediately can replay it through the hub's
+	// per-client sticky filter.
+	h.BroadcastSticky(EventMCPState, buildMCPSnapshot(a.Config()))
 	go func() {
 		defer forwarders.Done()
-		ch := mcp.SubscribeEvents(ctx)
 		for {
 			select {
-			case _, ok := <-ch:
+			case _, ok := <-mcpEvents:
 				if !ok {
 					return
 				}
-				h.Broadcast(EventMCPState, buildMCPSnapshot(a.Config()))
+				h.BroadcastSticky(EventMCPState, buildMCPSnapshot(a.Config()))
 			case <-ctx.Done():
 				return
 			}

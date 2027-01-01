@@ -17,6 +17,7 @@ import (
 
 	"charm.land/catwalk/pkg/catwalk"
 	"charm.land/fantasy/providers/openaicompat"
+	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	appPkg "github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/config"
@@ -162,6 +163,155 @@ func TestOpenAPIRunStartUnavailableMatchesPublishedProblemSchema(t *testing.T) {
 	assertPublishedProblemSchema(t, document, "/sessions/{id}/fork", "post", "forkSession")
 	assertPublishedProblemSchema(t, document, "/batches", "post", "createBatch")
 	assertPublishedProblemSchema(t, document, "/batches/{root}", "get", "getBatch")
+}
+
+// Breaking change: incorrect published request-body refs or requiredness break API clients.
+func TestOpenAPIRequestBodiesMatchPublishedRoutes(t *testing.T) {
+	document := publishedOpenAPIDocumentFromHandler(t)
+	servers, ok := document["servers"].([]any)
+	if !ok || len(servers) != 1 {
+		t.Fatalf("published servers = %#v, want one server", document["servers"])
+	}
+	server, ok := servers[0].(map[string]any)
+	if !ok || server["url"] != ApiBasePath {
+		t.Fatalf("published server = %#v, want base %q", servers[0], ApiBasePath)
+	}
+	schemas, ok := document["components"].(map[string]any)["schemas"].(map[string]any)
+	if !ok {
+		t.Fatalf("published component schemas missing: %#v", document["components"])
+	}
+
+	for _, route := range APIRoutes() {
+		switch route.Method {
+		case http.MethodPost, http.MethodPut, http.MethodPatch:
+		default:
+			continue
+		}
+		op := openAPIOperation(t, document, route.Pattern, LowercaseASCII(route.Method))
+		requestBody, exists := op["requestBody"]
+		if route.NoRequestBody {
+			if exists {
+				t.Errorf("%s %s unexpectedly publishes a request body", route.Method, route.Pattern)
+			}
+			continue
+		}
+		if !exists {
+			t.Errorf("%s %s has no published request body", route.Method, route.Pattern)
+			continue
+		}
+		body, ok := requestBody.(map[string]any)
+		if !ok {
+			t.Errorf("%s %s request body = %#v", route.Method, route.Pattern, requestBody)
+			continue
+		}
+		bodyRequired, hasRequired := body["required"]
+		if route.RequestBodyRequired {
+			if bodyRequired != true {
+				t.Errorf("%s %s request body required = %#v, want true", route.Method, route.Pattern, bodyRequired)
+			}
+		} else if hasRequired && bodyRequired != false {
+			t.Errorf("%s %s optional request body required = %#v, want false or omitted", route.Method, route.Pattern, bodyRequired)
+		}
+
+		content, ok := body["content"].(map[string]any)
+		if !ok {
+			t.Errorf("%s %s request body content = %#v", route.Method, route.Pattern, body["content"])
+			continue
+		}
+		mediaType, ok := content["application/json"].(map[string]any)
+		if !ok {
+			t.Errorf("%s %s application/json content missing", route.Method, route.Pattern)
+			continue
+		}
+		requestSchema, ok := mediaType["schema"].(map[string]any)
+		ref, refOK := requestSchema["$ref"].(string)
+		const schemaPrefix = "#/components/schemas/"
+		if !ok || !refOK || !strings.HasPrefix(ref, schemaPrefix) {
+			t.Errorf("%s %s request schema ref = %#v", route.Method, route.Pattern, mediaType["schema"])
+			continue
+		}
+		schemaName := strings.TrimPrefix(ref, schemaPrefix)
+		if schemaName == "" || strings.Contains(schemaName, "/") {
+			t.Errorf("%s %s request schema ref = %q", route.Method, route.Pattern, ref)
+			continue
+		}
+		schema, ok := schemas[schemaName].(map[string]any)
+		if !ok {
+			t.Errorf("%s %s request schema %q does not resolve", route.Method, route.Pattern, ref)
+			continue
+		}
+		if route.OperationID == "createRun" {
+			required, _ := schema["required"].([]any)
+			hasPrompt := false
+			for _, name := range required {
+				if name == "prompt" {
+					hasPrompt = true
+					break
+				}
+			}
+			if !hasPrompt {
+				t.Errorf("%s schema required = %#v, want prompt", ref, schema["required"])
+			}
+		}
+	}
+}
+
+// Every member the batch parser takes at a place is published there, and no other.
+// Breaks when a member moves between the batch*Members lists, or BatchTrustedAgentDepth is not the published maximum.
+func TestOpenAPIBatchSchemasMatchTheServedParser(t *testing.T) {
+	const leaf = `"tool":"view","input":{"file_path":"a"}`
+	samples := map[string]string{
+		"mode": `"mode":"sequential"`, "on_fail": `"mode":"sequential","on_fail":"stop"`, "notify": `"notify":"all"`,
+		"max_parallel": `"max_parallel":1`, "max_agent_depth": `"max_agent_depth":2`, "items": `"items":[{` + leaf + `}]`,
+		"tool": `"tool":"view"`, "input": `"input":{"file_path":"a"}`, "id": `"id":"a"`, "needs": `"needs":["b"]`,
+		"if": `"if":"always()"`, "continue_on_error": `"continue_on_error":true`, "timeout": `"timeout":"45s"`,
+		"exports_answer": `"exports_answer":true`, "resumable": `"resumable":true`, "env": `"env":{"KEY":"value"}`,
+		"matrix":      `"id":"a","matrix":{"lines":[1,3]},"matrix_bind":{"limit":"matrix.lines"}`,
+		"matrix_bind": `"id":"a","matrix":{"lines":[1,3]},"matrix_bind":{"limit":"matrix.lines"}`,
+		"inputs":      `"inputs":{"kind":"text"}`, "outputs": `"outputs":{"kind":{"source":"resource_type","type":"string"}}`,
+	}
+	accepted := func(document string) bool {
+		spec, err := agent.ParseBatchExternalSpecJSONWithAgentDepthAndLogic([]byte(document), BatchTrustedAgentDepth)
+		return err == nil && spec.Batch != nil && !spec.Batch.Resumable // createBatchHandler refuses resumable
+	}
+	schemas := publishedOpenAPIDocumentFromHandler(t)["components"].(map[string]any)["schemas"].(map[string]any)
+	places := map[string]struct{ base, before, after string }{
+		"BatchCreateRequest": {`"items":[{` + leaf + `}]`, `{`, `}`},
+		"BatchNestedSpec":    {`"items":[{` + leaf + `}]`, `{"items":[{`, `}]}`},
+		"BatchTaskSpec":      {leaf, `{"items":[{`, `}]}`},
+	}
+	spec := reflect.TypeFor[agent.BatchExternalSpec]()
+	for name, place := range places {
+		published := schemas[name].(map[string]any)["properties"].(map[string]any)
+		for i := range spec.NumField() {
+			member, _, _ := strings.Cut(spec.Field(i).Tag.Get("json"), ",")
+			if member == "" {
+				continue
+			}
+			sample, known := samples[member]
+			if !known {
+				t.Fatalf("no sample for the batch member %q", member)
+			}
+			body := place.base
+			if !strings.Contains(place.base, `"`+member+`":`) || name != "BatchTaskSpec" && (member == "tool" || member == "input") {
+				body += "," + sample
+			}
+			if member == "env" && name == "BatchTaskSpec" {
+				body += `,"if":"always()"` // only a predicate reads env
+			}
+			_, has := published[member]
+			if got := accepted(place.before + body + place.after); got != has {
+				t.Errorf("%s.%s: the server accepts it: %v, published: %v", name, member, got, has)
+			}
+		}
+		depth := published["max_agent_depth"].(map[string]any)["maximum"]
+		if depth != float64(BatchTrustedAgentDepth) || accepted(place.before+place.base+`,"max_agent_depth":3`+place.after) {
+			t.Errorf("%s: published depth %v, the server takes at most %d", name, depth, BatchTrustedAgentDepth)
+		}
+	}
+	if !accepted(places["BatchCreateRequest"].before+places["BatchCreateRequest"].base+`}`) || schemas["BatchCreateRequest"].(map[string]any)["required"] != nil {
+		t.Error("a batch without a mode is parallel, so nothing is required")
+	}
 }
 
 func newOpenAPIPermissionBrokerForTest(t *testing.T) *APIPermissionBroker {

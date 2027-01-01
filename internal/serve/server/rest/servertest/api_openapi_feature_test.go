@@ -17,6 +17,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/serve/server/rest/api"
 )
 
+// Breaking change: generated clients need a server base URL to address the registered API prefix.
 func TestOpenAPIBothDirections(t *testing.T) {
 	routes := api.APIRoutes()
 	first, err := json.Marshal(api.BuildOpenAPIDocument(routes))
@@ -34,10 +35,10 @@ func TestOpenAPIBothDirections(t *testing.T) {
 	if err := json.Unmarshal(first, &doc); err != nil {
 		t.Fatal(err)
 	}
-	if len(doc) != 4 {
+	if len(doc) != 5 {
 		t.Fatalf("top-level keys=%v", doc)
 	}
-	for _, key := range []string{"openapi", "info", "paths", "components"} {
+	for _, key := range []string{"openapi", "info", "servers", "paths", "components"} {
 		if _, ok := doc[key]; !ok {
 			t.Fatalf("missing %s", key)
 		}

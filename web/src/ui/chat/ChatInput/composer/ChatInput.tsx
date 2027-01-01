@@ -30,6 +30,8 @@ import { foldQueuedDraft } from "./foldQueuedDraft";
 import { readFileAsBase64 } from "../attachments/readFileAsBase64";
 import { AttachmentReading } from "../attachments/AttachmentReading";
 import type { PendingAttachment } from "../attachments/PendingAttachment";
+import { composerMenuKeys } from "../menus/composerMenuKeys";
+import { skillSelection } from "../menus/skillSelection";
 import { slashQueryOf } from "../menus/slashQueryOf";
 import { toWireAttachments } from "../attachments/toWireAttachments";
 import { PendingReads } from "./PendingReads.ts";
@@ -97,11 +99,12 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
     const activeSessionID = currentSessionID();
     const slashQuery = slashQueryOf(this.state.text);
     const { skills, lastUsedSkill } = skillsCarburetor.getData();
+    const filteredCount = filterSkills(skills, slashQuery).length;
     this.useEffect(this.resetRecall, [activeSessionID]);
     this.useEffect(this.restoreRejectedDraft, [activeSessionID, queueSignal.getData().version]);
     this.useEffect(this.focusTextarea, [activeSessionID]);
     this.useEffect(this.latchEverConnected, [connectionCarburetor.getData().connected]);
-    this.useEffect(this.syncSlashMenu, [slashQuery, filterSkills(skills, slashQuery).length, lastUsedSkill]);
+    this.useEffect(this.syncSlashMenu, [slashQuery, filteredCount, lastUsedSkill]);
   }
 
   /** Reset recall when the session changes — the prompts list is per-session. */
@@ -153,15 +156,7 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
     const { skills, lastUsedSkill } = skillsCarburetor.getData();
     const filtered = filterSkills(skills, slashQuery);
     if (slashQuery !== null && filtered.length > 0) {
-      const lastIdx = filtered.findIndex((s) => s.name === lastUsedSkill);
-      if (lastIdx >= 0) {
-        this.openSlashMenu(lastIdx);
-      } else {
-        // Exact prefix match ranks first
-        const q = slashQuery.toLowerCase();
-        const exactIdx = filtered.findIndex((s) => s.name.toLowerCase().startsWith(q));
-        this.openSlashMenu(exactIdx >= 0 ? exactIdx : 0);
-      }
+      this.openSlashMenu(skillSelection.initialIndex(filtered, slashQuery, lastUsedSkill));
     } else if (this.state.slashOpen) {
       this.setState({ slashOpen: false });
     }
@@ -235,7 +230,7 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
    */
   @bind
   protected handleSkillSelect(skill: SkillInfo, sendNow: boolean): void {
-    skillsCarburetor.setLastUsedSkill(skill.name);
+    skillsCarburetor.setLastUsedSkill(skillSelection.identity(skill));
     this.setState({ slashOpen: false });
     if (!sendNow) {
       // Tab: fill in the command name + space so user can keep typing
@@ -549,29 +544,18 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
    * @returns whether the key was consumed
    */
   protected handleHistoryMenuKey(e: KeyboardEvent<HTMLTextAreaElement>): boolean {
-    if (e.key === "ArrowDown") {
-      e.preventDefault();
-      this.setState(stepHistoryNewer);
-      return true;
-    }
-    if (e.key === "ArrowUp") {
+    const action = composerMenuKeys.action(e, "history");
+    if (!action) return false;
+    e.preventDefault();
+    if (action === "newer") this.setState(stepHistoryNewer);
+    else if (action === "older") {
       const last = Math.max(myPromptsComputed.get().length - 1, 0);
-      e.preventDefault();
       this.setState((s) => ({ histIdx: Math.min(s.histIdx + 1, last), stash: s.histIdx === -1 ? s.text : s.stash }));
-      return true;
-    }
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
+    } else if (action === "recall") {
       const item = myPromptsComputed.get()[this.state.histIdx === -1 ? 0 : this.state.histIdx];
       if (item) this.handleRecallFromMenu(item);
-      return true;
-    }
-    if (e.key === "Escape") {
-      e.preventDefault();
-      this.setState({ historyOpen: false });
-      return true;
-    }
-    return false;
+    } else this.setState({ historyOpen: false });
+    return true;
   }
 
   /**
@@ -582,32 +566,15 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
    * @returns whether the key was consumed
    */
   protected handleSlashMenuKey(e: KeyboardEvent<HTMLTextAreaElement>, filtered: readonly SkillInfo[]): boolean {
-    if (e.key === "ArrowDown") {
-      e.preventDefault();
-      this.setState((s) => ({ slashIdx: Math.min(s.slashIdx + 1, filtered.length - 1) }));
-      return true;
-    }
-    if (e.key === "ArrowUp") {
-      e.preventDefault();
-      this.setState(stepSlashUp);
-      return true;
-    }
-    if (e.key === "Tab") {
-      e.preventDefault();
-      this.handleSkillSelect(filtered[this.state.slashIdx], false);
-      return true;
-    }
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      this.handleSkillSelect(filtered[this.state.slashIdx], true);
-      return true;
-    }
-    if (e.key === "Escape") {
-      e.preventDefault();
-      this.setState({ slashOpen: false });
-      return true;
-    }
-    return false;
+    const action = composerMenuKeys.action(e, "slash");
+    if (!action) return false;
+    e.preventDefault();
+    if (action === "down") this.setState((s) => ({ slashIdx: Math.min(s.slashIdx + 1, filtered.length - 1) }));
+    else if (action === "up") this.setState(stepSlashUp);
+    else if (action === "fill") this.handleSkillSelect(filtered[this.state.slashIdx], false);
+    else if (action === "send") this.handleSkillSelect(filtered[this.state.slashIdx], true);
+    else this.setState({ slashOpen: false });
+    return true;
   }
 
   /**
@@ -647,9 +614,9 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
   @bind
   protected onKey(e: KeyboardEvent<HTMLTextAreaElement>): void {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-    if (this.state.historyOpen && this.handleHistoryMenuKey(e)) return;
     const filtered = filterSkills(skillsCarburetor.getData().skills, slashQueryOf(this.state.text));
     if (this.state.slashOpen && filtered.length > 0 && this.handleSlashMenuKey(e, filtered)) return;
+    if (!this.state.slashOpen && this.state.historyOpen && this.handleHistoryMenuKey(e)) return;
     if (this.handleRecallKey(e)) return;
     if (e.key === "Enter" && !e.shiftKey && !e.ctrlKey) {
       e.preventDefault();

@@ -8,6 +8,7 @@ import { X, Plus, Trash2, RefreshCw, FolderOpen, Loader2 } from "lucide-react";
 import { attemptPathMutation } from "./pathMutation";
 import type { SkillInfo, SkillsSnapshot } from "../../../../domain/types";
 import { configCarburetor } from "../../../../state/config/config";
+import { skillsCarburetor } from "../../../../state/config/skills";
 import type { IConfigState } from "../../../../state/config/ConfigCarburetor";
 
 /** Shared empty path list for a missing config. */
@@ -209,14 +210,13 @@ const renderSkill = (s: SkillInfo, idx: number) => (
 
 /** Local state of the skills section. */
 interface ISkillsSectionState {
-  snapshot: SkillsSnapshot | null;
   loading: boolean;
   error: string | null;
 }
 
-/** Discovered-skills list with a refresh button. */
+/** Discovered-skills list with a refresh button; the list is the shared one, so a change of the paths updates it. */
 class SkillsSection extends AntiHookComponent<{}, ISkillsSectionState> {
-  public state: ISkillsSectionState = { snapshot: null, loading: false, error: null };
+  public state: ISkillsSectionState = { loading: false, error: null };
 
   // refresh()'s continuation checks this after its await so a late reply
   // cannot setState on an unmounted section (wsRequest's listeners detach
@@ -249,14 +249,14 @@ class SkillsSection extends AntiHookComponent<{}, ISkillsSectionState> {
     void this.refresh();
   }
 
-  /** Requests the discovered skills. */
+  /** Requests the discovered skills; useWS stores the reply. */
   @bind
   protected async refresh(): Promise<void> {
     this.setState({ loading: true, error: null });
     try {
-      const reply = await wsRequest<SkillsSnapshot>("get_skills", {});
+      await wsRequest<SkillsSnapshot>("get_skills", {});
       if (this.disposed) return;
-      this.setState({ loading: false, snapshot: reply.payload as SkillsSnapshot });
+      this.setState({ loading: false });
     } catch (e) {
       if (this.disposed) return;
       this.setState({ loading: false, error: errorText(e) });
@@ -271,7 +271,8 @@ class SkillsSection extends AntiHookComponent<{}, ISkillsSectionState> {
 
   /** Renders the section. */
   public render() {
-    const { snapshot, loading, error } = this.state;
+    const { loading, error } = this.state;
+    const { skills } = this.useCarburetor(skillsCarburetor);
     return (
       <div className="space-y-3" data-test-id="settings-skills-section">
         <div className="flex items-center justify-between">
@@ -291,9 +292,9 @@ class SkillsSection extends AntiHookComponent<{}, ISkillsSectionState> {
         )}
         {loading ? (
           <p className="text-xs text-text-subtle">Scanning…</p>
-        ) : snapshot && snapshot.skills.length > 0 ? (
+        ) : skills.length > 0 ? (
           <ul className="space-y-1.5">
-            {snapshot.skills.map(renderSkill)}
+            {skills.map(renderSkill)}
           </ul>
         ) : (
           <p className="text-xs text-text-muted italic">No skills found in configured paths</p>

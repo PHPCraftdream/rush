@@ -127,6 +127,13 @@ func TestAPICLIEndToEndFlow(t *testing.T) {
 	if _, _, exit := run(nil, "", "api", "messages", "no-such-session"); exit != 4 {
 		t.Fatalf("messages of a missing session exit = %d, want 4", exit)
 	}
+	// Breaks when the CLI takes a page size the routes refuse: that answer exits 1.
+	for _, list := range [][]string{{"sessions", "list"}, {"messages", id}} {
+		mustRun(nil, "", append([]string{"api"}, append(list, "--limit", "200")...)...)
+		if _, _, exit := run(nil, "", append([]string{"api"}, append(list, "--limit", "201")...)...); exit != 2 {
+			t.Fatalf("%v --limit 201 exit = %d, want 2", list, exit)
+		}
+	}
 	mustRun(nil, "", "api", "models")
 
 	// Raw access and the OpenAPI document.

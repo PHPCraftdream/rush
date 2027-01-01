@@ -8,8 +8,11 @@ import { test, expect, Page } from "@playwright/test";
 import { setupMockWS } from "./helpers";
 import { sendMockWSMessage } from "./helpers";
 import { waitForWSSend } from "./helpers";
+import { clearWSSent } from "./helpers";
 import { makeSession } from "./helpers";
+import { makeMessage } from "./helpers";
 import { fulfillAuthOk } from "./helpers";
+import { makeConfig } from "./helpers";
 
 test.beforeEach(async ({ page }) => {
   await setupMockWS(page);
@@ -59,6 +62,166 @@ function attachmentsOf(msg: { payload?: unknown }): { fileName: string; mimeType
   return ((payloadOf(msg).attachments ?? []) as { fileName: string; mimeType: string; data: string }[]);
 }
 
+const onlyA = {
+  name: "only-a",
+  description: "Project A skill",
+  path: "project-a-skills/only-a",
+  instructions: "PROJECT A INSTRUCTIONS",
+};
+const addedSkill = {
+  name: "added-skill",
+  description: "Newly discovered skill",
+  path: "added-skills/added-skill",
+  instructions: "NEW GLOBAL SKILL INSTRUCTIONS",
+};
+
+/** Answers the latest get_skills request with the given skills. */
+async function answerSkills(page: Page, skills: (typeof onlyA)[]) {
+  const request = await waitForWSSend(page, "get_skills");
+  await sendMockWSMessage(page, { id: request.id, type: "skills", payload: { skills, paths: [] } });
+}
+
+// Breaking edit: skip the get_skills refresh when configured skills paths change.
+test("a changed skills path refreshes the open settings and the slash menu", async ({ page }) => {
+  await openSession(page, "skill-path-1", "Skills Path Refresh");
+  await sendMockWSMessage(page, { type: "config", payload: makeConfig() });
+  const input = page.getByTestId("chat-input-textarea");
+  await expect(input).toBeEnabled();
+  await clearWSSent(page);
+  await page.getByTestId("header-more-button").click();
+  await page.getByTestId("header-settings-button").click();
+  const section = page.getByTestId("settings-skills-section");
+  await answerSkills(page, [onlyA]);
+  await expect(section).toContainText("Project A skill");
+
+  const pathInput = page.getByTestId("settings-skills-paths-input");
+  await pathInput.fill("added-skills");
+  await pathInput.press("Enter");
+  const addPath = await waitForWSSend(page, "add_skills_path");
+  expect((addPath.payload as Record<string, unknown>).path).toBe("added-skills");
+  await clearWSSent(page);
+  await sendMockWSMessage(page, { type: "config", payload: makeConfig({ skillsPaths: ["added-skills"] }) });
+  await answerSkills(page, [onlyA, addedSkill]);
+  await expect(section).toContainText("Newly discovered skill");
+
+  await page.getByTestId("settings-skills-paths-remove-0").click();
+  await waitForWSSend(page, "remove_skills_path");
+  await clearWSSent(page);
+  await sendMockWSMessage(page, { type: "config", payload: makeConfig({ skillsPaths: [] }) });
+  await answerSkills(page, [onlyA]);
+  await expect(section).not.toContainText("Newly discovered skill");
+  await expect(section).toContainText("Project A skill");
+
+  await clearWSSent(page);
+  await sendMockWSMessage(page, { type: "config", payload: makeConfig({ skillsPaths: ["added-skills"] }) });
+  await answerSkills(page, [onlyA, addedSkill]);
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("settings-modal")).not.toBeVisible();
+  await input.fill("/added-skill");
+  await expect(page.getByText("Newly discovered skill")).toBeVisible();
+  await input.press("Enter");
+  const message = await waitForWSSend(page, "send_message");
+  expect((message.payload as Record<string, unknown>).content).toBe("NEW GLOBAL SKILL INSTRUCTIONS");
+});
+
+// Breaking edit: retain only the ambiguous skill name, not the chosen path/source.
+test("same-name slash choice persists across messages", async ({ page }) => {
+  await openSession(page, "skill-repeat-1", "Skill Repeat Selection");
+  await sendMockWSMessage(page, {
+    type: "skills",
+    payload: {
+      skills: [
+        {
+          name: "brief",
+          description: "Global brief",
+          path: "global/.claude/commands/brief.md",
+          source: "claude",
+          instructions: "GLOBAL BRIEF",
+        },
+        {
+          name: "brief",
+          description: "Project brief",
+          path: ".rush/commands/brief.md",
+          source: "rush",
+          instructions: "PROJECT BRIEF",
+        },
+      ],
+      paths: [],
+    },
+  });
+  const input = page.getByTestId("chat-input-textarea");
+  await input.fill("/brief");
+  await expect(page.getByText("Project brief")).toBeVisible();
+  await input.press("ArrowDown");
+  await input.press("Enter");
+  const first = await waitForWSSend(page, "send_message");
+  expect((first.payload as Record<string, unknown>).content).toBe("PROJECT BRIEF");
+  await sendMockWSMessage(page, {
+    type: "agent_busy",
+    payload: { SessionID: "skill-repeat-1", Busy: true },
+  });
+  await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeVisible();
+  await sendMockWSMessage(page, {
+    type: "agent_busy",
+    payload: { SessionID: "skill-repeat-1", Busy: false },
+  });
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
+  await clearWSSent(page);
+  await input.fill("/brief");
+  await expect(page.getByText("Project brief")).toBeVisible();
+  await input.press("Enter");
+  const second = await waitForWSSend(page, "send_message");
+  expect((second.payload as Record<string, unknown>).content).toBe("PROJECT BRIEF");
+});
+
+// Before slash dispatch insert: if (this.state.historyOpen && this.handleHistoryMenuKey(e)) return;
+test("history menu cannot intercept Enter while slash menu is visible", async ({ page }) => {
+  await openSession(page, "skill-history-1", "Skill History Menu");
+  await sendMockWSMessage(page, {
+    type: "messages_list",
+    payload: {
+      SessionID: "skill-history-1",
+      Messages: [
+        makeMessage({
+          ID: "skill-history-prompt",
+          SessionID: "skill-history-1",
+          Role: "user",
+          Origin: "web",
+          HumanTyped: true,
+          Parts: [{ type: "text", Text: "Earlier typed prompt" }],
+        }),
+      ],
+      Watermark: 0,
+    },
+  });
+  await expect(page.getByText("Earlier typed prompt")).toBeVisible();
+  await sendMockWSMessage(page, {
+    type: "skills",
+    payload: {
+      skills: [
+        {
+          name: "brief",
+          description: "Project brief",
+          path: ".rush/commands/brief.md",
+          source: "rush",
+          instructions: "PROJECT BRIEF",
+        },
+      ],
+      paths: [],
+    },
+  });
+  const input = page.getByTestId("chat-input-textarea");
+  await page.getByTestId("chat-input-history-button").click();
+  await expect(
+    page.locator('button[title="Click to put this prompt back in the input"]'),
+  ).toContainText("Earlier typed prompt");
+  await input.fill("/brief");
+  await expect(page.getByText("Project brief")).toBeVisible();
+  await input.press("Enter");
+  const message = await waitForWSSend(page, "send_message");
+  expect((message.payload as Record<string, unknown>).content).toBe("PROJECT BRIEF");
+});
+
 test("skill send-now carries pending attachments and clears the badge", async ({ page }) => {
   await openSession(page, "skill-att-1", "Skill Attachment Test");
 
@@ -67,7 +230,12 @@ test("skill send-now carries pending attachments and clears the badge", async ({
     type: "skills",
     payload: {
       skills: [
-        { name: "review", description: "Run the full review checklist", path: "/review", instructions: "Run the full review checklist" },
+        {
+          name: "review",
+          description: "Run the full review checklist",
+          path: "/review",
+          instructions: "Run the full review checklist",
+        },
       ],
     },
   });

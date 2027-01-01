@@ -226,14 +226,42 @@ func TestAPIRunMethodsAndInject(t *testing.T) {
 	if err != nil || run.State != "succeeded" {
 		t.Fatalf("GetRun=%+v,%v", run, err)
 	}
-	if _, err := c.CancelRun(ctx, "run-fixed"); err != nil {
-		t.Fatal(err)
+	cancelled, err := c.CancelRun(ctx, "run-fixed")
+	if err != nil || cancelled.Status != http.StatusOK || cancelled.Run == nil || cancelled.Run.State != "succeeded" {
+		t.Fatalf("CancelRun=%+v,%v", cancelled, err)
 	}
 	if err := c.Inject(ctx, "session-fixed", "continue", true); err != nil {
 		t.Fatal(err)
 	}
 }
 
+// Breaking change: a state-only accepted response must retain HTTP 202 rather than decode as a Run with empty IDs.
+func TestCancelRunAcceptedResponseShape(t *testing.T) {
+	c, _ := apiMethodsClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assertAPIRequest(t, r, "POST", "/runs/run-fixed/cancel", "", `{}`)
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = io.WriteString(w, `{"state":"running"}`)
+	}))
+	result, err := c.CancelRun(apiMethodsContext(t), "run-fixed")
+	if err != nil || result.Status != http.StatusAccepted || result.State != "running" || result.Run != nil {
+		t.Fatalf("CancelRun=%+v,%v", result, err)
+	}
+}
+
+// Breaking change: changing the HTTP 200 response into an accepted-state response drops the returned full run.
+func TestCancelRunFullResponse(t *testing.T) {
+	c, _ := apiMethodsClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assertAPIRequest(t, r, "POST", "/runs/run-fixed/cancel", "", `{}`)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, goldenRun)
+	}))
+	result, err := c.CancelRun(apiMethodsContext(t), "run-fixed")
+	if err != nil || result.Status != http.StatusOK || result.Run == nil || result.Run.State != "succeeded" {
+		t.Fatalf("CancelRun=%+v,%v", result, err)
+	}
+}
+
+// Breaking change: removing generated run idempotency keys makes POST retries create multiple runs.
 func TestCreateRunGeneratedIdempotencyKey(t *testing.T) {
 	c, _ := apiMethodsClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		key := r.Header.Get("Idempotency-Key")
@@ -617,7 +645,6 @@ func TestListBatchQuestionsMethodDecodeAndNotFound(t *testing.T) {
 	if raw, marshalErr := json.Marshal(item); marshalErr != nil || !reflect.DeepEqual(json.RawMessage(raw), json.RawMessage(goldenQuestionsItem)) {
 		t.Fatalf("wire item mismatch: %s", raw)
 	}
-
 	notFound, _ := apiMethodsClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/problem+json")
 		w.WriteHeader(http.StatusNotFound)

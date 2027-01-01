@@ -27,6 +27,9 @@ type APIRoute struct {
 	Handler             http.HandlerFunc
 	Params              []APIParam
 	ResponseDescription string
+	RequestBodySchema   string
+	RequestBodyRequired bool
+	NoRequestBody       bool
 }
 
 func APIRoutes() []APIRoute {
@@ -66,7 +69,7 @@ func apiOpenAPIHandler(w http.ResponseWriter, r *http.Request) {
 func apiPermissionRouteDeclarations() []APIRoute {
 	return []APIRoute{
 		{Method: http.MethodGet, Pattern: "/permissions", Scope: "run", Summary: "List pending permissions", OperationID: "listPermissions", Handler: apiPermissionPlaceholder, Params: []APIParam{{Name: "session", In: "query", Description: "Filter by session ID"}}, ResponseDescription: "Pending permission requests"},
-		{Method: http.MethodPost, Pattern: "/permissions/{id}", Scope: "run", Summary: "Answer permission request", OperationID: "answerPermission", Handler: apiPermissionPlaceholder, Params: []APIParam{{Name: "id", In: "path", Required: true, Description: "Permission request ID"}}, ResponseDescription: "Permission decision recorded"},
+		{Method: http.MethodPost, Pattern: "/permissions/{id}", Scope: "run", Summary: "Answer permission request", OperationID: "answerPermission", Handler: apiPermissionPlaceholder, Params: []APIParam{{Name: "id", In: "path", Required: true, Description: "Permission request ID"}}, ResponseDescription: "Permission decision recorded", RequestBodySchema: "PermissionAnswerRequest", RequestBodyRequired: true},
 	}
 }
 
@@ -120,10 +123,10 @@ func apiReadPlaceholder(w http.ResponseWriter, r *http.Request) {
 
 func apiRunRoutes() []APIRoute {
 	return []APIRoute{
-		{Method: http.MethodPost, Pattern: "/sessions/{id}/runs", Scope: "run", Summary: "Create run", OperationID: "createRun", Params: []APIParam{{Name: "id", In: "path", Required: true, Description: "Session ID"}, {Name: "Idempotency-Key", In: "header", Description: "Optional request idempotency key"}}, ResponseDescription: "Run accepted"},
+		{Method: http.MethodPost, Pattern: "/sessions/{id}/runs", Scope: "run", Summary: "Create run", OperationID: "createRun", Params: []APIParam{{Name: "id", In: "path", Required: true, Description: "Session ID"}, {Name: "Idempotency-Key", In: "header", Description: "Optional request idempotency key"}}, ResponseDescription: "Run accepted", RequestBodySchema: "RunCreateRequest", RequestBodyRequired: true},
 		{Method: http.MethodGet, Pattern: "/runs/{id}", Scope: "read", Summary: "Get run", OperationID: "getRun", Params: []APIParam{{Name: "id", In: "path", Required: true, Description: "Run ID"}, {Name: "wait", In: "query", Description: "Wait up to 30 seconds for a state change"}}, ResponseDescription: "Run status"},
-		{Method: http.MethodPost, Pattern: "/runs/{id}/cancel", Scope: "run", Summary: "Cancel run", OperationID: "cancelRun", Params: []APIParam{{Name: "id", In: "path", Required: true, Description: "Run ID"}}, ResponseDescription: "Run cancellation status"},
-		{Method: http.MethodPost, Pattern: "/sessions/{id}/inject", Scope: "run", Summary: "Inject message", OperationID: "injectMessage", Params: []APIParam{{Name: "id", In: "path", Required: true, Description: "Session ID"}}, ResponseDescription: "Message accepted"},
+		{Method: http.MethodPost, Pattern: "/runs/{id}/cancel", Scope: "run", Summary: "Cancel run", OperationID: "cancelRun", Params: []APIParam{{Name: "id", In: "path", Required: true, Description: "Run ID"}}, ResponseDescription: "Run cancellation status", NoRequestBody: true},
+		{Method: http.MethodPost, Pattern: "/sessions/{id}/inject", Scope: "run", Summary: "Inject message", OperationID: "injectMessage", Params: []APIParam{{Name: "id", In: "path", Required: true, Description: "Session ID"}}, ResponseDescription: "Message accepted", RequestBodySchema: "RunInjectRequest", RequestBodyRequired: true},
 	}
 }
 
@@ -155,8 +158,8 @@ func apiRunRoutesWithPlaceholders() []APIRoute {
 
 func apiSessionRoutes() []APIRoute {
 	return []APIRoute{
-		{Method: http.MethodPost, Pattern: "/sessions", Scope: "run", Summary: "Create session", OperationID: "createSession", Handler: apiSessionPlaceholder, Params: []APIParam{{Name: "Idempotency-Key", In: "header", Description: "Optional request idempotency key"}}, ResponseDescription: "Created session"},
-		{Method: http.MethodPost, Pattern: "/sessions/{id}/fork", Scope: "run", Summary: "Fork session", OperationID: "forkSession", Handler: apiSessionPlaceholder, Params: []APIParam{{Name: "id", In: "path", Required: true, Description: "Session ID"}, {Name: "Idempotency-Key", In: "header", Description: "Optional request idempotency key"}}, ResponseDescription: "Forked session"},
+		{Method: http.MethodPost, Pattern: "/sessions", Scope: "run", Summary: "Create session", OperationID: "createSession", Handler: apiSessionPlaceholder, Params: []APIParam{{Name: "Idempotency-Key", In: "header", Description: "Optional request idempotency key"}}, ResponseDescription: "Created session", RequestBodySchema: "SessionTitleRequest"},
+		{Method: http.MethodPost, Pattern: "/sessions/{id}/fork", Scope: "run", Summary: "Fork session", OperationID: "forkSession", Handler: apiSessionPlaceholder, Params: []APIParam{{Name: "id", In: "path", Required: true, Description: "Session ID"}, {Name: "Idempotency-Key", In: "header", Description: "Optional request idempotency key"}}, ResponseDescription: "Forked session", RequestBodySchema: "SessionTitleRequest"},
 		{Method: http.MethodDelete, Pattern: "/sessions/{id}", Scope: "run", Summary: "Delete session", OperationID: "deleteSession", Handler: apiSessionPlaceholder, Params: []APIParam{{Name: "id", In: "path", Required: true, Description: "Session ID"}}, ResponseDescription: "Session deleted"},
 	}
 }
@@ -289,6 +292,11 @@ func protectAPIRoute(route APIRoute) http.Handler {
 	})
 }
 
+// BodyMethod reports whether a route method ordinarily carries a request body.
+func BodyMethod(method string) bool {
+	return method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch
+}
+
 func BuildOpenAPIDocument(routes []APIRoute) map[string]any {
 	paths := make(map[string]any)
 	ordered := append([]APIRoute(nil), routes...)
@@ -304,6 +312,18 @@ func BuildOpenAPIDocument(routes []APIRoute) map[string]any {
 			"summary":      route.Summary,
 			"responses":    openAPIResponses(route.Method, route.OperationID, route.ResponseDescription),
 			"x-rush-scope": route.Scope,
+		}
+		if route.RequestBodySchema != "" {
+			if _, ok := openAPIRequestSchemas()[route.RequestBodySchema]; !ok {
+				panic("undefined request schema: " + route.RequestBodySchema)
+			}
+			body := map[string]any{"content": map[string]any{"application/json": map[string]any{"schema": map[string]any{"$ref": "#/components/schemas/" + route.RequestBodySchema}}}}
+			if route.RequestBodyRequired {
+				body["required"] = true
+			}
+			operation["requestBody"] = body
+		} else if BodyMethod(route.Method) && !route.NoRequestBody {
+			panic("API route with request body lacks a schema: " + route.OperationID)
 		}
 		if route.OperationID == "createBatch" {
 			operation["description"] = "Submit a batch. The request body is an external batch spec: {mode, items:[...]}; task leaves accept the P1 controls id, needs and if (author logic), the boolean continue_on_error (an ordinary executor failure then counts as success while outcome_state stays failed and the node reports tolerated) and timeout (a positive Go duration string such as 45s, at most the token ceiling; the node ends timed_out when one attempt runs that long). Structural duplicates, wrong-case aliases and unsupported later-lane fields are refused with typed diagnostics (code, path, byte offset) in the problem detail; graph-level refusals (unknown_need, duplicate_name, dependency_cycle) are likewise typed 400 diagnostics. A task leaf with an id under a parallel parent may declare matrix (and matrix_bind for view limit): it is expanded into one node per combination before admission, every row is checked and counted against the token limits, and the rows report the same item_id with matrix_row and matrix_values. A matrix refusal is a typed 400 diagnostic."
@@ -366,10 +386,11 @@ func BuildOpenAPIDocument(routes []APIRoute) map[string]any {
 	return map[string]any{
 		"openapi": "3.1.0",
 		"info":    map[string]any{"title": "Rush API", "version": version.VersionLine()},
+		"servers": []any{map[string]any{"url": ApiBasePath}},
 		"paths":   paths,
 		"components": map[string]any{
 			"securitySchemes": map[string]any{"bearerAuth": map[string]any{"type": "http", "scheme": "bearer"}},
-			"schemas":         map[string]any{"Problem": map[string]any{"type": "object", "properties": map[string]any{"type": map[string]any{"type": "string"}, "title": map[string]any{"type": "string"}, "status": map[string]any{"type": "integer"}, "detail": map[string]any{"type": "string"}, "instance": map[string]any{"type": "string"}}}},
+			"schemas":         openAPIRequestSchemas(),
 		},
 	}
 }
@@ -492,14 +513,14 @@ func BatchRouteDeclarations() []APIRoute {
 	node := APIParam{Name: "node", In: "path", Required: true, Description: "Batch node ID"}
 	key := APIParam{Name: "Idempotency-Key", In: "header", Description: "Optional request idempotency key; a replay returns the original root"}
 	return []APIRoute{
-		{Method: http.MethodPost, Pattern: "/batches", Scope: "run", Summary: "Submit batch", OperationID: "createBatch", Params: []APIParam{key}, ResponseDescription: "Batch accepted"},
-		{Method: http.MethodPost, Pattern: "/tasks", Scope: "run", Summary: "Submit one agent task", OperationID: "createTask", Params: []APIParam{key}, ResponseDescription: "Task accepted as a one-item batch"},
+		{Method: http.MethodPost, Pattern: "/batches", Scope: "run", Summary: "Submit batch", OperationID: "createBatch", Params: []APIParam{key}, ResponseDescription: "Batch accepted", RequestBodySchema: "BatchCreateRequest", RequestBodyRequired: true},
+		{Method: http.MethodPost, Pattern: "/tasks", Scope: "run", Summary: "Submit one agent task", OperationID: "createTask", Params: []APIParam{key}, ResponseDescription: "Task accepted as a one-item batch", RequestBodySchema: "TaskCreateRequest", RequestBodyRequired: true},
 		{Method: http.MethodGet, Pattern: "/batches/{root}", Scope: "read", Summary: "Get batch", OperationID: "getBatch", Params: []APIParam{root}, ResponseDescription: "Batch state and nodes"},
 		{Method: http.MethodGet, Pattern: "/batches/{root}/nodes/{node}", Scope: "read", Summary: "Get batch node", OperationID: "getBatchNode", Params: []APIParam{root, node}, ResponseDescription: "Batch node"},
-		{Method: http.MethodPost, Pattern: "/batches/{root}/nodes/{node}/add", Scope: "run", Summary: "Add batch items", OperationID: "addBatchItems", Params: []APIParam{root, node}, ResponseDescription: "Fragment accepted and appended to the live batch (202)"},
-		{Method: http.MethodPost, Pattern: "/batches/{root}/stop", Scope: "run", Summary: "Stop batch", OperationID: "stopBatch", Params: []APIParam{root}, ResponseDescription: "Stop request queued"},
-		{Method: http.MethodPost, Pattern: "/batches/{root}/nodes/{node}/stop", Scope: "run", Summary: "Stop batch node", OperationID: "stopBatchNode", Params: []APIParam{root, node}, ResponseDescription: "Stop request queued"},
-		{Method: http.MethodPost, Pattern: "/batches/{root}/nodes/{node}/answer", Scope: "run", Summary: "Answer a held question", OperationID: "answerBatchQuestion", Params: []APIParam{root, node}, ResponseDescription: "Answer delivered to the existing node execution"},
+		{Method: http.MethodPost, Pattern: "/batches/{root}/nodes/{node}/add", Scope: "run", Summary: "Add batch items", OperationID: "addBatchItems", Params: []APIParam{root, node}, ResponseDescription: "Fragment accepted and appended to the live batch (202)", RequestBodySchema: "BatchItemsFragment", RequestBodyRequired: true},
+		{Method: http.MethodPost, Pattern: "/batches/{root}/stop", Scope: "run", Summary: "Stop batch", OperationID: "stopBatch", Params: []APIParam{root}, ResponseDescription: "Stop request queued", NoRequestBody: true},
+		{Method: http.MethodPost, Pattern: "/batches/{root}/nodes/{node}/stop", Scope: "run", Summary: "Stop batch node", OperationID: "stopBatchNode", Params: []APIParam{root, node}, ResponseDescription: "Stop request queued", NoRequestBody: true},
+		{Method: http.MethodPost, Pattern: "/batches/{root}/nodes/{node}/answer", Scope: "run", Summary: "Answer a held question", OperationID: "answerBatchQuestion", Params: []APIParam{root, node}, ResponseDescription: "Answer delivered to the existing node execution", RequestBodySchema: "BatchAnswerRequest", RequestBodyRequired: true},
 	}
 }
 
@@ -513,7 +534,7 @@ func ExactQuestionRouteDeclarations() []APIRoute {
 	ref := APIParam{Name: "ref", In: "path", Required: true, Description: "Accepted answer reference"}
 	return []APIRoute{
 		{Method: http.MethodGet, Pattern: "/batches/{root}/questions", Scope: "read", Summary: "List exact questions", OperationID: "listBatchQuestions", Params: []APIParam{root}, ResponseDescription: "Exact questions of the batch the token was reached by"},
-		{Method: http.MethodPost, Pattern: "/batches/{root}/nodes/{node}/answer-exact", Scope: "run", Summary: "Answer an exact question", OperationID: "answerBatchQuestionExact", Params: []APIParam{root, node, wait}, ResponseDescription: "Exact answer receipt with its delivery-status ref; delivered only from the consumption receipt"},
+		{Method: http.MethodPost, Pattern: "/batches/{root}/nodes/{node}/answer-exact", Scope: "run", Summary: "Answer an exact question", OperationID: "answerBatchQuestionExact", Params: []APIParam{root, node, wait}, ResponseDescription: "Exact answer receipt with its delivery-status ref; delivered only from the consumption receipt", RequestBodySchema: "BatchExactAnswerRequest", RequestBodyRequired: true},
 		{Method: http.MethodGet, Pattern: "/batches/{root}/nodes/{node}/answer-exact/{ref}", Scope: "read", Summary: "Get exact answer delivery status", OperationID: "getBatchAnswerExact", Params: []APIParam{root, node, ref}, ResponseDescription: "Answer status from the store's consumption receipt"},
 	}
 }

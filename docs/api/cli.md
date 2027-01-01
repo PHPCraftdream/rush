@@ -97,7 +97,7 @@ Session commands.
 List sessions (table, or `--json` one object per line).
 
 - `--after`: return items after this cursor.
-- `--limit`: page size (1-10000).
+- `--limit`: page size (1-200; omitted uses the server default).
 - `--all`: follow pagination up to the hard cap of 10000 items.
 
 ### rush api sessions get
@@ -125,7 +125,7 @@ Delete a session (`--quiet` prints nothing).
 List the messages of a session.
 
 - `--after`: return items after this cursor.
-- `--limit`: page size (1-10000).
+- `--limit`: page size (1-200; omitted uses the server default).
 - `--all`: follow pagination up to the hard cap of 10000 items.
 
 ### rush api models
@@ -144,7 +144,7 @@ Send a request to a path relative to `/api/v1`; the response body goes to stdout
 
 ### rush api run
 
-Create a run in a session. By default it waits and prints the final answer text. Exit 6 when the run pauses for a human: stderr names the pending permission and the exact `rush api permissions allow ID` command.
+Create a run in a session. By default it waits and prints the final answer text. With `--json`, it prints the completed run object without fetching message history. Text mode looks up the final message by ID using bounded 200-message pages. Exit 6 when the run pauses for a human: stderr names the pending permission and the exact `rush api permissions allow ID` command.
 
 - `--role`: role for the run.
 - `--model`: model override for the run.
@@ -207,11 +207,11 @@ Wait for a run to finish or pause (bounded by the global `--timeout`).
 
 ### rush api runs cancel
 
-Request cancellation of a run.
+Request cancellation of a run. With `--json`, an already inactive run (`HTTP 200`) prints its full run object; an accepted cancellation (`HTTP 202`) prints `{ "status": 202, "state": "…" }` because the server does not return run IDs in that response. Plain mode reports the HTTP status and state without inventing identifiers.
 
 ### rush api cancel
 
-Short form of `runs cancel RUN`.
+Short form of `runs cancel RUN`, with the same output contract.
 
 ### rush api events
 

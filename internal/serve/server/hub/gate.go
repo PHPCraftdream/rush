@@ -163,6 +163,9 @@ func (g *gate) readPump(ctx context.Context, c *Client) {
 	// below is abandoned via ctx.Done().
 	defer c.conn.Close()
 	defer func() {
+		// Publish closure before unregister: Run may receive unregister before
+		// the earlier register from its separate buffered channel.
+		c.closed.Store(true)
 		select {
 		case g.hub.unregister <- c:
 		case <-g.hub.stopped:

@@ -1,6 +1,205 @@
 {
   "components": {
     "schemas": {
+      "BatchAnswerRequest": {
+        "properties": {
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      },
+      "BatchCreateRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "env": {
+            "type": "object"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/BatchItemSpec"
+            },
+            "type": "array"
+          },
+          "max_agent_depth": {
+            "maximum": 2,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_parallel": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mode": {
+            "enum": [
+              "parallel",
+              "sequential"
+            ],
+            "type": "string"
+          },
+          "notify": {
+            "enum": [
+              "all",
+              "each"
+            ],
+            "type": "string"
+          },
+          "on_fail": {
+            "enum": [
+              "stop",
+              "continue"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "BatchExactAnswerRequest": {
+        "properties": {
+          "route_revision": {
+            "type": "string"
+          },
+          "sequence": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "token": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "token",
+          "sequence",
+          "route_revision",
+          "text"
+        ],
+        "type": "object"
+      },
+      "BatchItemSpec": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/BatchNestedSpec"
+          },
+          {
+            "$ref": "#/components/schemas/BatchTaskSpec"
+          }
+        ]
+      },
+      "BatchItemsFragment": {
+        "items": {
+          "$ref": "#/components/schemas/BatchItemSpec"
+        },
+        "minItems": 1,
+        "type": "array"
+      },
+      "BatchNestedSpec": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/BatchItemSpec"
+            },
+            "type": "array"
+          },
+          "max_agent_depth": {
+            "maximum": 2,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_parallel": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mode": {
+            "enum": [
+              "parallel",
+              "sequential"
+            ],
+            "type": "string"
+          },
+          "notify": {
+            "enum": [
+              "all",
+              "each"
+            ],
+            "type": "string"
+          },
+          "on_fail": {
+            "enum": [
+              "stop",
+              "continue"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "BatchTaskSpec": {
+        "additionalProperties": false,
+        "properties": {
+          "continue_on_error": {
+            "type": "boolean"
+          },
+          "env": {
+            "type": "object"
+          },
+          "id": {
+            "type": "string"
+          },
+          "if": {
+            "type": "string"
+          },
+          "input": {},
+          "matrix": {
+            "type": "object"
+          },
+          "matrix_bind": {
+            "type": "object"
+          },
+          "max_agent_depth": {
+            "maximum": 2,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "needs": {
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "timeout": {
+            "type": "string"
+          },
+          "tool": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "tool"
+        ],
+        "type": "object"
+      },
+      "PermissionAnswerRequest": {
+        "properties": {
+          "decision": {
+            "enum": [
+              "allow",
+              "deny"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "decision"
+        ],
+        "type": "object"
+      },
       "Problem": {
         "properties": {
           "detail": {
@@ -19,6 +218,79 @@
             "type": "string"
           }
         },
+        "required": [
+          "type",
+          "title",
+          "status"
+        ],
+        "type": "object"
+      },
+      "RunCreateRequest": {
+        "properties": {
+          "max_agent_depth": {
+            "type": "integer"
+          },
+          "model": {
+            "type": "string"
+          },
+          "prompt": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "prompt"
+        ],
+        "type": "object"
+      },
+      "RunInjectRequest": {
+        "properties": {
+          "message": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "message"
+        ],
+        "type": "object"
+      },
+      "SessionTitleRequest": {
+        "properties": {
+          "title": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "TaskCreateRequest": {
+        "properties": {
+          "max_agent_depth": {
+            "maximum": 2,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "prompt": {
+            "type": "string"
+          },
+          "resume_session_id": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          },
+          "timeout_seconds": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "prompt"
+        ],
         "type": "object"
       }
     },
@@ -50,6 +322,16 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BatchCreateRequest"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "202": {
             "content": {
@@ -504,6 +786,16 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BatchItemsFragment"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "202": {
             "content": {
@@ -660,6 +952,16 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BatchAnswerRequest"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "202": {
             "content": {
@@ -833,6 +1135,16 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BatchExactAnswerRequest"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "content": {
@@ -2155,6 +2467,16 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PermissionAnswerRequest"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "content": {
@@ -2721,6 +3043,15 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionTitleRequest"
+              }
+            }
+          }
+        },
         "responses": {
           "201": {
             "content": {
@@ -3289,6 +3620,15 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionTitleRequest"
+              }
+            }
+          }
+        },
         "responses": {
           "201": {
             "content": {
@@ -3434,6 +3774,16 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RunInjectRequest"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "202": {
             "content": {
@@ -3731,6 +4081,16 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RunCreateRequest"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "202": {
             "content": {
@@ -3876,6 +4236,16 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TaskCreateRequest"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "202": {
             "content": {
@@ -4131,5 +4501,10 @@
         "x-rush-scope": "read"
       }
     }
-  }
+  },
+  "servers": [
+    {
+      "url": "/api/v1"
+    }
+  ]
 }

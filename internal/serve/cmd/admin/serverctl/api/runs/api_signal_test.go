@@ -119,6 +119,21 @@ func TestAPICLIEventsFollowInterruptExits130WithoutCancellingRuns(t *testing.T) 
 	_ = stdout
 }
 
+// Breaking change: treating HTTP 202 like 200 fabricates empty run IDs in JSON cancellation output.
+func TestAPICLICancelJSONPreservesAcceptedAndInactiveShapes(t *testing.T) {
+	accepted := newFakeRunServer(t)
+	accepted.cancelAccepted = true
+	code, stdout, stderr := runInProcess(t, accepted.URL, "runs", "cancel", "r1", "--json")
+	if code != 0 || strings.TrimSpace(stdout) != `{"status":202,"state":"running"}` || stderr != "" {
+		t.Fatalf("accepted code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	inactive := newFakeRunServer(t)
+	code, stdout, stderr = runInProcess(t, inactive.URL, "cancel", "r1", "--json")
+	if code != 0 || !strings.Contains(stdout, `"id":"r1"`) || strings.Contains(stdout, `"id":""`) || stderr != "" {
+		t.Fatalf("inactive code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+}
+
 // TestAPISignalContextDistinguishesSignalFromDeadline pins the contract the
 // exit codes rely on: a cancelled parent is never reported as an interrupt.
 func TestAPISignalContextDistinguishesSignalFromDeadline(t *testing.T) {
@@ -132,6 +147,33 @@ func TestAPISignalContextDistinguishesSignalFromDeadline(t *testing.T) {
 	<-ctx.Done()
 	if interrupted() {
 		t.Fatal("a parent cancellation was reported as an interrupt")
+	}
+}
+
+// Breaking change: JSON run output must not fetch up to the 10000-message text-history cap.
+func TestAPICLIRunJSONSkipsHistoryAndTextFindsLateFinalMessage(t *testing.T) {
+	jsonServer := newFakeRunServer(t, "succeeded")
+	jsonServer.messageCount = 10001
+	jsonServer.finalMessageID = "m-10000"
+	code, stdout, stderr := runInProcess(t, jsonServer.URL, "run", "s1", "x", "--json")
+	if code != 0 || !strings.Contains(stdout, `"message_id":"m-10000"`) || stderr != "" {
+		t.Fatalf("JSON run code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if calls := jsonServer.seen(http.MethodGet, "/sessions/s1/messages"); len(calls) != 0 {
+		t.Errorf("JSON run fetched message history: %d calls", len(calls))
+	}
+
+	// The first page, and the message behind the old cap of 10000.
+	for id, pages := range map[string]int{"m-00000": 1, "m-10000": 51} {
+		server := newFakeRunServer(t, "succeeded")
+		server.messageCount, server.finalMessageID, server.finalText = 10001, id, "text of "+id
+		code, stdout, stderr = runInProcess(t, server.URL, "run", "s1", "x")
+		if code != 0 || stdout != "text of "+id+"\n" || stderr != "" {
+			t.Fatalf("%s: code=%d stdout=%q stderr=%q", id, code, stdout, stderr)
+		}
+		if calls := server.seen(http.MethodGet, "/sessions/s1/messages"); len(calls) != pages {
+			t.Fatalf("%s: %d message pages, want %d", id, len(calls), pages)
+		}
 	}
 }
 

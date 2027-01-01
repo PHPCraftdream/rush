@@ -266,6 +266,13 @@ func (e *RunError) Error() string {
 	return "run failed"
 }
 
+// RunCancellation preserves whether cancellation was accepted or the run was already inactive.
+type RunCancellation struct {
+	Status int
+	State  string
+	Run    *Run
+}
+
 // RunAccepted describes an accepted run submission.
 type RunAccepted struct {
 	RunID     string `json:"run_id"`

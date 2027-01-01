@@ -140,6 +140,11 @@ type Client struct {
 	// held in memory for its lifetime only.
 	settingsPassword atomic.Pointer[string]
 
+	// closed is set by readPump before it queues unregister. Hub.Run checks it
+	// when registration is finally handled, because unregister and register
+	// use separate buffered channels and may be selected in either order.
+	closed atomic.Bool
+
 	// sendMu orders close(send) (hub goroutine) against replies sent from
 	// handler goroutines, so a reply racing shutdown is dropped instead of
 	// panicking into a recover.
