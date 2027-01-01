@@ -16,6 +16,7 @@ func TestConvertToToolResult_InvalidBase64(t *testing.T) {
 		ToolCallID: "call_123",
 		ToolName:   "test_tool",
 		Result: fantasy.ToolResultOutputContentMedia{
+			Text:      "saved to file: out.txt",
 			Data:      "abc\x80def",
 			MediaType: "image/png",
 		},
@@ -25,6 +26,8 @@ func TestConvertToToolResult_InvalidBase64(t *testing.T) {
 	require.True(t, tr.IsError)
 	require.Empty(t, tr.Data)
 	require.Contains(t, tr.Content, "invalid encoding")
+	// Fails if ConvertToToolResult drops r.Text of invalid media.
+	require.Contains(t, tr.Content, "saved to file: out.txt")
 	require.Equal(t, "call_123", tr.ToolCallID)
 	require.Equal(t, "test_tool", tr.Name)
 }

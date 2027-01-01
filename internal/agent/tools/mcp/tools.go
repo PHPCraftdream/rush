@@ -212,7 +212,7 @@ func convertToolResult(ctx context.Context, result *mcp.CallToolResult) (ToolRes
 			IsError:   result.IsError,
 			Type:      "image",
 			Content:   textContent,
-			Data:      ensureRawBytes(imageData),
+			Data:      ensureRawBytes(imageData, imageMimeType),
 			MediaType: imageMimeType,
 		}, nil
 	}
@@ -222,7 +222,7 @@ func convertToolResult(ctx context.Context, result *mcp.CallToolResult) (ToolRes
 			IsError:   result.IsError,
 			Type:      "media",
 			Content:   textContent,
-			Data:      ensureRawBytes(audioData),
+			Data:      ensureRawBytes(audioData, audioMimeType),
 			MediaType: audioMimeType,
 		}, nil
 	}
@@ -408,34 +408,22 @@ func filterTools(mcpCfg config.MCPConfig, tools []*Tool) []*Tool {
 	return tools
 }
 
-// ensureRawBytes normalizes MCP media data into raw binary bytes.
-//
-// The MCP Go SDK's json.Unmarshal normally base64-decodes
-// ImageContent.Data into raw bytes automatically. However, some MCP
-// transports (notably Docker over stdio) can deliver data in
-// unexpected formats. This function handles both cases:
-//
-//   - If data looks like a valid base64 string (ASCII-only, decodable)
-//     it is decoded and the raw bytes are returned.
-//   - If data is already raw binary (contains bytes > 127) it is
-//     returned as-is.
-func ensureRawBytes(data []byte) []byte {
-	if len(data) == 0 {
+// ensureRawBytes repairs transports that leave a base64 media envelope in
+// Data. SDK-decoded bytes and text that merely resembles base64 stay intact.
+func ensureRawBytes(data []byte, mediaType string) []byte {
+	if len(data) == 0 || mediaMatchesMagic(data, mediaType) {
 		return data
 	}
 
-	normalized := normalizeBase64Input(data)
-	if decoded, ok := decodeBase64(normalized); ok {
+	decoded, ok := decodeBase64(normalizeBase64Input(data))
+	if ok && mediaMatchesMagic(decoded, mediaType) {
 		return decoded
 	}
-
-	// Already raw binary — return unchanged.
 	return data
 }
 
 func normalizeBase64Input(data []byte) []byte {
-	normalized := strings.Join(strings.Fields(string(data)), "")
-	return []byte(normalized)
+	return []byte(strings.Join(strings.Fields(string(data)), ""))
 }
 
 func decodeBase64(data []byte) ([]byte, bool) {
@@ -785,7 +773,7 @@ func (o *Owner) reconnect(ctx context.Context, cfg *config.ConfigStore, name str
 		}
 	}
 	info, _ := states.Get(name)
-	if info.State != StateError || (attempt != nil && time.Since(attempt.finished) < reconnectPause) {
+	if info.State != StateError || (attempt != nil && !attempt.finished.IsZero() && time.Since(attempt.finished) < reconnectPause) {
 		lifecycleMu.Unlock()
 		return false
 	}
@@ -799,8 +787,7 @@ func (o *Owner) reconnect(ctx context.Context, cfg *config.ConfigStore, name str
 	err := initializeSingleForOwner(o, ctx, name, cfg)
 
 	lifecycleMu.Lock()
-	// A canceled caller says nothing about the server, so it starts no pause.
-	if ctx.Err() == nil {
+	if ctx.Err() == nil && err != nil {
 		attempt.finished = time.Now()
 	}
 	close(attempt.done)
@@ -821,9 +808,11 @@ func spillOversizedMedia(result *mcp.CallToolResult) error {
 		var mime, kind string
 		switch content := v.(type) {
 		case *mcp.ImageContent:
-			data, mime, kind = ensureRawBytes(content.Data), content.MIMEType, "image"
+			mime, kind = content.MIMEType, "image"
+			data = ensureRawBytes(content.Data, mime)
 		case *mcp.AudioContent:
-			data, mime, kind = ensureRawBytes(content.Data), content.MIMEType, "audio"
+			mime, kind = content.MIMEType, "audio"
+			data = ensureRawBytes(content.Data, mime)
 		default:
 			continue
 		}

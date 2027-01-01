@@ -3,7 +3,6 @@ package mcp
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -46,56 +45,52 @@ func TestEnsureRawBytes(t *testing.T) {
 	tests := []struct {
 		name     string
 		input    []byte
+		mimeType string
 		wantData []byte
 	}{
 		{
-			name:     "already base64 encoded",
-			input:    []byte("SGVsbG8gV29ybGQh"), // "Hello World!" in base64
-			wantData: []byte("Hello World!"),
+			name:     "already base64 encoded image",
+			input:    []byte("iVBORw0KGgo="),
+			mimeType: "image/png",
+			wantData: []byte("\x89PNG\r\n\x1a\n"),
+		},
+		{
+			name:     "base64 encoded image with matching MIME",
+			input:    []byte("iVBORw0KGgo="),
+			mimeType: "image/png; charset=binary",
+			wantData: []byte("\x89PNG\r\n\x1a\n"),
 		},
 		{
 			name:     "raw binary data (PNG header)",
 			input:    []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A},
+			mimeType: "image/png",
 			wantData: []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A},
 		},
 		{
 			name:     "raw binary with high bytes",
-			input:    []byte{0xFF, 0xD8, 0xFF, 0xE0}, // JPEG header
+			input:    []byte{0xFF, 0xD8, 0xFF, 0xE0},
+			mimeType: "image/jpeg",
 			wantData: []byte{0xFF, 0xD8, 0xFF, 0xE0},
 		},
 		{
-			name:     "empty data",
-			input:    []byte{},
-			wantData: []byte{},
+			name:     "base64-like unknown media stays unchanged",
+			input:    []byte("YQ=="),
+			mimeType: "application/octet-stream",
+			wantData: []byte("YQ=="),
 		},
 		{
-			name:     "base64 with padding",
-			input:    []byte("YQ=="), // "a" in base64
-			wantData: []byte("a"),
-		},
-		{
-			name:     "base64 without padding",
-			input:    []byte("YQ"),
-			wantData: []byte("a"),
-		},
-		{
-			name:     "base64 with whitespace",
-			input:    []byte("U0dWc2JHOGdWMjl5YkdRaA==\n"),
-			wantData: []byte("SGVsbG8gV29ybGQh"),
+			name:     "raw PCM that resembles base64",
+			input:    bytes.Repeat([]byte{0x41}, 300_000),
+			mimeType: "audio/L16;rate=16000;channels=1",
+			wantData: bytes.Repeat([]byte{0x41}, 300_000),
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			result := ensureRawBytes(tt.input)
+			result := ensureRawBytes(tt.input, tt.mimeType)
 			require.Equal(t, tt.wantData, result)
-
-			if len(result) > 0 && !bytes.Equal(result, tt.input) {
-				reEncoded := base64.StdEncoding.EncodeToString(result)
-				_, err := base64.StdEncoding.DecodeString(reEncoded)
-				require.NoError(t, err, "re-encoded result should be valid base64")
-			}
 		})
 	}
 }
@@ -226,6 +221,59 @@ func TestRunToolPreservesExactNumericArguments(t *testing.T) {
 		_, err := owner.RunTool(context.Background(), store, name, "inspect", input)
 		require.ErrorContains(t, err, "error parsing parameters")
 	}
+}
+
+// One-line break: returning data instead of decoded leaves the Docker base64 envelope encoded.
+func TestRunToolDecodesDockerBase64Media(t *testing.T) {
+	const name = "docker-base64-image"
+	server := mcp.NewServer(&mcp.Implementation{Name: name}, nil)
+	server.AddTool(&mcp.Tool{Name: "image", InputSchema: map[string]any{"type": "object"}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{
+			&mcp.ImageContent{Data: []byte("iVBORw0KGgo="), MIMEType: "image/png"},
+		}}, nil
+	})
+	httpServer := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
+	cleanupTestMCPServer(t, server, httpServer)
+	store := persistedMCPStore(t, name, httpServer.URL, false)
+	owner, err := Acquire()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, owner.Close(context.Background())) }()
+	require.NoError(t, owner.InitializeSingle(context.Background(), name, store))
+
+	result, err := owner.RunTool(context.Background(), store, name, "image", "{}")
+	require.NoError(t, err)
+	require.Equal(t, "image", result.Type)
+	require.Equal(t, []byte("\x89PNG\r\n\x1a\n"), result.Data)
+}
+
+// One-line break: removing MIME-and-magic validation corrupts SDK-decoded PCM.
+func TestRunToolSpillsRawPCMWithoutRedecoding(t *testing.T) {
+	isolateTempDir(t)
+	const name = "raw-pcm-spill"
+	raw := bytes.Repeat([]byte{0x41}, 300_000)
+	server := mcp.NewServer(&mcp.Implementation{Name: name}, nil)
+	server.AddTool(&mcp.Tool{Name: "audio", InputSchema: map[string]any{"type": "object"}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{
+			&mcp.AudioContent{Data: raw, MIMEType: "audio/L16;rate=16000;channels=1"},
+		}}, nil
+	})
+	httpServer := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
+	cleanupTestMCPServer(t, server, httpServer)
+	store := persistedMCPStore(t, name, httpServer.URL, false)
+	owner, err := Acquire()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, owner.Close(context.Background())) }()
+	require.NoError(t, owner.InitializeSingle(context.Background(), name, store))
+
+	result, err := owner.RunTool(context.Background(), store, name, "audio", "{}")
+	require.NoError(t, err)
+	require.Equal(t, "text", result.Type)
+	require.Contains(t, result.Content, "audio saved to file:")
+	path := extractPointerPath(t, result.Content, "file: ")
+	t.Cleanup(func() { os.Remove(path) })
+	spilled, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, raw, spilled)
 }
 
 func TestSpillOversizedMediaReplacesWithPointer(t *testing.T) {

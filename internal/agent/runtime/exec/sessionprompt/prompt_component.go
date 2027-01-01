@@ -408,7 +408,7 @@ func (PromptComponent) ConvertToToolResult(result fantasy.ToolResultContent) mes
 					"tool", result.ToolName,
 					"tool_call_id", result.ToolCallID,
 				)
-				baseResult.Content = "Tool returned image data with invalid encoding"
+				baseResult.Content = mediaStatusText(r.Text, "Tool returned image data with invalid encoding")
 				baseResult.IsError = true
 			} else {
 				content := r.Text
@@ -423,6 +423,14 @@ func (PromptComponent) ConvertToToolResult(result fantasy.ToolResultContent) mes
 	}
 
 	return baseResult
+}
+
+// mediaStatusText keeps the tool's text while describing a media fallback.
+func mediaStatusText(text, status string) string {
+	if text == "" {
+		return status
+	}
+	return text + "\n" + status
 }
 
 // WorkaroundProviderMediaLimitations converts media content in tool results to
@@ -485,14 +493,10 @@ func (PromptComponent) WorkaroundProviderMediaLimitations(messages []fantasy.Mes
 
 			if media, ok := fantasy.AsToolResultOutputType[fantasy.ToolResultOutputContentMedia](toolResult.Output); ok {
 				if !supportsImages {
-					// Model cannot process images. Replace with a text
-					// placeholder and skip creating a synthetic user
-					// message with FilePart, which would brick the
-					// session on text-only models.
 					textParts = append(textParts, fantasy.ToolResultPart{
 						ToolCallID: toolResult.ToolCallID,
 						Output: fantasy.ToolResultOutputContentText{
-							Text: "[Image/media content not supported by this model]",
+							Text: mediaStatusText(media.Text, "[Image/media content not supported by this model]"),
 						},
 						ProviderOptions: toolResult.ProviderOptions,
 					})
@@ -502,7 +506,13 @@ func (PromptComponent) WorkaroundProviderMediaLimitations(messages []fantasy.Mes
 				decoded, err := base64.StdEncoding.DecodeString(media.Data)
 				if err != nil {
 					slog.Warn("Failed to decode media data", "error", err)
-					textParts = append(textParts, part)
+					textParts = append(textParts, fantasy.ToolResultPart{
+						ToolCallID: toolResult.ToolCallID,
+						Output: fantasy.ToolResultOutputContentText{
+							Text: mediaStatusText(media.Text, "[Image/media content could not be loaded]"),
+						},
+						ProviderOptions: toolResult.ProviderOptions,
+					})
 					continue
 				}
 
@@ -515,7 +525,7 @@ func (PromptComponent) WorkaroundProviderMediaLimitations(messages []fantasy.Mes
 				textParts = append(textParts, fantasy.ToolResultPart{
 					ToolCallID: toolResult.ToolCallID,
 					Output: fantasy.ToolResultOutputContentText{
-						Text: "[Image/media content loaded - see attached file]",
+						Text: mediaStatusText(media.Text, "[Image/media content loaded - see attached file]"),
 					},
 					ProviderOptions: toolResult.ProviderOptions,
 				})
