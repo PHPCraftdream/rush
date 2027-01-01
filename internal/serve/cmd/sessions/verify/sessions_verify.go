@@ -253,7 +253,7 @@ func runSessionsVerify(cmd *cobra.Command, args []string, setup func(*cobra.Comm
 	}
 	defer a.Shutdown()
 
-	sess, err := cmdkit.ResolveSessionID(ctx, a.Sessions, args[0])
+	sess, err := cmdkit.ResolveSessionIDStrict(ctx, a.Sessions, args[0])
 	if err != nil {
 		return fmt.Errorf("sessions verify: %w", err)
 	}

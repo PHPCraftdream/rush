@@ -253,7 +253,22 @@ func (s *Service) DeleteResidentGuarded(ctx context.Context, ids []string, guard
 	if treeID == "" || guard == nil {
 		return errors.New("guarded tree deletion needs sessions and a guard")
 	}
-	return s.deleteInTree(ctx, treeID, ids, guard)
+	return s.deleteInTree(ctx, treeID, ids, guard, nil)
+}
+
+// DeleteChecked is Delete with check run in the transaction that removes the
+// session's own rows. Unlike a guarded deletion it takes the queued work along.
+func (s *Service) DeleteChecked(ctx context.Context, id string, check func(context.Context, *sql.Tx) error) error {
+	if s.tree.Unavailable() == nil {
+		treeID, err := s.tree.ResidentTree(ctx, id)
+		if err != nil {
+			return err
+		}
+		if treeID != "" {
+			return s.deleteInTree(ctx, treeID, []string{id}, nil, check)
+		}
+	}
+	return s.DeleteTreeGuarded(ctx, []string{id}, check)
 }
 
 // DeleteTreeGuarded refuses a tree session when guarded: its guard reads shared.
@@ -285,14 +300,14 @@ func (s *Service) DeleteTreeGuarded(ctx context.Context, ids []string, guard fun
 		return s.refuse(ctx, ids...)
 	}
 	for treeID, group := range trees {
-		if err := s.deleteInTree(ctx, treeID, group, nil); err != nil {
+		if err := s.deleteInTree(ctx, treeID, group, nil, nil); err != nil {
 			return err
 		}
 	}
 	return s.store.DeleteTree(ctx, shared)
 }
 
-func (s *Service) deleteInTree(ctx context.Context, treeID string, ids []string, guard func(context.Context, *sql.Tx) error) error {
+func (s *Service) deleteInTree(ctx context.Context, treeID string, ids []string, guard, check func(context.Context, *sql.Tx) error) error {
 	unlock, err := s.tree.LockDeletes(ctx)
 	if err != nil {
 		return err
@@ -316,7 +331,7 @@ func (s *Service) deleteInTree(ctx context.Context, treeID string, ids []string,
 			return fmt.Errorf("record session deletion: %w", err)
 		}
 	}
-	treeCommitted, err := s.finishDelete(ctx, treeID, ids, conns, release, guard, nil)
+	treeCommitted, err := s.finishDelete(ctx, treeID, ids, conns, release, guard, check, nil)
 	if err != nil && !treeCommitted {
 		if cancelErr := s.tree.CancelDelete(context.WithoutCancel(ctx), ids); cancelErr != nil {
 			slog.Warn("Failed to cancel a session deletion", "tree_id", treeID, "error", cancelErr)
@@ -327,7 +342,7 @@ func (s *Service) deleteInTree(ctx context.Context, treeID string, ids []string,
 
 // finishDelete carries out a recorded deletion; every step may be repeated.
 // treeCommitted reports whether the tree transaction committed.
-func (s *Service) finishDelete(ctx context.Context, treeID string, ids []string, conns treestore.Conns, release func(), guard func(context.Context, *sql.Tx) error, guarded map[string]bool) (treeCommitted bool, err error) {
+func (s *Service) finishDelete(ctx context.Context, treeID string, ids []string, conns treestore.Conns, release func(), guard, check func(context.Context, *sql.Tx) error, guarded map[string]bool) (treeCommitted bool, err error) {
 	t := coresession.OnHandles(s.store, conns.Write, conns.Read).(store)
 	var present []string
 	for _, id := range ids {
@@ -343,7 +358,7 @@ func (s *Service) finishDelete(ctx context.Context, treeID string, ids []string,
 	if guard != nil && cleanupGuarded == nil {
 		cleanupGuarded = make(map[string]bool, len(ids))
 	}
-	wrappedGuard := guard
+	wrappedGuard := check
 	if guard != nil {
 		wrappedGuard = func(ctx context.Context, tx *sql.Tx) error {
 			if sharedTx != nil {
@@ -500,7 +515,7 @@ func (s *Service) replayDelete(ctx context.Context, treeID string, ids []string,
 	if err != nil || len(ids) == 0 {
 		return err
 	}
-	_, err = s.finishDelete(ctx, treeID, ids, conns, release, nil, guarded)
+	_, err = s.finishDelete(ctx, treeID, ids, conns, release, nil, nil, guarded)
 	// Adopted since the request: the deletion is refused for good.
 	if errors.Is(err, coresession.ErrSessionHasActiveAdoption) {
 		return errors.Join(err, s.tree.CancelDelete(ctx, ids))
