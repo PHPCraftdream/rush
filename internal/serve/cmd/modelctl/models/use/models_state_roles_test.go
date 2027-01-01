@@ -86,10 +86,10 @@ func TestModelsState_CustomRoles_GlobalOnly(t *testing.T) {
 	assert.Equal(t, "glm4_6-on", cells[6], "ATOM resolves like the built-in slots")
 	assert.Equal(t, "unrestricted", cells[7])
 
-	assert.Contains(t, strings.Join(strings.Fields(text), " "), "rush roles set cr_g glm4_6-on --inherit-tools", "RESTORE must remove an inherited tools restriction")
+	assert.Contains(t, strings.Join(strings.Fields(text), " "), "rush roles set cr_g glm4_6-on --inherit-tools --think=false", "RESTORE must remove an inherited tools restriction and explicitly disable thinking")
 	commands := []string{}
 	require.NoError(t, json.Unmarshal(doc["restore_commands"], &commands))
-	assert.Contains(t, commands, "rush roles set cr_g glm4_6-on --inherit-tools")
+	assert.Contains(t, commands, "rush roles set cr_g glm4_6-on --inherit-tools --think=false")
 
 	roles := rolesBlock(t, doc)
 	eff := roles["effective"]["cr_g"].(map[string]any)
@@ -111,9 +111,9 @@ func TestCustomRoleRestoreCommands_Unit(t *testing.T) {
 	}
 	got := customRoleRestoreCommands(global, local)
 	assert.Equal(t, []string{
-		"rush roles set cr_a glm4_6-on --inherit-tools",
-		"rush roles set cr_r glm4_6 --tools '[\"web*\",\"shell?\"]'",
-		"rush roles set cr_r glm4_7_flash --local --inherit-tools",
+		"rush roles set cr_a glm4_6-on --inherit-tools --think=false",
+		"rush roles set cr_r glm4_6 --tools '[\"web*\",\"shell?\"]' --think=false",
+		"rush roles set cr_r glm4_7_flash --local --inherit-tools --think=false",
 	}, got, "global before local, name-sorted, restrictions preserved")
 
 	assert.Empty(t, customRoleRestoreCommands(nil, nil))
@@ -152,7 +152,7 @@ func replayRoleRestoreCommand(t *testing.T, workspace, cwd, restore string) {
 	require.NoError(t, err, "replaying %q: %s", restore, output)
 }
 
-// Breaking edit: delete `c += " --inherit-tools"`.
+// Breaking edit: omit the explicit think value; replay over the opposite setting then preserves the wrong state.
 func TestModelsState_CustomRolesRestoreReplayWithRealRolesCLI(t *testing.T) {
 	ktavGateOn(t)
 	workspace := separateOwnerScopes(t, setupOwnerCommands(t))
@@ -162,20 +162,26 @@ func TestModelsState_CustomRolesRestoreReplayWithRealRolesCLI(t *testing.T) {
 	type roleCase struct {
 		name  string
 		local bool
+		think bool
 		tools *[]string
 	}
 	cases := []roleCase{
 		{name: "cr_g_nil"},
 		{name: "cr_g_empty", tools: ptrTools([]string{})},
 		{name: "cr_g_list", tools: ptrTools([]string{"web*", "shell?"})},
+		{name: "cr_g_think", think: true},
 		{name: "cr_l_nil", local: true},
 		{name: "cr_l_empty", local: true, tools: ptrTools([]string{})},
 		{name: "cr_l_list", local: true, tools: ptrTools([]string{"local*"})},
+		{name: "cr_l_think", local: true, think: true},
 	}
 	for _, role := range cases {
 		args := []string{"set", role.name, "zai/glm-4.6"}
 		if role.local {
 			args = append(args, "--local")
+		}
+		if role.think {
+			args = append(args, "--think=true")
 		}
 		if role.tools != nil {
 			encoded, err := json.Marshal(*role.tools)
@@ -195,18 +201,24 @@ func TestModelsState_CustomRolesRestoreReplayWithRealRolesCLI(t *testing.T) {
 	var restore []string
 	require.NoError(t, json.Unmarshal(stateJSON["restore_commands"], &restore))
 	for _, expected := range []string{
-		`rush roles set cr_g_nil glm4_6 --inherit-tools`,
-		`rush roles set cr_g_empty glm4_6 --tools '[]'`,
-		`rush roles set cr_g_list glm4_6 --tools '["web*","shell?"]'`,
-		`rush roles set cr_l_nil glm4_6 --local --inherit-tools`,
-		`rush roles set cr_l_empty glm4_6 --local --tools '[]'`,
-		`rush roles set cr_l_list glm4_6 --local --tools '["local*"]'`,
+		`rush roles set cr_g_nil glm4_6 --inherit-tools --think=false`,
+		`rush roles set cr_g_empty glm4_6 --tools '[]' --think=false`,
+		`rush roles set cr_g_list glm4_6 --tools '["web*","shell?"]' --think=false`,
+		`rush roles set cr_g_think glm4_6 --inherit-tools --think=true`,
+		`rush roles set cr_l_nil glm4_6 --local --inherit-tools --think=false`,
+		`rush roles set cr_l_empty glm4_6 --local --tools '[]' --think=false`,
+		`rush roles set cr_l_list glm4_6 --local --tools '["local*"]' --think=false`,
+		`rush roles set cr_l_think glm4_6 --local --inherit-tools --think=true`,
 	} {
 		assert.Contains(t, restore, expected)
 	}
 
 	for _, role := range cases {
-		args := []string{"set", role.name, "zai/glm-4.6", "--tools", `["changed"]`}
+		thinkValue := "--think=true"
+		if role.think {
+			thinkValue = "--think=false"
+		}
+		args := []string{"set", role.name, "zai/glm-4.6", thinkValue, "--tools", `["changed"]`}
 		if role.local {
 			args = append(args, "--local")
 		}
@@ -222,16 +234,17 @@ func TestModelsState_CustomRolesRestoreReplayWithRealRolesCLI(t *testing.T) {
 		require.NoError(t, err, "%s", output)
 		var views []reports.CustomRoleView
 		require.NoError(t, json.Unmarshal([]byte(output), &views))
-		got := make(map[string]*[]string, len(views))
+		got := make(map[string]reports.CustomRoleView, len(views))
 		for _, view := range views {
-			got[view.Name] = view.Role.Tools
+			got[view.Name] = view
 		}
 		for _, role := range cases {
 			if (scope == "local") != role.local {
 				continue
 			}
 			assert.Contains(t, got, role.name, "%s scope must list role %s", scope, role.name)
-			assert.Equal(t, role.tools, got[role.name], "%s scope role %s after replay", scope, role.name)
+			assert.Equal(t, role.tools, got[role.name].Role.Tools, "%s scope role %s after replay", scope, role.name)
+			assert.Equal(t, role.think, got[role.name].Role.Think, "%s scope role %s thinking after replay", scope, role.name)
 		}
 	}
 	output, err = runRealRolesCLI(t, workspace, cwd, "list", "--scope", "global", "--json")

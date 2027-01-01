@@ -96,6 +96,8 @@ rush roles set researcher provider/model --inherit-tools
 
 `--tools` takes a JSON array, not a comma-split shell expression. `--tools` and `--inherit-tools` are mutually exclusive. Model-only edits do not silently replace an existing tools list with unrestricted access.
 
+`--think=true` and `--think=false` switch the thinking of the model on and off; without the flag the model syntax decides.
+
 ## Scopes and deletion
 
 Writes default to the global scope. Use `--scope local` (or `--local`) for the managed workspace scope, and `--scope global` (or `--global`) for global configuration. Unknown, explicitly empty or conflicting scopes are rejected.

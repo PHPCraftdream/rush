@@ -102,6 +102,112 @@ func TestPreferredModelScopeSurvivesGlobalWriteAndReload(t *testing.T) {
 	assertHistory(store.Config().RecentModels[config.SelectedModelTypeSmart], globalHistory...)
 }
 
+// Breaking mutation: suppressing the auto-reload error lets the global fallback replace workspace model B.
+func TestPreferredModelReloadFailurePreservesEffectiveWorkspaceModel(t *testing.T) {
+	p := newConsentProject(t)
+	globalPath := filepath.Join(filepath.Dir(p.root), "global-data", "rush.json")
+	workspacePath := filepath.Join(p.dataDir, "rush.json")
+	writeConsentJSON(t, filepath.Join(p.root, "rush.json"), map[string]any{
+		"options": map[string]any{"disable_default_providers": true},
+	})
+	writeConsentJSON(t, globalPath, map[string]any{
+		"options": map[string]any{"disable_default_providers": true},
+		"providers": map[string]any{"custom": map[string]any{
+			"api_key": "key", "base_url": "https://example.invalid/v1",
+			"models": []any{map[string]any{"id": "global-model"}, map[string]any{"id": "workspace-model"}},
+		}},
+		"models": map[string]any{"smart": map[string]any{
+			"provider": "custom", "model": "global-model", "reasoning_effort": "high",
+		}},
+		"recent_models": map[string]any{"smart": []any{
+			map[string]any{"provider": "custom", "model": "global-model"},
+		}},
+	})
+	writeConsentJSON(t, workspacePath, map[string]any{
+		"options": map[string]any{"disable_default_providers": true},
+		"models":  map[string]any{"smart": map[string]any{"provider": "custom", "model": "workspace-model"}},
+	})
+	store := p.load(t)
+	workspaceModel := config.SelectedModel{Provider: "custom", Model: "workspace-model"}
+	require.Equal(t, workspaceModel.Provider, store.Config().Models[config.SelectedModelTypeSmart].Provider)
+	require.Equal(t, workspaceModel.Model, store.Config().Models[config.SelectedModelTypeSmart].Model)
+	writeConsentJSON(t, workspacePath, map[string]any{
+		"options":         map[string]any{"disable_default_providers": true},
+		"models":          map[string]any{"smart": map[string]any{"provider": "custom", "model": "workspace-model"}},
+		"context_windows": map[string]any{"custom/workspace-model": "bad"},
+	})
+	err := store.UpdatePreferredModel(config.ScopeGlobal, config.SelectedModelTypeSmart, config.SelectedModel{
+		Provider: "custom", Model: "global-model", ReasoningEffort: "low",
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "failed to reload in-memory state")
+	// The write was committed even though the invalid workspace document prevented applying it.
+	data, readErr := os.ReadFile(globalPath)
+	require.NoError(t, readErr)
+	var saved struct {
+		Models map[config.SelectedModelType]config.SelectedModel `json:"models"`
+	}
+	require.NoError(t, json.Unmarshal(data, &saved))
+	require.Equal(t, "low", saved.Models[config.SelectedModelTypeSmart].ReasoningEffort)
+	require.Equal(t, workspaceModel.Provider, store.Config().Models[config.SelectedModelTypeSmart].Provider)
+	require.Equal(t, workspaceModel.Model, store.Config().Models[config.SelectedModelTypeSmart].Model)
+	writeConsentJSON(t, workspacePath, map[string]any{
+		"options": map[string]any{"disable_default_providers": true},
+		"models":  map[string]any{"smart": map[string]any{"provider": "custom", "model": "workspace-model"}},
+	})
+	require.NoError(t, store.ReloadFromDisk(t.Context()))
+	require.Equal(t, workspaceModel.Provider, store.Config().Models[config.SelectedModelTypeSmart].Provider)
+	require.Equal(t, workspaceModel.Model, store.Config().Models[config.SelectedModelTypeSmart].Model)
+}
+
+// Breaking mutation: reading merged history instead of the target document copies global entries into workspace history.
+func TestRecentModelWritesStayInTheirScope(t *testing.T) {
+	p := newConsentProject(t)
+	globalPath := filepath.Join(filepath.Dir(p.root), "global-data", "rush.json")
+	workspacePath := filepath.Join(p.dataDir, "rush.json")
+	writeConsentJSON(t, filepath.Join(p.root, "rush.json"), map[string]any{
+		"options": map[string]any{"disable_default_providers": true},
+	})
+	globalModel := config.SelectedModel{Provider: "custom", Model: "global-model"}
+	workspaceModel := config.SelectedModel{Provider: "custom", Model: "workspace-model"}
+	writeConsentJSON(t, globalPath, map[string]any{
+		"options": map[string]any{"disable_default_providers": true},
+		"providers": map[string]any{"custom": map[string]any{
+			"api_key": "key", "base_url": "https://example.invalid/v1",
+			"models": []any{map[string]any{"id": globalModel.Model}, map[string]any{"id": workspaceModel.Model}},
+		}},
+		"recent_models": map[string]any{"smart": []any{
+			map[string]any{"provider": globalModel.Provider, "model": globalModel.Model},
+		}},
+	})
+	writeConsentJSON(t, workspacePath, map[string]any{
+		"options": map[string]any{"disable_default_providers": true},
+	})
+	store := p.load(t)
+	readHistory := func(path string) []config.SelectedModel {
+		t.Helper()
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		var doc struct {
+			RecentModels map[config.SelectedModelType][]config.SelectedModel `json:"recent_models"`
+		}
+		require.NoError(t, json.Unmarshal(data, &doc))
+		return doc.RecentModels[config.SelectedModelTypeSmart]
+	}
+	require.NoError(t, store.RecordRecentModel(config.ScopeWorkspace, config.SelectedModelTypeSmart, workspaceModel))
+	assert.Equal(t, []config.SelectedModel{globalModel}, readHistory(globalPath))
+	assert.Equal(t, []config.SelectedModel{workspaceModel}, readHistory(workspacePath))
+	require.NoError(t, store.ReloadFromDisk(t.Context()))
+	merged := store.Config().RecentModels[config.SelectedModelTypeSmart]
+	require.Len(t, merged, 2)
+	assert.ElementsMatch(t, []config.SelectedModel{globalModel, workspaceModel}, merged)
+	require.NoError(t, store.RemoveRecentModel(config.ScopeWorkspace, config.SelectedModelTypeSmart, workspaceModel))
+	assert.Equal(t, []config.SelectedModel{globalModel}, readHistory(globalPath))
+	assert.Empty(t, readHistory(workspacePath))
+	require.NoError(t, store.ReloadFromDisk(t.Context()))
+	assert.Equal(t, []config.SelectedModel{globalModel}, store.Config().RecentModels[config.SelectedModelTypeSmart])
+}
+
 // consentProject is a project whose config files ask for every command kind.
 type consentProject struct {
 	root, dataDir, marker string

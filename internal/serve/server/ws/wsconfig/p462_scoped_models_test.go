@@ -2,10 +2,14 @@ package wsconfig
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
 	"testing"
 
 	appPkg "github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/serve/server/wire"
 	"github.com/stretchr/testify/require"
 )
 
@@ -158,6 +162,138 @@ func TestClearScopedModel_MissingKeyIsNoOp(t *testing.T) {
 	default:
 		t.Fatal("expected a reply on the client's send channel")
 	}
+}
+
+func TestSetScopedModel_PreservesOptionsOnlyForSameProviderModel(t *testing.T) {
+	a := newAttachmentsTestApp(t, t.TempDir(), t.TempDir())
+	addTestProvider(t, a)
+
+	temperature, topP, frequencyPenalty, presencePenalty := 0.4, 0.8, 0.2, -0.1
+	topK := int64(12)
+	original := config.SelectedModel{
+		Provider: "acme", Model: "acme-large-v1", ReasoningEffort: "low",
+		ServiceTier: "fast", Think: true, MaxTokens: 4096,
+		Temperature: &temperature, TopP: &topP, TopK: &topK,
+		FrequencyPenalty: &frequencyPenalty, PresencePenalty: &presencePenalty,
+		ProviderOptions: map[string]any{"reasoning": map[string]any{"budget": float64(3000)}},
+	}
+	require.NoError(t, a.Store().UpdatePreferredModel(config.ScopeGlobal, config.SelectedModelTypeSmart, original))
+
+	set := func(model, effort string) {
+		t.Helper()
+		payload, err := json.Marshal(SetScopedModelPayload{
+			Scope: "global", Slot: "smart", Provider: "acme", Model: model, ReasoningEffort: effort,
+		})
+		require.NoError(t, err)
+		handleSetScopedModel(a, newTestClient(), WSMessage{ID: "set", Type: CmdSetScopedModel, Payload: payload})
+	}
+
+	// Breaking mutation: omitting the same-provider/model copy drops service tier and provider options.
+	set(original.Model, "high")
+	models, err := a.Store().ReadAllModelsAtScope(config.ScopeGlobal)
+	require.NoError(t, err)
+	expected := original
+	expected.ReasoningEffort = "high"
+	require.Equal(t, expected, *models[config.SelectedModelTypeSmart])
+
+	set("small-global", "medium")
+	models, err = a.Store().ReadAllModelsAtScope(config.ScopeGlobal)
+	require.NoError(t, err)
+	require.Equal(t, config.SelectedModel{
+		Provider: "acme", Model: "small-global", ReasoningEffort: "medium",
+	}, *models[config.SelectedModelTypeSmart], "switching models must not inherit the old model's options")
+}
+
+// Breaking mutation: removing from ScopeGlobal alone leaves the workspace entry; dropping the blank check in
+// ReadAllModelsAtScope or readRecentModelsAtScope fails the first write.
+func TestRemoveRecentModel_LeavesBothScopes(t *testing.T) {
+	dataDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "rush.json"), []byte(" \n"), 0o600))
+	t.Cleanup(config.SetKtavAutoMigrateForTest(false))
+	a := newAttachmentsTestApp(t, t.TempDir(), dataDir)
+	addTestProvider(t, a)
+	for _, scope := range []string{"workspace", "global"} {
+		payload, err := json.Marshal(SetScopedModelPayload{Scope: scope, Slot: "smart", Provider: "acme", Model: "shared"})
+		require.NoError(t, err)
+		client := newTestClient()
+		handleSetScopedModel(a, client, WSMessage{ID: "set", Type: CmdSetScopedModel, Payload: payload})
+		var reply WSMessage
+		require.NoError(t, json.Unmarshal(<-client.SendChan(), &reply))
+		require.NotEqual(t, EventError, reply.Type, reply.Error)
+	}
+	shown := func() bool {
+		return slices.ContainsFunc(a.Store().Config().RecentModels[config.SelectedModelTypeSmart], func(m config.SelectedModel) bool {
+			return m.Model == "shared"
+		})
+	}
+	require.True(t, shown())
+
+	payload, err := json.Marshal(wire.RemoveRecentModelPayload{ModelType: "smart", Provider: "acme", Model: "shared"})
+	require.NoError(t, err)
+	handleRemoveRecentModel(a, newTestClient(), WSMessage{ID: "remove", Type: wire.CmdRemoveRecentModel, Payload: payload})
+	require.False(t, shown())
+}
+
+func TestSetScopedModel_ReloadFailureReturnsErrorAfterGlobalWrite(t *testing.T) {
+	workingDir := t.TempDir()
+	dataDir := t.TempDir()
+	workspacePath := filepath.Join(dataDir, "rush.json")
+	require.NoError(t, os.WriteFile(workspacePath, []byte(`{}`), 0o600))
+	t.Cleanup(config.SetKtavAutoMigrateForTest(false))
+	a := newAttachmentsTestApp(t, workingDir, dataDir)
+	store := a.Store()
+	addTestProvider(t, a)
+
+	for _, selection := range []SetScopedModelPayload{
+		{Scope: "global", Slot: "smart", Provider: "acme", Model: "large-global", ReasoningEffort: "low"},
+		{Scope: "workspace", Slot: "smart", Provider: "acme", Model: "large-workspace"},
+	} {
+		payload, err := json.Marshal(selection)
+		require.NoError(t, err)
+		handleSetScopedModel(a, newTestClient(), WSMessage{ID: "seed", Type: CmdSetScopedModel, Payload: payload})
+	}
+	require.Equal(t, "large-workspace", store.Config().Models[config.SelectedModelTypeSmart].Model, "workspace model must be effective before the failed reload")
+
+	workspaceBytes, err := os.ReadFile(workspacePath)
+	require.NoError(t, err)
+	var workspaceConfig map[string]any
+	require.NoError(t, json.Unmarshal(workspaceBytes, &workspaceConfig))
+	workspaceConfig["context_windows"] = map[string]any{"acme/large-workspace": "bad"}
+	workspaceBytes, err = json.Marshal(workspaceConfig)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(workspacePath, workspaceBytes, 0o600))
+
+	client := newTestClient()
+	payload, err := json.Marshal(SetScopedModelPayload{
+		Scope: "global", Slot: "smart", Provider: "acme", Model: "large-global", ReasoningEffort: "high",
+	})
+	require.NoError(t, err)
+	handleSetScopedModel(a, client, WSMessage{ID: "failed-reload", Type: CmdSetScopedModel, Payload: payload})
+
+	var response WSMessage
+	require.NoError(t, json.Unmarshal(<-client.SendChan(), &response))
+	// Breaking mutation: discarding the failed reload error returns success after only committing the global write.
+	require.Equal(t, EventError, response.Type)
+	require.Contains(t, response.Error, "failed to reload in-memory state")
+	globalModels, err := store.ReadAllModelsAtScope(config.ScopeGlobal)
+	require.NoError(t, err)
+	require.Equal(t, "high", globalModels[config.SelectedModelTypeSmart].ReasoningEffort, "global write must be committed despite reload failure")
+	require.Equal(t, "large-workspace", store.Config().Models[config.SelectedModelTypeSmart].Model, "failed reload must preserve the effective workspace selection")
+
+	clearClient := newTestClient()
+	clearPayload, err := json.Marshal(ClearScopedModelPayload{Scope: "global", Slot: "smart"})
+	require.NoError(t, err)
+	handleClearScopedModel(a, clearClient, WSMessage{ID: "failed-clear-reload", Type: CmdClearScopedModel, Payload: clearPayload})
+
+	var clearResponse WSMessage
+	require.NoError(t, json.Unmarshal(<-clearClient.SendChan(), &clearResponse))
+	// Breaking mutation: swallowing a failed reload after removing a models key reports success.
+	require.Equal(t, EventError, clearResponse.Type)
+	require.Contains(t, clearResponse.Error, "failed to reload in-memory state")
+	globalModels, err = store.ReadAllModelsAtScope(config.ScopeGlobal)
+	require.NoError(t, err)
+	require.Nil(t, globalModels[config.SelectedModelTypeSmart], "global model must be absent on disk despite the failed reload")
+	require.Equal(t, "large-workspace", store.Config().Models[config.SelectedModelTypeSmart].Model, "failed clear reload must preserve the effective workspace selection")
 }
 
 func TestSetScopedModel_RejectsUnknownScope(t *testing.T) {

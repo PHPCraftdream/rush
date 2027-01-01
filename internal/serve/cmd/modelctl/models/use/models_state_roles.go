@@ -118,6 +118,11 @@ func customRoleRestoreCommands(global, local map[string]config.CustomRole) []str
 			} else {
 				c += " --inherit-tools"
 			}
+			if role.Think {
+				c += " --think=true"
+			} else {
+				c += " --think=false"
+			}
 			cmds = append(cmds, c)
 		}
 	}

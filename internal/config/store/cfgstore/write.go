@@ -569,9 +569,16 @@ func (s *ConfigStore) setConfigFieldsAuthorityOutcome(scope Scope, kv map[string
 	// not publishMu — see Load's doc comment on why it now also holds
 	// reloadMu for exactly this reason.
 	reloadAttempted := s.workingDir != "" && !s.initializing.Load()
+	modelSettingsWrite := touchesModelsKey(keys) || slices.ContainsFunc(keys, func(key string) bool {
+		return strings.HasPrefix(key, "recent_models.")
+	})
 	if err := s.autoReloadAfterWrite(context.Background()); err != nil {
-		// Log warning but don't fail the write - disk is already updated.
+		// Disk is already updated; model writers must report failed reconciliation
+		// so callers do not publish a partial selection over the last good snapshot.
 		slog.Warn("Config file updated but failed to reload in-memory state", "error", err)
+		if modelSettingsWrite {
+			return false, fmt.Errorf("config file updated but failed to reload in-memory state: %w", err)
+		}
 		return false, nil
 	}
 
@@ -628,6 +635,9 @@ func (s *ConfigStore) RemoveConfigFieldWithAuthority(scope Scope, key string, au
 	// Runs OUTSIDE withConfigWriteLock (see SetConfigFields).
 	if err := s.autoReloadAfterWrite(context.Background()); err != nil {
 		slog.Warn("Config file updated but failed to reload in-memory state", "error", err)
+		if touchesModelsKey([]string{key}) {
+			return fmt.Errorf("config file updated but failed to reload in-memory state: %w", err)
+		}
 	}
 
 	return nil

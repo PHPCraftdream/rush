@@ -63,6 +63,9 @@ func (s *ConfigStore) ReadAllModelsAtScope(scope Scope) (map[SelectedModelType]*
 		}
 		return nil, fmt.Errorf("read %s: %w", path, rerr)
 	}
+	if blankConfigBytes(data) {
+		return map[SelectedModelType]*SelectedModel{}, nil
+	}
 	var sm struct {
 		Models map[SelectedModelType]SelectedModel `json:"models"`
 	}
@@ -94,6 +97,9 @@ func (s *ConfigStore) ReadContextWindowsAtScope(scope Scope) (map[string]int64, 
 		}
 		return nil, fmt.Errorf("read %s: %w", path, rerr)
 	}
+	if blankConfigBytes(data) {
+		return map[string]int64{}, nil
+	}
 	var doc struct {
 		ContextWindows map[string]int64 `json:"context_windows"`
 	}
@@ -104,6 +110,33 @@ func (s *ConfigStore) ReadContextWindowsAtScope(scope Scope) (map[string]int64, 
 		return map[string]int64{}, nil
 	}
 	return doc.ContextWindows, nil
+}
+
+// readRecentModelsAtScope reads only the recent-model history stored in the
+// selected scope's document. Missing documents or histories return an empty
+// slice; read and parse failures are returned to the caller.
+func (s *ConfigStore) readRecentModelsAtScope(scope Scope, modelType SelectedModelType) ([]SelectedModel, error) {
+	path, err := s.configPath(scope)
+	if err != nil {
+		return []SelectedModel{}, nil
+	}
+	data, err := slots.ReadConfigDocumentLight(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return []SelectedModel{}, nil
+		}
+		return nil, fmt.Errorf("read %s: %w", path, err)
+	}
+	if blankConfigBytes(data) {
+		return []SelectedModel{}, nil
+	}
+	var doc struct {
+		RecentModels map[SelectedModelType][]SelectedModel `json:"recent_models"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", path, err)
+	}
+	return slices.Clone(doc.RecentModels[modelType]), nil
 }
 
 // ResolveModelContextWindow resolves one model's effective context window
@@ -273,47 +306,76 @@ func (s *ConfigStore) UpdateAgentAllowedTools(agentID string, tools []string) {
 	})
 }
 
+func sameRecentModel(a, b SelectedModel) bool {
+	return a.Provider == b.Provider && a.Model == b.Model
+}
+
+func dedupeRecentModels(models []SelectedModel) []SelectedModel {
+	type modelKey struct{ provider, model string }
+	seen := make(map[modelKey]struct{}, len(models))
+	out := make([]SelectedModel, 0, len(models))
+	for _, model := range models {
+		key := modelKey{provider: model.Provider, model: model.Model}
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, model)
+	}
+	return out
+}
+
+func prependRecentModel(model SelectedModel, history []SelectedModel) []SelectedModel {
+	out := make([]SelectedModel, 0, len(history)+1)
+	out = append(out, model)
+	for _, existing := range history {
+		if !sameRecentModel(existing, model) {
+			out = append(out, existing)
+		}
+	}
+	return dedupeRecentModels(out)
+}
+
 // recordRecentModel records a model in the recent models list.
 func (s *ConfigStore) recordRecentModel(scope Scope, modelType SelectedModelType, model SelectedModel) error {
 	if model.Provider == "" || model.Model == "" {
 		return nil
 	}
 
-	eq := func(a, b SelectedModel) bool {
-		return a.Provider == b.Provider && a.Model == b.Model
+	entry := SelectedModel{Provider: model.Provider, Model: model.Model}
+	current, err := s.readRecentModelsAtScope(scope, modelType)
+	if err != nil {
+		return fmt.Errorf("failed to read recent models: %w", err)
 	}
-
-	entry := SelectedModel{
-		Provider: model.Provider,
-		Model:    model.Model,
-	}
-
-	current := s.loadSnapshot().config.RecentModels[modelType]
-	withoutCurrent := slices.DeleteFunc(slices.Clone(current), func(existing SelectedModel) bool {
-		return eq(existing, entry)
-	})
-
-	updated := append([]SelectedModel{entry}, withoutCurrent...)
+	updated := prependRecentModel(entry, current)
 	if len(updated) > maxRecentModelsPerType {
 		updated = updated[:maxRecentModelsPerType]
 	}
-
-	if slices.EqualFunc(current, updated, eq) {
+	if slices.EqualFunc(current, updated, sameRecentModel) {
 		return nil
 	}
 
-	s.updateConfig(func(cfgCopy *Config) {
-		cfgCopy.RecentModels = maps.Clone(cfgCopy.RecentModels)
-		if cfgCopy.RecentModels == nil {
-			cfgCopy.RecentModels = make(map[SelectedModelType][]SelectedModel)
-		}
-		cfgCopy.RecentModels[modelType] = updated
-	})
-
-	if err := s.SetConfigField(scope, fmt.Sprintf("recent_models.%s", modelType), updated); err != nil {
+	reloaded, err := s.setConfigFieldsAuthorityOutcome(scope, map[string]any{
+		fmt.Sprintf("recent_models.%s", modelType): updated,
+	}, SettingsAuthorityGuarded)
+	if err != nil {
 		return fmt.Errorf("failed to persist recent models: %w", err)
 	}
 
+	// Keep the effective view merged and unique only when reload was intentionally skipped.
+	if !reloaded {
+		s.updateConfig(func(cfgCopy *Config) {
+			cfgCopy.RecentModels = maps.Clone(cfgCopy.RecentModels)
+			if cfgCopy.RecentModels == nil {
+				cfgCopy.RecentModels = make(map[SelectedModelType][]SelectedModel)
+			}
+			effective := prependRecentModel(entry, cfgCopy.RecentModels[modelType])
+			if len(effective) > maxRecentModelsPerType {
+				effective = effective[:maxRecentModelsPerType]
+			}
+			cfgCopy.RecentModels[modelType] = effective
+		})
+	}
 	return nil
 }
 
@@ -324,22 +386,38 @@ func (s *ConfigStore) RecordRecentModel(scope Scope, modelType SelectedModelType
 
 // RemoveRecentModel removes a model from the recent list and persists to disk.
 func (s *ConfigStore) RemoveRecentModel(scope Scope, modelType SelectedModelType, model SelectedModel) error {
-	current := s.loadSnapshot().config.RecentModels[modelType]
-	if current == nil {
+	current, err := s.readRecentModelsAtScope(scope, modelType)
+	if err != nil {
+		return fmt.Errorf("failed to read recent models: %w", err)
+	}
+	if len(current) == 0 {
 		return nil
 	}
-	updated := slices.DeleteFunc(slices.Clone(current), func(m SelectedModel) bool {
-		return m.Provider == model.Provider && m.Model == model.Model
+	updated := slices.DeleteFunc(slices.Clone(current), func(existing SelectedModel) bool {
+		return sameRecentModel(existing, model)
 	})
 	if len(updated) == len(current) {
 		return nil
 	}
-	s.updateConfig(func(cfgCopy *Config) {
-		cfgCopy.RecentModels = maps.Clone(cfgCopy.RecentModels)
-		cfgCopy.RecentModels[modelType] = updated
-	})
-	if err := s.SetConfigField(scope, fmt.Sprintf("recent_models.%s", modelType), updated); err != nil {
+
+	reloaded, err := s.setConfigFieldsAuthorityOutcome(scope, map[string]any{
+		fmt.Sprintf("recent_models.%s", modelType): updated,
+	}, SettingsAuthorityGuarded)
+	if err != nil {
 		return fmt.Errorf("failed to persist recent models: %w", err)
+	}
+
+	if !reloaded {
+		s.updateConfig(func(cfgCopy *Config) {
+			cfgCopy.RecentModels = maps.Clone(cfgCopy.RecentModels)
+			if cfgCopy.RecentModels == nil {
+				cfgCopy.RecentModels = make(map[SelectedModelType][]SelectedModel)
+			}
+			cfgCopy.RecentModels[modelType] = slices.DeleteFunc(
+				dedupeRecentModels(cfgCopy.RecentModels[modelType]),
+				func(existing SelectedModel) bool { return sameRecentModel(existing, model) },
+			)
+		})
 	}
 	return nil
 }

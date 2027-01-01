@@ -14,5 +14,5 @@ const isFound = (m: ModelItem | undefined): m is ModelItem => !!m;
  * @param allModels - the catalog
  */
 export function resolveRecentModels(recentKeys: readonly string[], allModels: readonly ModelItem[]): ModelItem[] {
-  return recentKeys.map((k) => allModels.find((m) => m.key === k)).filter(isFound);
+  return [...new Set(recentKeys)].map((k) => allModels.find((m) => m.key === k)).filter(isFound);
 }
