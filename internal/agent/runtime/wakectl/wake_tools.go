@@ -120,8 +120,13 @@ func (scheduler *Scheduler) ScheduleWakeLoop(ctx context.Context, sessionID stri
 	if err != nil {
 		return tools.WakeScheduleView{}, err
 	}
-	if everySeconds*int64(time.Second) < int64(sessionwake.MinLoopInterval) {
+	minLoopSeconds := int64(sessionwake.MinLoopInterval / time.Second)
+	if everySeconds < minLoopSeconds {
 		return tools.WakeScheduleView{}, errors.New("every_seconds must be at least 300 (5 minutes); a tighter loop would wake you more often than the system's own supervision tick and is rarely what you want — use wakein for a single near-term check instead")
+	}
+	maxLoopSeconds := int64(sessionwake.MaxWakeHorizon / time.Second)
+	if everySeconds > maxLoopSeconds {
+		return tools.WakeScheduleView{}, errors.New("every_seconds is implausibly large (over 100 years); check your units")
 	}
 	if err := validateWakeMessage(message); err != nil {
 		return tools.WakeScheduleView{}, err

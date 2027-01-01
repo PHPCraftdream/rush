@@ -4,13 +4,18 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
 	"charm.land/catwalk/pkg/catwalk"
 	"charm.land/fantasy"
 	"charm.land/fantasy/providers/openai"
+	"github.com/PHPCraftdream/rush/internal/agent/prompt/skills"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/hyper"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/notify"
 	"github.com/PHPCraftdream/rush/internal/config"
@@ -391,6 +396,82 @@ func TestSummarize_RefreshRebuildFailureDoesNotRetry(t *testing.T) {
 	require.False(t, modelkit.IsUnauthorized(err))
 	require.Contains(t, err.Error(), "failed to rebuild summarize model")
 	require.Equal(t, 1, calls)
+}
+
+func TestRunInternal_HyperRetryPublishesTerminalUnauthorized(t *testing.T) {
+	// Break: call attemptOnce instead of attemptRefreshing in the retry loop.
+	prevRetries := agentcall.ProviderMaxRetries
+	agentcall.ProviderMaxRetries = 0
+	t.Cleanup(func() { agentcall.ProviderMaxRetries = prevRetries })
+
+	var mu sync.Mutex
+	var requests int
+	var authHeaders []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		status := http.StatusUnauthorized
+		if requests == 0 {
+			status = http.StatusServiceUnavailable
+		}
+		requests++
+		authHeaders = append(authHeaders, r.Header.Get("Authorization"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(`{"error":{"message":"provider failure","type":"server_error","code":"provider_error"}}`))
+	}))
+	t.Cleanup(server.Close)
+	previousBaseURL := hyper.BaseURL
+	hyper.BaseURL = func() string { return server.URL }
+	t.Cleanup(func() { hyper.BaseURL = previousBaseURL })
+	t.Setenv("HYPER_RETRY_KEY", "fresh-key")
+
+	env := testEnv(t)
+	coord := newWorkerToolTestCoordinator(t, env, false)
+	c6ConfigureProvider(t, coord, hyper.Name, "hyper-model", "stale-key", nil)
+	providerCfg, ok := coord.cfg.Config().Providers.Get(hyper.Name)
+	require.True(t, ok)
+	providerCfg.Type = catwalk.Type(hyper.Name)
+	providerCfg.APIKeyTemplate = "$HYPER_RETRY_KEY"
+	coord.cfg.SetProviderRuntimeConfig(hyper.Name, providerCfg)
+
+	model := c6BuildModel(t, coord, false)
+	session, err := env.sessions.Create(t.Context(), "hyper retry notification")
+	require.NoError(t, err)
+	agent := NewSessionAgent(SessionAgentOptions{
+		SmartModel:   model,
+		FastModel:    model,
+		SystemPrompt: "You are a test agent.",
+		IsYolo:       true,
+		Sessions:     env.sessions,
+		Messages:     env.messages,
+		Tools:        []fantasy.AgentTool{},
+		Config:       coord.cfg,
+	})
+	coord.currentAgent = agent
+	coord.skillTracker = skills.NewTracker(nil)
+	one := 1
+	coord.cfg.Config().Options.StreamStallRetries = &one
+	recorder := new(c6NotificationRecorder)
+	coord.notify = recorder
+	backoffs := 0
+	coord.retryBackoffTimer = func(time.Duration) <-chan time.Time {
+		backoffs++
+		ready := make(chan time.Time, 1)
+		ready <- time.Time{}
+		return ready
+	}
+	pinned, err := coord.resolveSessionModels(sessionprompt.WithBackgroundJobNotice(t.Context()), session.ID)
+	require.NoError(t, err)
+	_, err = coord.runInternal(sessionprompt.WithBackgroundJobNotice(t.Context()), session.ID, "run the request", pinned)
+	require.Error(t, err)
+	require.True(t, modelkit.IsUnauthorized(err))
+	require.Equal(t, 1, backoffs, "the second request is the coordinator's own retry")
+	mu.Lock()
+	require.Equal(t, 3, requests)
+	require.Equal(t, []string{"Bearer stale-key", "Bearer stale-key", "Bearer fresh-key"}, authHeaders)
+	mu.Unlock()
+	require.Equal(t, []notify.Notification{{Type: notify.TypeReAuthenticate, ProviderID: hyper.Name}}, recorder.notifications)
 }
 
 func TestRunSubAgent_HyperRebuildFailureDoesNotNotifyReauthentication(t *testing.T) {

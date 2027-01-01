@@ -2,6 +2,7 @@ package hooks
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"strings"
 	"sync"
@@ -308,6 +309,35 @@ func TestRunnerDeduplication(t *testing.T) {
 	result, err := r.Run(context.Background(), EventPreToolUse, "sess", "bash", `{}`)
 	require.NoError(t, err)
 	require.Equal(t, DecisionAllow, result.Decision)
+}
+
+func TestRunnerAliasHooksHaveStableConfigOrder(t *testing.T) {
+	// Break by reversing events after slices.Sort.
+	t.Parallel()
+
+	configs := []string{
+		`{"hooks":{"pretooluse":[{"matcher":"^view$","command":"echo '{\"updated_input\":{\"offset\":10}}'"}],"pre_tool_use":[{"matcher":"^view$","command":"echo '{\"updated_input\":{\"offset\":20}}'"}]}}`,
+		`{"hooks":{"pre_tool_use":[{"matcher":"^view$","command":"echo '{\"updated_input\":{\"offset\":20}}'"}],"pretooluse":[{"matcher":"^view$","command":"echo '{\"updated_input\":{\"offset\":10}}'"}]}}`,
+	}
+	for _, raw := range configs {
+		var hooks []config.HookConfig
+		for range 32 {
+			var cfg config.Config
+			require.NoError(t, json.Unmarshal([]byte(raw), &cfg))
+			require.NoError(t, cfg.ValidateHooks())
+			require.Len(t, cfg.Hooks[EventPreToolUse], 2)
+			require.Equal(t,
+				[]string{`echo '{"updated_input":{"offset":20}}'`, `echo '{"updated_input":{"offset":10}}'`},
+				[]string{cfg.Hooks[EventPreToolUse][0].Command, cfg.Hooks[EventPreToolUse][1].Command},
+			)
+			hooks = cfg.Hooks[EventPreToolUse]
+		}
+
+		r := NewRunner(hooks, t.TempDir(), t.TempDir())
+		result, err := r.Run(context.Background(), EventPreToolUse, "sess", "view", `{"offset":1}`)
+		require.NoError(t, err)
+		require.JSONEq(t, `{"offset":10}`, result.UpdatedInput)
+	}
 }
 
 func TestRunnerNoMatchingHooks(t *testing.T) {
