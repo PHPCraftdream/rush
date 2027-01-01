@@ -307,3 +307,20 @@ func BenchmarkPromptWithTextAttachments(b *testing.B) {
 		})
 	}
 }
+
+// Breaking line: the json.Valid check of the ToolCall case in ToAIMessageFor.
+func TestToAIMessageSendsNoHalfWrittenArguments(t *testing.T) {
+	msg := &Message{Role: Assistant}
+	msg.AddToolCall(ToolCall{ID: "cut", Name: "view", Input: `{"path":`})
+	msg.AddToolCall(ToolCall{ID: "done", Name: "view", Input: `{"path":"a.go"}`, Finished: true})
+
+	out := msg.ToAIMessage()
+	require.Len(t, out, 1)
+	inputs := map[string]string{}
+	for _, part := range out[0].Content {
+		call, ok := fantasy.AsMessagePart[fantasy.ToolCallPart](part)
+		require.True(t, ok)
+		inputs[call.ToolCallID] = call.Input
+	}
+	require.Equal(t, map[string]string{"cut": "{}", "done": `{"path":"a.go"}`}, inputs)
+}

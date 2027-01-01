@@ -71,7 +71,7 @@ rush sessions reset pr-42 --force
 		}
 		defer a.Shutdown()
 
-		sess, err := cmdkit.ResolveSessionID(cmd.Context(), a.Sessions, args[0])
+		sess, err := cmdkit.ResolveSessionIDStrict(cmd.Context(), a.Sessions, args[0])
 		if err != nil {
 			return err
 		}

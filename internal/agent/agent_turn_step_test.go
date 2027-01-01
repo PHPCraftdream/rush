@@ -3,9 +3,13 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
+	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
 	"github.com/PHPCraftdream/rush/internal/config"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
@@ -158,4 +162,81 @@ func TestRecordStepFinishIncompleteStream(t *testing.T) {
 		require.Equal(t, message.FinishReasonEndTurn, fin.Reason)
 		require.Empty(t, fin.Message)
 	})
+}
+
+// loopRetryModel asks for the tools named by script, one a request, and stays
+// silent on request silentAt.
+type loopRetryModel struct {
+	stallRetryToolModel
+	script   string
+	silentAt int
+	silent   chan struct{}
+	asked    int
+}
+
+func (m *loopRetryModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.StreamResponse, error) {
+	if isTitleRequest(call.Prompt) {
+		return m.stallRetryToolModel.Stream(ctx, call)
+	}
+	m.mu.Lock()
+	m.asked++
+	n := m.asked
+	m.mu.Unlock()
+	return func(yield func(fantasy.StreamPart) bool) {
+		if n == m.silentAt {
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeReasoningStart, ID: "silent"})
+			close(m.silent)
+			<-ctx.Done()
+			return
+		}
+		step := n
+		if n > m.silentAt {
+			step--
+		}
+		if step > len(m.script) {
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextStart, ID: "late"})
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextDelta, ID: "late", Delta: "one request too many"})
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonStop})
+			return
+		}
+		input := fmt.Sprintf(`{"key":%q}`, m.script[step-1:step])
+		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeToolCall, ID: fmt.Sprintf("loop-%d", step), ToolCallName: "probe", ToolCallInput: input})
+		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonToolCalls})
+	}, nil
+}
+
+// Breaking line: `return ts.loopDetected` in stopConditions; counting the steps
+// of the current stream alone sees one step after the re-issued request.
+func TestLoopStopCountsStepsBeforeAReissuedRequest(t *testing.T) {
+	env := testEnv(t)
+	t.Cleanup(drainctl.StallWaitDumps)
+	model := &loopRetryModel{script: "XAXBXCXDXX", silentAt: 10, silent: make(chan struct{})}
+	type probeInput struct {
+		Key string `json:"key"`
+	}
+	tool := fantasy.NewAgentTool("probe", "answer by key", func(_ context.Context, in probeInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+		return fantasy.NewTextResponse("result of " + in.Key), nil
+	})
+	sa := testSessionAgent(env, model, model, "test", tool).(*sessionAgent)
+	sa.streamWatchdogTick = time.Hour
+	sess, err := env.sessions.Create(t.Context(), "New Session")
+	require.NoError(t, err)
+	t0 := time.Now()
+	setNow := drainctl.InstallFakeStallNow(t)
+	setNow(t0)
+	done := make(chan error, 1)
+	go func() {
+		_, runErr := sa.Run(t.Context(), SessionAgentCall{SessionID: sess.ID, Prompt: "probe it", MaxOutputTokens: 100, CallOptions: &CallOptions{TurnStallTimeout: time.Second, TimeoutOptionsSet: true, TimeoutHardCap: time.Hour}})
+		done <- runErr
+	}()
+	<-model.silent
+	clock, ok := drainctl.StallClockForTest(sess.ID)
+	require.True(t, ok)
+	setNow(t0.Add(11 * time.Minute))
+	drainctl.StallSamplerCheck(sess.ID, clock)
+	require.NoError(t, <-done)
+
+	model.mu.Lock()
+	defer model.mu.Unlock()
+	require.Equal(t, 11, model.asked, "the sixth X in ten steps ends the turn: nothing may be asked after it")
 }

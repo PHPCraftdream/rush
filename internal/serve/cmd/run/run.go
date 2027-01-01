@@ -19,6 +19,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/timeoutsummary"
 	"github.com/PHPCraftdream/rush/internal/app"
+	"github.com/PHPCraftdream/rush/internal/app/appbatch"
 	"github.com/PHPCraftdream/rush/internal/app/apprun"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
@@ -52,18 +53,17 @@ var runCmd = &cobra.Command{
 			return err
 		}
 		var (
-			quiet, _        = cmd.Flags().GetBool("quiet")
-			verbose, _      = cmd.Flags().GetBool("verbose")
-			stream, _       = cmd.Flags().GetBool("stream")
-			asJSON, _       = cmd.Flags().GetBool("json")
-			timeout, _      = cmd.Flags().GetString("timeout")
-			idleTimeout, _  = cmd.Flags().GetString("idle-timeout")
-			stallTimeout, _ = cmd.Flags().GetDuration("stall-timeout")
-			role, _         = cmd.Flags().GetString("role")
-			effort, _       = cmd.Flags().GetString("effort")
-			smartModel, _   = cmd.Flags().GetString("model")
-			fastModel, _    = cmd.Flags().GetString("fast-model")
-			sessionID, _    = cmd.Flags().GetString("session")
+			quiet, _       = cmd.Flags().GetBool("quiet")
+			verbose, _     = cmd.Flags().GetBool("verbose")
+			stream, _      = cmd.Flags().GetBool("stream")
+			asJSON, _      = cmd.Flags().GetBool("json")
+			timeout, _     = cmd.Flags().GetString("timeout")
+			idleTimeout, _ = cmd.Flags().GetString("idle-timeout")
+			role, _        = cmd.Flags().GetString("role")
+			effort, _      = cmd.Flags().GetString("effort")
+			smartModel, _  = cmd.Flags().GetString("model")
+			fastModel, _   = cmd.Flags().GetString("fast-model")
+			sessionID, _   = cmd.Flags().GetString("session")
 			// Fork patch (quota resume B): capture the raw --session flag
 			// value before --worktree overwrites sessionID later; the
 			// empty-prompt continuation only applies to an explicit flag
@@ -409,9 +409,11 @@ var runCmd = &cobra.Command{
 				ctx = timeoutsummary.WithTrigger(ctx, trigger)
 			}
 		}
-		// Turn-stall abort policy: --stall-timeout (0 = off) feeds the
-		// config knob the run's CallOptions resolution reads.
-		a.Config().Options.TurnStallTimeoutSeconds = int(stallTimeout.Seconds())
+		// Preserve loaded config when --stall-timeout is omitted; explicit
+		// zero is applied as the disabled-policy sentinel.
+		if err := applyStallTimeoutFlag(cmd, a.Config().Options); err != nil {
+			return fmt.Errorf("--stall-timeout: %w", err)
+		}
 
 		// foldRoleModel validates --role and resolves --continue's session;
 		// the role model itself resolves live per turn (plan D2).
@@ -568,6 +570,16 @@ var runCmd = &cobra.Command{
 	},
 }
 
+// applyStallTimeoutFlag routes the actual Cobra flag state through the shared
+// appbatch resolver, preserving config unless the flag was explicitly set.
+func applyStallTimeoutFlag(cmd *cobra.Command, opts *config.Options) error {
+	stallTimeout, err := cmd.Flags().GetDuration("stall-timeout")
+	if err != nil {
+		return err
+	}
+	return appbatch.ApplyTurnStallTimeoutFlag(opts, stallTimeout, cmd.Flags().Changed("stall-timeout"))
+}
+
 // applyReportRetryOverride validates and applies the parsed CLI flag to the run options.
 func applyReportRetryOverride(cmd *cobra.Command, overrides *app.RunOverrides) error {
 	retries, err := cmd.Flags().GetInt("report-retry")
@@ -604,7 +616,7 @@ func NewRunCmd() *cobra.Command {
 		runCmd.Flags().String("timeout", "0", "Abort the whole run after this total wall-clock duration (e.g. 30s, 5m, 900 — plain number = seconds), including active work and waits. On deadline Rush requests graceful cancellation; if the process remains alive 60s later, the hard backstop force-exits it. Default 0 means no explicit deadline, but a 6h total default cap still applies; streaming progress does not reset it. RUSH_RUN_DEFAULT_HARD_TIMEOUT overrides that cap. See --idle-timeout for the separate inactivity backstop.")
 		runCmd.Flags().String("timeout-summary-lead", defaultTimeoutSummaryLead.String(), "Request one final summary before total timeout (e.g. 30s, 5m, 300 — plain number = seconds), capped at 10% of total; positive values under 1m are valid. 0 disables. RUSH_RUN_TIMEOUT_SUMMARY_LEAD overrides the config value when this flag is not set; otherwise options.run_timeout_summary_lead_seconds supplies the value (omission defaults to 5m; explicit 0 disables). Shared across review retries.")
 		runCmd.Flags().String("idle-timeout", "", "End the run at the first silence of this length during a turn (no streamed output, no tool call/result; a running tool counts as activity). Not needed as a safety net: without it a silent provider request is cancelled after options.stream_idle_timeout_seconds (default 10m) and sent again up to options.stream_stall_retries times (default 2), and only then does the run end. e.g. 5m, 900; 0 waits without a limit.")
-		runCmd.Flags().Duration("stall-timeout", 30*60*time.Second, "Abort a turn that has made no durable progress (tool call/result, step finish, checkpoint) for this long (turn-stall abort policy). Default 30m; 0 disables the abort.")
+		runCmd.Flags().Duration("stall-timeout", 30*60*time.Second, "Abort a turn that has made no durable progress (tool call/result, step finish, checkpoint) for this long (turn-stall abort policy). Default 30m unless configured; explicitly pass 0 to disable the abort and its stall retries.")
 		runCmd.Flags().StringP("model", "m", "", "Model to use. Accepts 'model' or 'provider/model' to disambiguate models with the same name across providers; append @low|medium|high to set reasoning effort")
 		runCmd.Flags().String("fast-model", "", "Fast model to use. Append @low|medium|high to set reasoning effort; if not provided, uses the default fast model for the provider")
 		runCmd.Flags().StringP("session", "s", "", "Session ID to continue OR create. If a session with this id exists it is continued; otherwise a new one is created with this id. Accepts a hash prefix for existing sessions only.")

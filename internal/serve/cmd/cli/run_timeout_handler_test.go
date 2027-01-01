@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -56,6 +57,9 @@ func TestLockListEndsWaiterLinesWithNewline(t *testing.T) {
 	require.NoError(t, os.MkdirAll(waiters, 0o700))
 	require.NoError(t, os.WriteFile(filepath.Join(waiters, "1.json"),
 		[]byte(`{"pid":0,"since":"2026-01-02T03:04:05Z","command":"go test"}`), 0o600))
+	broken := filepath.Join(temp, "rush-locks", "broken", "holder.json")
+	require.NoError(t, os.MkdirAll(filepath.Dir(broken), 0o700))
+	require.NoError(t, os.WriteFile(broken, []byte("{"), 0o600))
 
 	cmd := newLockListCmd()
 	var out bytes.Buffer
@@ -63,6 +67,8 @@ func TestLockListEndsWaiterLinesWithNewline(t *testing.T) {
 	cmd.SetArgs([]string{})
 	require.NoError(t, cmd.Execute())
 	require.Contains(t, out.String(), "command=go test\n")
+	// Removing the HolderBroken branch breaks this assertion.
+	require.Contains(t, strings.Join(strings.Fields(out.String()), " "), "broken BROKEN: holder record is unreadable")
 	require.NotContains(t, out.String(), `\n`)
 }
 

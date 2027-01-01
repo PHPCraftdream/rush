@@ -152,7 +152,7 @@ func sessionsCompactConversation(cmd *cobra.Command, sessionArg, roleArg string)
 		return err
 	}
 	defer a.Shutdown()
-	sess, err := cmdkit.ResolveSessionID(cmd.Context(), a.Sessions, sessionArg)
+	sess, err := cmdkit.ResolveSessionIDStrict(cmd.Context(), a.Sessions, sessionArg)
 	if err != nil {
 		return err
 	}

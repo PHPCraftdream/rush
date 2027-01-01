@@ -167,3 +167,25 @@ func cancelStop(cmd *exec.Cmd, grace time.Duration) {
 
 // forceStopPID kills the process group of pid (also used by tests to clean up a holder).
 func forceStopPID(pid int) { _ = syscall.Kill(-pid, syscall.SIGKILL) }
+
+// groupMember returns a live process of leader's group, 0 when there is none. A
+// zombie does not count: in a container nobody may ever reap it.
+func groupMember(leader int) int {
+	out, err := platform.Command(context.Background(), "ps", "-eo", "pid=,pgid=,stat=").Output()
+	if err != nil {
+		if syscall.Kill(-leader, 0) == nil {
+			return leader
+		}
+		return 0
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 3 || fields[1] != strconv.Itoa(leader) || strings.HasPrefix(fields[2], "Z") {
+			continue
+		}
+		if pid, err := strconv.Atoi(fields[0]); err == nil {
+			return pid
+		}
+	}
+	return 0
+}

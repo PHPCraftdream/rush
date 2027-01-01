@@ -2,6 +2,7 @@ package message
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -782,10 +783,15 @@ func (m *Message) ToAIMessageFor(targetFamily string) []fantasy.Message {
 					parts = append(parts, fantasy.TextPart{Text: text})
 				}
 			case ToolCall:
+				input := content.Input
+				// A checkpoint of a cut stream holds half of the arguments.
+				if !content.Finished && !json.Valid([]byte(input)) {
+					input = "{}"
+				}
 				parts = append(parts, fantasy.ToolCallPart{
 					ToolCallID:       content.ID,
 					ToolName:         content.Name,
-					Input:            content.Input,
+					Input:            input,
 					ProviderExecuted: content.ProviderExecuted,
 				})
 			}

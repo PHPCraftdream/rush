@@ -13,6 +13,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/PHPCraftdream/rush/internal/app/apprun/review"
 )
 
 // TestParseReviewVerdictFormatVariants walks every accepted variant plus the
@@ -140,7 +142,7 @@ func TestParseReviewVerdictFormatVariants(t *testing.T) {
 			want: "pass",
 		},
 		// A first line without the label, verbatim from December runs.
-		// Breaking line: the reviewBareVerdict branch of parseReviewVerdict.
+		// Breaking line: the reviewBareVerdict branch of review.ParseVerdict.
 		{name: "bare fail", text: "FAIL\n\nTwo acceptance requirements remain unmet.", want: "fail"},
 		{name: "bare fail after blank lines, in bold", text: "\n\n**FAIL**\n\ntext", want: "fail"},
 		{name: "bare fail with a dash tail", text: "FAIL — #2616 remains incomplete. Both findings are unresolved.", want: "fail"},
@@ -161,6 +163,16 @@ func TestParseReviewVerdictFormatVariants(t *testing.T) {
 		{name: "a bare pass yields to a labelled refusal", text: "PASS: 12, FAIL: 1\n\nVERDICT: FAIL", want: "fail"},
 		{name: "a hyphen set off by spaces", text: "FAIL - two findings", want: "fail"},
 		{name: "a hyphen after bold", text: "**PASS** - all checks ran", want: "pass"},
+		// Breaking line: the end-of-token rule of reviewVerdictPattern.
+		{name: "a labelled compound above the verdict", text: "## VERDICT: PASS-FAIL matrix\nVERDICT: FAIL\nThe migration test is missing.", want: "fail"},
+		{name: "a labelled choice above the verdict", text: "VERDICT: PASS/FAIL\nVERDICT: FAIL", want: "fail"},
+		{name: "a labelled compound alone", text: "VERDICT: PASS-FAIL matrix", want: ""},
+		{name: "a labelled token with a dash tail", text: "VERDICT: PASS- all checks ran", want: "pass"},
+		// Breaking line: the ">" check of review.ParseVerdict.
+		{name: "a quoted old refusal below a bare pass", text: "PASS\nThe test is present now. Previous review:\n> VERDICT: FAIL\n> The test is missing.", want: "pass"},
+		{name: "a quoted old refusal above the verdict", text: "> VERDICT: FAIL\n\nVERDICT: PASS", want: "pass"},
+		{name: "a refusal below a quoted old pass", text: "PASS so far.\n> VERDICT: PASS\nVERDICT: FAIL", want: "fail"},
+		{name: "a fully quoted review", text: "> VERDICT: FAIL\n> The test is missing.", want: "fail"},
 		{name: "prose that starts with the word", text: "FAIL conditions are described below.", want: ""},
 		{name: "lower-case prose", text: "Pass - the ball", want: ""},
 		{name: "a bare token deeper in the text", text: "Summary\n\nFAIL\n", want: ""},
@@ -203,7 +215,7 @@ func TestParseReviewVerdictFormatVariants(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			require.Equal(t, tt.want, parseReviewVerdict(tt.text))
+			require.Equal(t, tt.want, review.ParseVerdict(tt.text))
 		})
 	}
 
@@ -215,6 +227,6 @@ func TestParseReviewVerdictFormatVariants(t *testing.T) {
 
 	// The first line still wins over a quoted token deeper in the body,
 	// in both languages.
-	require.Equal(t, "fail", parseReviewVerdict("VERDICT: FAIL\n\n(quoting the prompt: \"VERDICT: PASS\")\n"))
-	require.Equal(t, "fail", parseReviewVerdict("ПРОВЕРКА: ОТКАЗ\n\nниже цитата: VERDICT: PASS\n"))
+	require.Equal(t, "fail", review.ParseVerdict("VERDICT: FAIL\n\n(quoting the prompt: \"VERDICT: PASS\")\n"))
+	require.Equal(t, "fail", review.ParseVerdict("ПРОВЕРКА: ОТКАЗ\n\nниже цитата: VERDICT: PASS\n"))
 }

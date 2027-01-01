@@ -1,6 +1,8 @@
 import importlib.util
 import json
+import os
 import pathlib
+import subprocess
 import tempfile
 import unittest
 import sys
@@ -179,6 +181,22 @@ class JobPlanTests(unittest.TestCase):
             self.assertEqual(run.call_args.args[0][:3],["git","diff","--name-only"])
             result=json.loads(out.read_text())
             self.assertTrue(result["expected_outputs"]["web_changed"])
+
+    # Revert-check: dropping --no-renames from prepare_cli's git diff fails this.
+    def test_web_changed_when_a_file_leaves_web(self):
+        plan={"schema_version":1,"mode":"tier1","per_os":{"linux":[],"darwin":[],"windows":[]},"race_packages":[],"not_run":[],"native_required":{"required":False},"head":SHA,"base":SHA}
+        with tempfile.TemporaryDirectory() as td:
+            repo=pathlib.Path(td)/"repo"; (repo/"web/src").mkdir(parents=True)
+            def git(*a): return subprocess.run(["git","-c","user.name=t","-c","user.email=t@example.invalid","-c","commit.gpgsign=false","-c","diff.renames=true",*a],cwd=repo,check=True,capture_output=True,text=True).stdout.strip()
+            git("init","-q"); (repo/"web/src/main.tsx").write_text("export const a = 1;\n"*20); git("add","."); git("commit","-qm","one"); base=git("rev-parse","HEAD")
+            (repo/"docs").mkdir(); git("mv","web/src/main.tsx","docs/main.tsx"); git("commit","-qm","two"); head=git("rev-parse","HEAD")
+            pp=pathlib.Path(td)/"p.json"; out=pathlib.Path(td)/"out.json"; pp.write_text(json.dumps(plan))
+            args=type("A",(),{"plan":str(pp),"graph_dir":td,"force_full":False,"policy":str(pathlib.Path(td)/"policy"),"base":base,"head":head,"output":str(out)})()
+            here=os.getcwd(); os.chdir(repo)
+            try:
+                with patch.dict("os.environ",{"GITHUB_OUTPUT":""}): gate.prepare_cli(args)
+            finally: os.chdir(here)
+            self.assertTrue(json.loads(out.read_text())["expected_outputs"]["web_changed"])
 
     def assignment(self,packages=None):
         packages=FULL_PACKAGES if packages is None else packages

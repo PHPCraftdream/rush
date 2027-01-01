@@ -91,7 +91,7 @@ rush sessions cancel --all
 			return fmt.Errorf("requires a session id or --all flag")
 		}
 
-		sess, err := cmdkit.ResolveSessionID(ctx, a.Sessions, args[0])
+		sess, err := cmdkit.ResolveSessionIDStrict(ctx, a.Sessions, args[0])
 		if err != nil {
 			return err
 		}

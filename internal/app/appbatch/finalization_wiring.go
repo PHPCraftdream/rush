@@ -216,10 +216,41 @@ func FinalizationAuthorityRegistry(h FinalizationHost) *agent.FinalizationAuthor
 	return registry
 }
 
+// TurnStallTimeoutDisabledSeconds is the reserved Options value for an
+// explicitly disabled CLI turn-stall abort policy. Config value 0 remains unset.
+const TurnStallTimeoutDisabledSeconds = -1
+
+// ApplyTurnStallTimeoutFlag applies only an explicitly supplied CLI value.
+// Positive subsecond durations round up so they cannot become the unset value.
+func ApplyTurnStallTimeoutFlag(opts *config.Options, timeout time.Duration, changed bool) error {
+	if !changed {
+		return nil
+	}
+	if timeout < 0 {
+		return errors.New("must be zero or greater")
+	}
+	if opts == nil {
+		return nil
+	}
+	if timeout == 0 {
+		opts.TurnStallTimeoutSeconds = TurnStallTimeoutDisabledSeconds
+		return nil
+	}
+	seconds := int(timeout / time.Second)
+	if timeout%time.Second != 0 {
+		seconds++
+	}
+	opts.TurnStallTimeoutSeconds = seconds
+	return nil
+}
+
 // TurnStallCallTimeout resolves the call's turn-stall threshold: the
 // configured Options.TurnStallTimeoutSeconds, or the 30-minute default when
-// unset (0).
+// unset (0). The reserved CLI sentinel disables the policy.
 func TurnStallCallTimeout(opts *config.Options) time.Duration {
+	if opts != nil && opts.TurnStallTimeoutSeconds == TurnStallTimeoutDisabledSeconds {
+		return 0
+	}
 	if opts == nil || opts.TurnStallTimeoutSeconds <= 0 {
 		return 30 * time.Minute
 	}

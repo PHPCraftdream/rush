@@ -383,7 +383,7 @@ func doInject(
 	interrupt bool,
 	guards ...func(context.Context, string) error,
 ) (coresession.Session, message.Message, error) {
-	sess, err := cmdkit.ResolveSessionID(ctx, sessions, idOrHash)
+	sess, err := cmdkit.ResolveSessionIDStrict(ctx, sessions, idOrHash)
 	if err != nil {
 		return coresession.Session{}, message.Message{}, err
 	}

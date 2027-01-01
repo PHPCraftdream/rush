@@ -666,10 +666,7 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 		att.Provider = smartModel.ModelCfg.Provider
 		att.Credentialed = call.Credentials != nil
 	}
-	// runStallRetried re-issues the Stream attempt when the stall abort
-	// policy or the idle watchdog cancelled a stuck provider request;
-	// onRetry flags the cut attempt's partial content stale exactly
-	// like fantasy's OnRetry path does.
+	// Re-issue cancelled streams and mark cut content stale.
 	var result *fantasy.AgentResult
 	stallRetryHistory := history
 	stallRetryFiles := files
@@ -707,14 +704,13 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	reissue := func(retry int) {
 		ts.accountAbandonedStep()
 		slog.Warn("re-issuing a cut provider step", "session_id", call.SessionID, "retry", retry)
-		// A stalled Stream re-enters fantasy from its initial Messages, not
-		// from responseMessages accumulated by earlier completed steps. Reload
-		// persisted history so completed tool calls/results are not replayed.
+		// Reload persisted history so completed tool calls/results are not replayed.
 		persisted, loadErr := a.getSessionMessages(ctx, currentSession)
 		if loadErr != nil {
 			stallRetryErr = fmt.Errorf("reload session history for stall retry: %w", loadErr)
 		} else {
 			stallRetryHistory, stallRetryFiles = a.preparePrompt(persisted, currentSession.Todos, smartModel.Model.Provider(), call.Attachments...)
+			ts.refreshRetryHistory(persisted)
 			stallRetryReady = true
 			// The reloaded history already holds this turn's user message.
 			if userMessageCreated && !call.RecoveryContinuation {
