@@ -208,8 +208,8 @@ func defaultDataDirForWorkspace(workingDir string, create bool) (string, DataDir
 		return fallback, DataDirSourceDefault, nil
 	}
 
-	// A nested project keeps the sessions it has, whatever the root says.
-	if hasLocalRushDB && !sameDir(localDir, filepath.Join(wtRoot, cfgmodel.DefaultDataDirectory)) {
+	// A nested project keeps the sessions and settings it has, whatever the root says.
+	if localDir != "" && hasLocalStoreDir(localDir) && !sameDir(localDir, filepath.Join(wtRoot, cfgmodel.DefaultDataDirectory)) {
 		return localDir, DataDirSourceLegacyLocal, nil
 	}
 

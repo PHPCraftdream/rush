@@ -3,6 +3,7 @@ package projectctl_test
 import (
 	"bytes"
 	"context"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -109,6 +110,58 @@ func TestProjectsPurgeDeletedProject(t *testing.T) {
 			require.Contains(t, afterPreview, "0 session(s) older than 1h in 0 project(s)")
 		})
 	}
+}
+
+// TestProjectsPurgeLegacyRelativeDataDir breaks if legacy relative data is read against the caller cwd.
+func TestProjectsPurgeLegacyRelativeDataDir(t *testing.T) {
+	root := t.TempDir()
+	cwd := filepath.Join(root, "caller")
+	project := filepath.Join(root, "project")
+	dataDir := filepath.Join(project, "state")
+	decoy := filepath.Join(cwd, "state")
+	for _, dir := range []string{cwd, project, dataDir, decoy} {
+		require.NoError(t, os.MkdirAll(dir, 0o700))
+	}
+	t.Chdir(cwd)
+	global := filepath.Join(root, "global")
+	for _, dir := range []string{global, filepath.Join(global, "data"), filepath.Join(global, "config"), filepath.Join(global, "cache")} {
+		require.NoError(t, os.MkdirAll(dir, 0o700))
+	}
+	t.Setenv("RUSH_GLOBAL_DIR", global)
+	t.Setenv("RUSH_GLOBAL_DATA", filepath.Join(global, "data"))
+	t.Setenv("RUSH_GLOBAL_CONFIG", filepath.Join(global, "config"))
+	t.Setenv("RUSH_CACHE_DIR", filepath.Join(global, "cache"))
+	t.Setenv(purgeChildGlobalDirEnv, global)
+	conn, err := db.Connect(t.Context(), dataDir)
+	require.NoError(t, err)
+	_, err = conn.ExecContext(t.Context(), "INSERT INTO sessions(id,title,updated_at,created_at) VALUES('legacy-old','legacy-old',1,1)")
+	require.NoError(t, err)
+	require.NoError(t, db.ReleaseConn(conn))
+	conn, err = db.Connect(t.Context(), decoy)
+	require.NoError(t, err)
+	require.NoError(t, db.ReleaseConn(conn))
+	require.NoError(t, projects.Save(&projects.ProjectList{Projects: []projects.Project{{Path: project, DataDir: "state"}}}))
+	registered, err := projects.List()
+	require.NoError(t, err)
+	require.Len(t, registered, 1)
+	require.Equal(t, dataDir, registered[0].DataDir)
+	oldSelfCommand := projectctl.SelfCommand
+	projectctl.SelfCommand = func(ctx context.Context, args ...string) (*exec.Cmd, error) {
+		childArgs := append([]string{"-test.run=^TestPurgeChild$", "--"}, args...)
+		return platform.Command(ctx, os.Args[0], childArgs...), nil
+	}
+	t.Cleanup(func() { projectctl.SelfCommand = oldSelfCommand })
+	cmd := projectctl.NewProjectsCmd()
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs([]string{"purge", "1h", "--yes"})
+	require.NoError(t, cmd.Execute())
+	conn, err = db.Connect(t.Context(), dataDir)
+	require.NoError(t, err)
+	var remaining int
+	require.NoError(t, conn.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM sessions WHERE id = 'legacy-old'").Scan(&remaining))
+	require.NoError(t, db.ReleaseConn(conn))
+	require.Zero(t, remaining)
 }
 
 // TestPurgeChild is only invoked with the isolated test global-dir marker.

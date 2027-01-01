@@ -12,6 +12,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filelock"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/filepathext"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
 )
 
@@ -76,6 +77,27 @@ func loadLocked() (*ProjectList, error) {
 	var list ProjectList
 	if err := json.Unmarshal(data, &list); err != nil {
 		return nil, err
+	}
+	for i := range list.Projects {
+		project := &list.Projects[i]
+		// A rooted path without a drive is not relative to the project.
+		if project.DataDir == "" || filepath.IsAbs(project.DataDir) || os.IsPathSeparator(project.DataDir[0]) {
+			continue
+		}
+		base := project.Path
+		if !filepath.IsAbs(base) {
+			var err error
+			base, err = filepath.Abs(base)
+			if err != nil {
+				return nil, fmt.Errorf("resolve registered project path %q: %w", project.Path, err)
+			}
+		}
+		dataDir := filepath.Clean(filepathext.SmartJoin(base, project.DataDir))
+		dataDir, err := filepath.Abs(dataDir)
+		if err != nil {
+			return nil, fmt.Errorf("resolve data directory %q for project %q: %w", project.DataDir, project.Path, err)
+		}
+		project.DataDir = dataDir
 	}
 
 	return &list, nil

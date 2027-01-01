@@ -352,7 +352,10 @@ func validatePruneRegistration(project Project, registered []Project, original, 
 		if pruneCanonicalPath(other.Path) == pruneCanonicalPath(project.Path) {
 			return fmt.Sprintf("duplicate or aliased registration %s", other.Path), nil
 		}
-		for _, target := range []string{original, store} {
+		for _, target := range []string{original, removingStorePath(original)} {
+			if prunePathContains(pruneCanonicalPath(target), pruneCanonicalPath(other.Path)) {
+				return fmt.Sprintf("store contains registered working path %s", other.Path), nil
+			}
 			if other.DataDir != "" && prunePathsOverlap(other.DataDir, target) {
 				return fmt.Sprintf("store is shared with registration %s", other.Path), nil
 			}
