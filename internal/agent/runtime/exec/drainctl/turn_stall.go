@@ -82,11 +82,8 @@ type StallClock struct {
 	// lastWarnNanos rate-limits warn+dump to one per warnWindow per
 	// armed clock.
 	lastWarnNanos atomic.Int64
-	// abortTimeout is this call's TurnStallTimeout (0 = abort
-	// disabled). Written once at arm time, before the entry becomes
-	// visible to the sampler, so no atomic is needed. The WARN/DUMP
-	// threshold is always StreamIdleTimeoutDefault; only the (later)
-	// abort policy reads this.
+	// abortTimeout is this call's TurnStallTimeout (0 = policy disabled).
+	// Policy actions use it independently from the warn/dump threshold.
 	abortTimeout time.Duration
 	// attemptCancel is the in-flight provider attempt's cancel, armed by
 	// runTurn and cancelled by the stall abort policy on a provider fire.
@@ -378,6 +375,10 @@ func (sc *StallClock) ToolExit() {
 
 // ArmAttemptCancel stores (or clears, with nil) the live attempt's cancel.
 func (sc *StallClock) ArmAttemptCancel(cancel context.CancelFunc) {
+	// The reload before a re-issued request must not eat its window.
+	if cancel != nil && sc.lastStallRetryNanos.Load() != 0 {
+		sc.lastStallRetryNanos.Store(stallNow().UnixNano())
+	}
 	sc.attemptCancel.Store(cancel)
 }
 
@@ -551,30 +552,31 @@ func StallSamplerCheck(sessionID string, clock *StallClock) {
 	stallSamplerCheck(sessionID, clock, stallNow())
 }
 
-// stallSamplerCheck evaluates one armed clock. The policy seam is invoked
-// on EVERY threshold crossing (so provider retries and tool detaches are
-// not gated by the warn window); only the warn log + goroutine dump are
-// rate-limited to one per stallWarnWindow. The clock's abortTimeout is
-// diagnostics-only here; the abort policy reads it via abortAfter.
+// stallSamplerCheck evaluates one armed clock. Policy actions follow the
+// call's own timeout; the warning and goroutine dump retain their separate
+// threshold and remain rate-limited to one per stallWarnWindow.
 func stallSamplerCheck(sessionID string, clock *StallClock, now time.Time) {
-	threshold := StreamIdleTimeoutDefault
 	sinceProgress := clock.sinceProgress(now)
 	sinceByte := now.Sub(time.Unix(0, clock.lastByte.Load()))
-	if sinceProgress < threshold {
-		return
-	}
 	phase := clock.phase.Load()
 
-	// The policy must see every crossing: provider retries (chunk 2) and
-	// tool detaches (chunk 3) would otherwise be 30 minutes apart.
-	if policy, ok := turnStallPolicy.Load().(func(string, turnPhase, time.Duration, time.Duration)); ok && policy != nil {
-		var p turnPhase
-		if phase != nil {
-			p = *phase
+	shouldRunPolicy := clock.abortAfter() > 0 && sinceProgress >= clock.abortAfter()
+	if phase != nil && phase.kind == "tool" {
+		shouldRunPolicy = sinceProgress >= StreamIdleTimeoutDefault
+	}
+	if shouldRunPolicy {
+		if policy, ok := turnStallPolicy.Load().(func(string, turnPhase, time.Duration, time.Duration)); ok && policy != nil {
+			var p turnPhase
+			if phase != nil {
+				p = *phase
+			}
+			policy(sessionID, p, sinceProgress, sinceByte)
 		}
-		policy(sessionID, p, sinceProgress, sinceByte)
 	}
 
+	if sinceProgress < StreamIdleTimeoutDefault {
+		return
+	}
 	if now.UnixNano()-clock.lastWarnNanos.Load() < int64(stallWarnWindow) {
 		return
 	}
@@ -682,26 +684,22 @@ func turnStallAbortPolicy(sessionID string, phase turnPhase, sinceProgress, sinc
 	if sc == nil {
 		return
 	}
-	// Detaching a stalled synchronous tool is not destructive: it wakes the
-	// model at the warn threshold (the sampler only calls past it), whatever
-	// the abort timeout. Delegations and background/async jobs are excluded
-	// inside the root's tool-stalled hook; a non-detachable call is left
-	// running.
+	// Tool detaches retain the 10-minute warning threshold regardless of
+	// TurnStallTimeout; provider and internal actions use the call's timeout.
 	if phase.kind == "tool" {
 		if toolStalled, ok := sc.toolStalled.Load().(func(string, string, time.Duration) string); ok && toolStalled != nil {
 			toolStalled(sessionID, phase.callID, sinceProgress)
 		}
 		return
 	}
-	// Off switch: abortTimeout == 0 disables abort only.
 	if sc.abortTimeout <= 0 || sinceProgress < sc.abortTimeout {
 		return
 	}
 	switch phase.kind {
 	case "provider":
-		// A re-issued request gets a full warn window to show progress
-		// before the next retry or the abort.
-		if last := sc.lastStallRetryNanos.Load(); last != 0 && stallNow().UnixNano()-last < int64(StreamIdleTimeoutDefault) {
+		// A re-issued request gets its own window before the next retry.
+		window := min(sc.abortTimeout, StreamIdleTimeoutDefault)
+		if last := sc.lastStallRetryNanos.Load(); last != 0 && stallNow().UnixNano()-last < int64(window) {
 			return
 		}
 		sc.lastStallRetryNanos.Store(stallNow().UnixNano())

@@ -73,81 +73,59 @@ func (ts *turnStream) prepareStep(callContext context.Context, options fantasy.P
 		prepared.Tools = toolwrap.WithStopGate(prepared.Tools, checker, ts.a.effectiveStopToolGrace())
 	}
 
-	// stepSplices collects every message THIS step's boundary inserts mid-
-	// turn (mailbox injects, cross-process injects, phase-4 notice pulls) --
-	// not appended to prepared.Messages directly. They land there together
-	// with every earlier step's own splices (ts.carriedSplices) below, so
-	// a step-3 splice is still visible verbatim at step 4, 5, … of this SAME
-	// turn (doc sec.3.4's second bullet): fantasy's own options.Messages for
-	// step N is initialPrompt + step responses, which does NOT carry
-	// forward whatever a PREVIOUS step's PrepareStep spliced in.
 	var stepSplices []fantasy.Message
+	var stepSpliceIDs []string
+	appendStepSplice := func(id string, messages []fantasy.Message) {
+		stepSplices = append(stepSplices, messages...)
+		for range messages {
+			stepSpliceIDs = append(stepSpliceIDs, id)
+		}
+	}
 	for _, inj := range append(ts.a.drainDueInjects(ts.call.SessionID, ts.genID, ts.historyIDs), ts.a.getMailbox(ts.call.SessionID).DrainWebInjects(callContext, ts.call.SessionID, ts.genID)...) {
-		stepSplices = append(stepSplices, inj.ToAIMessage()...)
+		appendStepSplice(inj.ID, inj.ToAIMessage())
 	}
 
-	// Cross-process inject drain: rows written by another process
-	// (`rush sessions inject`) into pending_injects. The message
-	// row already exists in the DB (the CLI created it at inject
-	// time for immediate web-UI visibility), so we only load it by
-	// message_id and splice it in — no second Create, no dup row.
-	// DrainPendingInjects deletes the consumed non-interrupt rows in
-	// the same transaction (delete-after-read).
+	// Drain persisted cross-process inserts.
 	pending, hasInterrupt, drainErr := ts.a.sessions.DrainPendingInjects(callContext, ts.call.SessionID)
 	if drainErr != nil {
 		return callContext, prepared, drainErr
 	}
 	if hasInterrupt {
-		// Defensive: interrupt rows are meant to be consumed by the
-		// interrupt ticker before PrepareStep runs. If one is still
-		// here it is a race, not a normal path.
-		slog.Warn("pending interrupt inject present during non-interrupt PrepareStep drain",
-			"session_id", ts.call.SessionID)
+		slog.Warn("pending interrupt inject present during non-interrupt PrepareStep drain", "session_id", ts.call.SessionID)
 	}
 	for _, inj := range pending {
-		// R8C-1: `sessions inject` saves the message before it queues the row, so
-		// a row queued while nothing ran points at a message the turn's history
-		// already holds; the row is consumed (DrainPendingInjects deleted it) but
-		// the message is not spliced a second time -- the mailbox's rule.
+		// The row is already in history; consume the queue entry only.
 		if _, inHistory := ts.historyIDs[inj.MessageID]; inHistory {
 			continue
 		}
 		injMsg, getErr := ts.a.messages.Get(callContext, ts.call.SessionID, inj.MessageID)
 		if getErr != nil {
-			// The referenced message vanished (e.g. cascade delete):
-			// skip it rather than aborting the whole step.
-			slog.Warn("pending inject references missing message, skipping",
-				"session_id", ts.call.SessionID, "message_id", inj.MessageID, "error", getErr)
+			slog.Warn("pending inject references missing message, skipping", "session_id", ts.call.SessionID, "message_id", inj.MessageID, "error", getErr)
 			continue
 		}
-		stepSplices = append(stepSplices, injMsg.ToAIMessage()...)
-		// The row was written by a foreign process (`rush sessions
-		// inject`), so its Create() never published through THIS
-		// process's message broker. If a web UI happens to be
-		// attached to this process for the session, Notify pushes
-		// the already-persisted message so it renders live instead
-		// of waiting for a page reload.
+		appendStepSplice(injMsg.ID, injMsg.ToAIMessage())
 		ts.a.messages.Notify(injMsg)
 	}
 
-	// Phase-4 step 3 (DUR-3, doc sec.3.3): the step-boundary half of the
-	// driver's pull, alongside the inject drains above. Compaction steps
-	// use their own separate PrepareStep closures (agent_compaction.go) and
-	// never reach this method at all, so they never pull.
+	// Notices join.
 	for _, msg := range ts.a.pullPendingNoticesForStep(callContext, ts.call.SessionID) {
 		msg = sessionprompt.RewriteChildQuestionForLocalCLI(msg, ts.smartModel.Model.Provider())
-		stepSplices = append(stepSplices, msg.ToAIMessage()...)
+		appendStepSplice(msg.ID, msg.ToAIMessage())
 	}
 	if summary, due := timeoutsummary.StepNotice(callContext, ts.call.SessionID); due {
-		stepSplices = append(stepSplices, fantasy.NewUserMessage(summary))
+		appendStepSplice("", []fantasy.Message{fantasy.NewUserMessage(summary)})
 	}
 
-	// Re-insert every earlier step's mid-turn splice at the SAME position it
-	// first landed, then this step's own new ones at the end, BEFORE window
-	// trimming/cache marking below (doc sec.3.4).
+	// Reinsert prior splices by position. A splice carried over a re-issued
+	// request goes behind what that request starts with.
+	for i := range ts.carriedSplices {
+		if ts.carriedSplices[i].pos < 0 {
+			ts.carriedSplices[i].pos = len(options.Messages)
+		}
+	}
 	prepared.Messages = spliceCarried(prepared.Messages, ts.carriedSplices, stepSplices)
 	if len(stepSplices) > 0 {
-		ts.carriedSplices = append(ts.carriedSplices, carriedSplice{pos: len(options.Messages), msgs: stepSplices})
+		ts.carriedSplices = append(ts.carriedSplices, carriedSplice{pos: len(options.Messages), ids: stepSpliceIDs, msgs: stepSplices})
 		// A step boundary that injected anything may have been the reason a
 		// file changed (a worker finished, a notice landed), so every window
 		// read earlier this turn may be stale by now (§1.2).
@@ -836,16 +814,10 @@ func (ts *turnStream) stopConditions() []fantasy.StopCondition {
 			}
 			return false
 		},
-		func(steps []fantasy.StepResult) bool {
-			// StopWhen runs AFTER OnStepFinish for the same step, so by the
-			// time this executes, OnStepFinish has already appended to
-			// stepHistory and recomputed loopDetected/loopDetail. We only
-			// need to return the boolean here to tell fantasy to break the
-			// loop — do NOT mutate loopDetected/loopDetail here, OnStepFinish
-			// owns them (mutating here would race for the last step's
-			// finish text and re-introduce the stale-flag bug).
-			detected, _ := hasRepeatedToolCalls(steps, loopDetectionWindowSize, loopDetectionMaxRepeats)
-			return detected
+		func(_ []fantasy.StepResult) bool {
+			// OnStepFinish ran before this and owns loopDetected. Counting the
+			// steps given here would forget those before a re-issued request.
+			return ts.loopDetected
 		},
 		func(_ []fantasy.StepResult) bool {
 			// In-turn progress guard (turn_progress_guard.go). Same ordering
@@ -857,20 +829,38 @@ func (ts *turnStream) stopConditions() []fantasy.StopCondition {
 	}
 }
 
-// carriedSplice is one step boundary's mid-turn insertion: msgs landed at
-// index pos of that step's options.Messages (initialPrompt + the step
-// responses so far).
+// carriedSplice is one step boundary's insertion. fantasy rebuilds a step's
+// messages without it, so every later step inserts it again at pos.
 type carriedSplice struct {
 	pos  int
+	ids  []string
 	msgs []fantasy.Message
 }
 
-// spliceCarried builds a step's messages: base (fantasy's own
-// initialPrompt + step responses) with every earlier carried splice
-// re-inserted at its original position, then this step's own new splices
-// at the end. base grows only by appending between steps, so an earlier
-// pos still names the same boundary in a later step's base. Returns a
-// fresh slice; base is never appended to in place.
+// rebaseCarriedSplices drops stored inserts present in history, retains transient ones.
+func rebaseCarriedSplices(carried []carriedSplice, historyIDs map[string]struct{}) []carriedSplice {
+	var out []carriedSplice
+	for _, cs := range carried {
+		var msgs []fantasy.Message
+		var ids []string
+		for i, msg := range cs.msgs {
+			id := ""
+			if i < len(cs.ids) {
+				id = cs.ids[i]
+			}
+			if _, stored := historyIDs[id]; id != "" && stored {
+				continue
+			}
+			msgs, ids = append(msgs, msg), append(ids, id)
+		}
+		if len(msgs) > 0 {
+			out = append(out, carriedSplice{pos: -1, ids: ids, msgs: msgs})
+		}
+	}
+	return out
+}
+
+// spliceCarried inserts messages by position.
 func spliceCarried(base []fantasy.Message, carried []carriedSplice, stepSplices []fantasy.Message) []fantasy.Message {
 	if len(carried) == 0 && len(stepSplices) == 0 {
 		return base

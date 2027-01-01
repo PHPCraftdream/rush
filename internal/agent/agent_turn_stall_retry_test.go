@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -22,6 +23,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
+	"github.com/PHPCraftdream/rush/internal/agent/timeoutsummary"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/diag/log"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -30,10 +32,12 @@ import (
 )
 
 type stallRetryToolModel struct {
-	mu       sync.Mutex
-	requests []fantasy.Prompt
-	second   chan struct{}
-	third    chan struct{}
+	mu        sync.Mutex
+	requests  []fantasy.Prompt
+	second    chan struct{}
+	third     chan struct{}
+	fourth    chan struct{}
+	spliceRun bool
 }
 
 func (m *stallRetryToolModel) Provider() string { return "stall-retry-test" }
@@ -61,7 +65,29 @@ func (m *stallRetryToolModel) Stream(ctx context.Context, call fantasy.Call) (fa
 	m.mu.Lock()
 	m.requests = append(m.requests, call.Prompt)
 	n := len(m.requests)
+	spliceRun := m.spliceRun
 	m.mu.Unlock()
+	if spliceRun {
+		return func(yield func(fantasy.StreamPart) bool) {
+			switch n {
+			case 1, 2:
+				id := fmt.Sprintf("splice-%d", n)
+				yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeToolCall, ID: id, ToolCallName: "side_effect", ToolCallInput: `{}`})
+				yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonToolCalls})
+			case 3:
+				yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeReasoningStart, ID: "reasoning-3"})
+				close(m.second)
+				<-ctx.Done()
+			case 4:
+				yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextStart, ID: "text-4"})
+				yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextDelta, ID: "text-4", Delta: "recovered"})
+				yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonStop})
+				close(m.fourth)
+			default:
+				panic("unexpected splice retry request")
+			}
+		}, nil
+	}
 	return func(yield func(fantasy.StreamPart) bool) {
 		switch n {
 		case 1:
@@ -127,6 +153,79 @@ func TestRunTurnStallRetryKeepsCompletedToolResult(t *testing.T) {
 	require.True(t, promptHasToolResultText(requests[2], "side-effect-result"), "retry request 3 must include the completed side-effect result")
 	require.Equal(t, 1, toolCalls, "stall retry must not replay the side-effect tool")
 	require.Len(t, userTexts(requests[2]), len(userTexts(requests[1])), "the retry must not repeat the user's request")
+}
+
+// Break: omit retry history refresh/rebase after a successful reload.
+func TestRunTurnStallRetryRebasesStoredSplices(t *testing.T) {
+	var sa *sessionAgent
+	var sessionID string
+	base := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+	var summaryNow atomic.Int64
+	summaryNow.Store(base.UnixNano())
+	model := &stallRetryToolModel{second: make(chan struct{}), third: make(chan struct{}), fourth: make(chan struct{}), spliceRun: true}
+	var calls atomic.Int32
+	tool := fantasy.NewAgentTool("side_effect", "insert then count", func(context.Context, struct{}, fantasy.ToolCall) (fantasy.ToolResponse, error) {
+		ordinal := calls.Add(1)
+		_, err := sa.InjectMessage(t.Context(), SessionAgentCall{SessionID: sessionID, Prompt: []string{"stored splice one", "stored splice two"}[ordinal-1]})
+		if ordinal == 2 {
+			summaryNow.Store(base.Add(2 * time.Minute).UnixNano())
+		}
+		return fantasy.NewTextResponse([]string{"side-effect-result-one", "side-effect-result-two"}[ordinal-1]), err
+	})
+	env := testEnv(t)
+	t.Cleanup(drainctl.StallWaitDumps)
+	sa = testSessionAgent(env, model, model, "test", tool).(*sessionAgent)
+	sa.streamWatchdogTick = time.Hour
+	sess, err := env.sessions.Create(t.Context(), "splice retry")
+	require.NoError(t, err)
+	sessionID = sess.ID
+	t0 := base
+	setNow := drainctl.InstallFakeStallNow(t)
+	setNow(t0)
+	ctx := timeoutsummary.WithRoot(timeoutsummary.WithClock(timeoutsummary.WithTrigger(t.Context(), t0.Add(time.Minute)), func() time.Time { return time.Unix(0, summaryNow.Load()) }), sess.ID, timeoutsummary.Source{})
+	done := make(chan error, 1)
+	go func() {
+		_, runErr := sa.Run(ctx, SessionAgentCall{SessionID: sess.ID, Prompt: "repeat this exact request", MaxOutputTokens: 100, CallOptions: &CallOptions{TurnStallTimeout: time.Second, TimeoutOptionsSet: true, TimeoutHardCap: time.Hour}})
+		done <- runErr
+	}()
+	<-model.second
+	clock, ok := drainctl.StallClockForTest(sess.ID)
+	require.True(t, ok)
+	setNow(t0.Add(11 * time.Minute))
+	drainctl.StallSamplerCheck(sess.ID, clock)
+	<-model.fourth
+	require.NoError(t, <-done)
+	model.mu.Lock()
+	requests := append([]fantasy.Prompt(nil), model.requests...)
+	model.mu.Unlock()
+	require.Len(t, requests, 4)
+	require.Equal(t, []string{
+		"user:repeat this exact request",
+		"assistant:call:splice-1", "tool:result:splice-1", "user:stored splice one",
+		"assistant:call:splice-2", "tool:result:splice-2", "user:stored splice two",
+		"user:TIMEOUT SUMMARY REQUEST: the run ends soon. Start nothing new. Write a short summary now: what is done, what is not done, what to check.\n\n",
+	}, promptSpliceOrder(requests[3]))
+	require.EqualValues(t, 2, calls.Load())
+}
+
+func promptSpliceOrder(prompt fantasy.Prompt) []string {
+	var out []string
+	for _, msg := range prompt {
+		if msg.Role == fantasy.MessageRoleSystem {
+			continue
+		}
+		for _, part := range msg.Content {
+			switch value := part.(type) {
+			case fantasy.TextPart:
+				out = append(out, string(msg.Role)+":"+value.Text)
+			case fantasy.ToolCallPart:
+				out = append(out, string(msg.Role)+":call:"+value.ToolCallID)
+			case fantasy.ToolResultPart:
+				out = append(out, string(msg.Role)+":result:"+value.ToolCallID)
+			}
+		}
+	}
+	return out
 }
 
 // isTitleRequest recognises the first-message title request, which the agent

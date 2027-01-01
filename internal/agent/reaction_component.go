@@ -38,11 +38,6 @@ import (
 // one-line spellings keep the agent package's call sites and tests unchanged.
 type loopDetail = drainctl.LoopDetail
 
-const (
-	loopDetectionWindowSize = drainctl.LoopDetectionWindowSize
-	loopDetectionMaxRepeats = drainctl.LoopDetectionMaxRepeats
-)
-
 func hasRepeatedToolCalls(steps []fantasy.StepResult, windowSize, maxRepeats int) (bool, loopDetail) {
 	return drainctl.HasRepeatedToolCalls(steps, windowSize, maxRepeats)
 }
