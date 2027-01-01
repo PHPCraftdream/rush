@@ -5,6 +5,7 @@ package wsconfig
 // skills-path management.
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -122,7 +123,12 @@ func buildConfigWire(a *appPkg.App) (wirePkg.ConfigWire, bool) {
 	wire.Debug = cfg.Options.Debug
 	if cfg.Options != nil {
 		wire.ContextPaths = cfg.Options.ContextPaths
-		wire.SkillsPaths = cfg.Options.SkillsPaths
+		paths, err := readGlobalSkillsPaths(store)
+		if err != nil {
+			slog.Warn("ws: failed to read explicit global skills paths for config wire", "err", err)
+		} else {
+			wire.SkillsPaths = paths
+		}
 		wire.InitializeAs = cfg.Options.InitializeAs
 	}
 	if cfg.Options != nil && cfg.Options.TUI != nil {
@@ -444,20 +450,21 @@ func handleAddSkillsPath(a *appPkg.App, c *hub.Client, msg wirePkg.WSMessage) {
 		c.Reply(msg.ID, wirePkg.EventError, nil, "config not available")
 		return
 	}
-	if cfg.Options == nil {
-		cfg.Options = &config.Options{}
+	paths, err := readGlobalSkillsPaths(store)
+	if err != nil {
+		c.Reply(msg.ID, wirePkg.EventError, nil, fmt.Sprintf("failed to read global skills paths: %v", err))
+		return
 	}
-	if slices.Contains(cfg.Options.SkillsPaths, p.Path) {
+	if slices.Contains(paths, p.Path) {
 		c.Reply(msg.ID, wirePkg.EventResponse, map[string]string{"status": "ok"}, "")
 		return
 	}
-	paths := append(slices.Clone(cfg.Options.SkillsPaths), p.Path)
+	paths = append(paths, p.Path)
 	if err := store.SetConfigFieldWithAuthority(config.ScopeGlobal, "options.skills_paths", paths, c.SettingsWriteAuthority()); err != nil {
 		slog.Warn("ws: failed to persist skills paths", "err", err)
 		c.Reply(msg.ID, wirePkg.EventError, nil, err.Error())
 		return
 	}
-	cfg.Options.SkillsPaths = paths
 	if wire, ok := buildConfigWire(a); ok {
 		c.Hub().Broadcast(wirePkg.EventConfig, wire)
 	}
@@ -476,19 +483,51 @@ func handleRemoveSkillsPath(a *appPkg.App, c *hub.Client, msg wirePkg.WSMessage)
 		c.Reply(msg.ID, wirePkg.EventError, nil, "config not available")
 		return
 	}
-	if cfg.Options == nil {
+	paths, err := readGlobalSkillsPaths(store)
+	if err != nil {
+		c.Reply(msg.ID, wirePkg.EventError, nil, fmt.Sprintf("failed to read global skills paths: %v", err))
+		return
+	}
+	if !slices.Contains(paths, p.Path) {
 		c.Reply(msg.ID, wirePkg.EventResponse, map[string]string{"status": "ok"}, "")
 		return
 	}
-	paths := slices.DeleteFunc(slices.Clone(cfg.Options.SkillsPaths), func(s string) bool { return s == p.Path })
+	paths = slices.DeleteFunc(paths, func(s string) bool { return s == p.Path })
 	if err := store.SetConfigFieldWithAuthority(config.ScopeGlobal, "options.skills_paths", paths, c.SettingsWriteAuthority()); err != nil {
 		slog.Warn("ws: failed to persist skills paths", "err", err)
 		c.Reply(msg.ID, wirePkg.EventError, nil, err.Error())
 		return
 	}
-	cfg.Options.SkillsPaths = paths
 	if wire, ok := buildConfigWire(a); ok {
 		c.Hub().Broadcast(wirePkg.EventConfig, wire)
 	}
 	c.Reply(msg.ID, wirePkg.EventResponse, map[string]string{"status": "ok"}, "")
+}
+
+// readGlobalSkillsPaths returns the paths the global file itself names; the
+// effective options also hold the folders of the current project.
+func readGlobalSkillsPaths(store *config.ConfigStore) ([]string, error) {
+	path, err := store.ConfigPath(config.ScopeGlobal)
+	if err != nil {
+		return nil, err
+	}
+	data, err := config.ReadConfigDocumentLight(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil, nil
+	}
+	var document struct {
+		Options struct {
+			SkillsPaths []string `json:"skills_paths"`
+		} `json:"options"`
+	}
+	if err := json.Unmarshal(data, &document); err != nil {
+		return nil, fmt.Errorf("decode global settings document: %w", err)
+	}
+	return slices.Clone(document.Options.SkillsPaths), nil
 }

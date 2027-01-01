@@ -13,12 +13,17 @@ import (
 // Dispatch carries the WS config-family commands (design §3 S5). Every handler
 // runs behind the settings-lock check.
 func Dispatch(ctx context.Context, a *appPkg.App, c *hub.Client, msg wire.WSMessage) bool {
-	run := func(name string, handle func()) {
-		c.Dispatch(name, msg.ID, func() {
+	admitted := func(handle func()) func() {
+		return func() {
 			if admitSettingsWrite(a, c, msg) {
 				handle()
 			}
-		})
+		}
+	}
+	run := func(name string, handle func()) { c.Dispatch(name, msg.ID, admitted(handle)) }
+	// In order of arrival: an older scan must not answer after a newer one.
+	runSkills := func(name string, handle func()) {
+		c.DispatchOrdered(name, msg.ID, "config:skills", admitted(handle))
 	}
 	switch msg.Type {
 	case wire.CmdUnlockSettings:
@@ -91,13 +96,13 @@ func Dispatch(ctx context.Context, a *appPkg.App, c *hub.Client, msg wire.WSMess
 		run("handleRemoveContextPath", func() { handleRemoveContextPath(a, c, msg) })
 		return true
 	case wire.CmdGetSkills:
-		run("handleGetSkills", func() { handleGetSkills(a, c, msg) })
+		runSkills("handleGetSkills", func() { handleGetSkills(a, c, msg) })
 		return true
 	case wire.CmdAddSkillsPath:
-		run("handleAddSkillsPath", func() { handleAddSkillsPath(a, c, msg) })
+		runSkills("handleAddSkillsPath", func() { handleAddSkillsPath(a, c, msg) })
 		return true
 	case wire.CmdRemoveSkillsPath:
-		run("handleRemoveSkillsPath", func() { handleRemoveSkillsPath(a, c, msg) })
+		runSkills("handleRemoveSkillsPath", func() { handleRemoveSkillsPath(a, c, msg) })
 		return true
 	case wire.CmdAddCustomProvider:
 		run("handleAddCustomProvider", func() { handleAddCustomProvider(a, c, msg) })
