@@ -360,10 +360,14 @@ func detectCacheInvalidationsWithLookup(msgs []message.Message, ttlFor func(stri
 }
 
 func renderCacheJSON(sessionID string, report message.UsageReport, invalidations []cacheInvalidation) error {
+	var estimated int64
+	for _, group := range report.ByModel {
+		estimated += group.Estimated
+	}
 	out := cacheReportJSON{
 		SessionID:    sessionID,
 		ByModel:      make([]cacheRowJSON, 0, len(report.ByModel)),
-		Total:        toCacheRow(report.Total(), report.Messages(), 0),
+		Total:        toCacheRow(report.Total(), report.Messages(), estimated),
 		MissingUsage: report.MissingUsage,
 	}
 	for _, m := range report.ByModel {

@@ -1,6 +1,7 @@
 package sessionwake_test
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -55,4 +56,54 @@ func TestRetireStrandedCancelsOnlyWakesNobodyCanFire(t *testing.T) {
 	}
 	require.NoError(t, rows.Err())
 	require.ElementsMatch(t, []string{"gone-recent", "gone-leased", "here", "unknown"}, active)
+}
+
+// Mutation: replace t.retireStrandedOwner with t.cancelAll.
+func TestRetireStrandedPreservesOtherSchedulesOfOwner(t *testing.T) {
+	ctx := t.Context()
+	dataDir, here := t.TempDir(), t.TempDir()
+	conn, err := db.Connect(ctx, dataDir)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Release(dataDir) })
+	checkout := filepath.Join(here, "removed")
+	now := time.Now()
+	future := now.Add(24 * time.Hour)
+	require.NoError(t, seedSession(ctx, db.New(conn), "stranded-owner"))
+	_, err = conn.ExecContext(ctx, `UPDATE sessions SET workspace_root = ? WHERE id = ?`, checkout, "stranded-owner")
+	require.NoError(t, err)
+	for _, row := range []struct {
+		id          string
+		due         int64
+		leaseOwner  any
+		leaseExpiry any
+	}{
+		{"overdue", now.Add(-48 * time.Hour).Unix(), nil, nil},
+		{"future", future.Unix(), nil, nil},
+		{"recent", now.Add(-time.Hour).Unix(), nil, nil},
+		{"leased", now.Add(-48 * time.Hour).Unix(), "worker", now.Add(time.Hour).Unix()},
+	} {
+		_, err := conn.ExecContext(ctx, `INSERT INTO wake_schedules(id, owner_session_id, kind, message, next_run_at, state, lease_owner, lease_expires_at, created_at, updated_at)
+			VALUES(?, 'stranded-owner', 'once', 'tea', ?, 'active', ?, ?, ?, ?)`, "wake-"+row.id, row.due, row.leaseOwner, row.leaseExpiry, now.Unix(), now.Unix())
+		require.NoError(t, err)
+	}
+
+	store := sessionwake.NewWakeScheduleStoreWithWorkspace(conn, checkout, checkout, false)
+	owners, err := store.RetireStranded(ctx, now)
+	require.NoError(t, err)
+	require.Equal(t, []string{"stranded-owner"}, owners)
+	q := db.New(conn)
+	for id, want := range map[string]string{"overdue": "cancelled", "future": "active", "recent": "active", "leased": "active"} {
+		row, err := q.GetWakeSchedule(ctx, "wake-"+id)
+		require.NoError(t, err)
+		require.Equal(t, want, row.State, id)
+	}
+
+	require.NoError(t, os.Mkdir(checkout, 0o700))
+	claimed, err := store.ClaimDue(ctx, "worker", time.Unix(future.Unix(), 0), 10, sessionwake.WakeLeaseTTL)
+	require.NoError(t, err)
+	ids := make([]string, 0, len(claimed))
+	for _, row := range claimed {
+		ids = append(ids, row.ID)
+	}
+	require.Contains(t, ids, "wake-future")
 }

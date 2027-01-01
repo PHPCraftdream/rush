@@ -3,6 +3,7 @@ import type { TReadonly } from "@react-carburetor/core";
 import { RotateCcw, X } from "lucide-react";
 import { queueSignal, serverQueue } from "../../../../state/queue/live";
 import type { QueueView, WireAttachment } from "../../../../state/queue/client/queueClient";
+import { isPermanentRefusal } from "../../../../state/queue/client/wire";
 import { ServerQueueItem } from "./ServerQueueItem";
 
 /** Props of the server-owned queue section. */
@@ -12,19 +13,24 @@ interface IServerQueueSectionProps {
 
 /**
  * A rejected draft is recoverable: re-enqueue it (attachments ride along)
- * and dismiss the rejection once it is back in the queue.
+ * and dismiss the rejection once it is back in the queue. One the server can
+ * never accept goes back into the composer to be changed.
  *
  * @param sid - the session id
  * @param entry - the rejected draft
  */
 const recover = (
   sid: string,
-  entry: TReadonly<{ id: string; content: string; attachments: WireAttachment[] }> & { uncertain?: boolean },
+  entry: TReadonly<QueueView["rejected"][number]>,
 ): void => {
   if (
     entry.uncertain === true &&
     !window.confirm("Its last outcome was uncertain — recovering may duplicate it. Recover?")
   ) {
+    return;
+  }
+  if (isPermanentRefusal(entry.refusal)) {
+    serverQueue.restoreDraft(sid, entry.id);
     return;
   }
   if (serverQueue.enqueue(sid, entry.content, entry.attachments)) serverQueue.dismiss(sid, entry.id);

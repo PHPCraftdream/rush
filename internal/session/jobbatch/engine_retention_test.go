@@ -6,7 +6,117 @@ import (
 	"testing"
 
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch/logic"
+	"github.com/stretchr/testify/require"
 )
+
+// Breaking change: returning boolean(equal) after equalBoxes reports a budget error makes !contains admit this dependent.
+func TestEngineContainsBudgetFailureDoesNotStartDependent(t *testing.T) {
+	target := strings.Repeat("a", 2048)
+	listed := "[" + strings.TrimSuffix(strings.Repeat(`"x",`, 40), ",") + "," + fmt.Sprintf("%q", target) + "]"
+	inputs, err := logic.ParseInputs([]byte(fmt.Sprintf(`{"listed":%q,"target":%q}`, listed, target)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumerSpec := func(inputs string) Spec {
+		predicate := "!contains(fromJSON(inputs.listed), inputs.target)"
+		graph, err := logic.BindWith([]logic.Item{
+			{Name: "p"},
+			{Name: "c", Needs: []string{"p"}, If: &predicate},
+		}, 0, inputs, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		task := &TaskSpec{Kind: "controlled", logic: &logicDefinition{Name: "c", Needs: []string{"p"}, Program: graph.Programs[1]}}
+		return Spec{Task: task}
+	}
+	producer := logicTestTask("p")
+	for _, tc := range []struct {
+		name   string
+		inputs string
+		state  State
+	}{
+		{"comparison_budget_error", inputs, StateFailed},
+		{"short_match_is_skipped", `{"listed":"[\"x\"]","target":"x"}`, StateSkipped},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := coreTestEngine(t, 2)
+			consumer := consumerSpec(tc.inputs)
+			spec := coreTestBatch(ModeParallel, 0, producer, consumer)
+			spec.Batch.Inputs = tc.inputs
+			start := coreTestSubmit(t, e, "R", spec)
+			if len(start.Commands) != 1 || start.Commands[0].Node != "R.1" {
+				t.Fatalf("submit starts %+v, want only producer", start.Commands)
+			}
+			settled := coreTestFinish(t, e, "R.1", StateCompleted)
+			if len(settled.Commands) != 0 {
+				t.Fatalf("dependent dispatched on %s: %+v", tc.name, settled.Commands)
+			}
+			view, ok := e.View("R.2")
+			if !ok || view.State != tc.state || view.Attempts != 0 || view.Token != 0 {
+				t.Fatalf("dependent got %+v, want %s and no attempt", view, tc.state)
+			}
+			if tc.name == "comparison_budget_error" && view.Outcome.Code != codeConditionError {
+				t.Fatalf("decision failure code %q", view.Outcome.Code)
+			}
+		})
+	}
+}
+
+// Breaking change: decoding published outputs into map[string]string accepts null as "", allowing the dependant after import.
+func TestImportRejectsNullPublishedOutputButAcceptsEmptyString(t *testing.T) {
+	producer, err := LogicLeaf("check", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	producer.Task.Outputs = `{"kind":{"source":"resource_type","type":"string"}}`
+	consumer, err := LogicLeaf("plain", "needs.check.outputs.kind == ''", "check")
+	if err != nil {
+		t.Fatal(err)
+	}
+	imageWithOutput := func(output string) AdoptedRoot {
+		return AdoptedRoot{
+			RootID: "imports", Epoch: 1, DispatchID: "d", SeqFloor: 4, TokenFloor: 2,
+			ProjectionFloor: 4, ParkSeqFloor: 1, DispatchFloor: 1,
+			Nodes: []AdoptedNode{
+				{ID: "imports", Spec: Spec{Batch: &BatchSpec{Mode: ModeParallel, Notify: NotifyAll, Items: []Spec{producer, consumer}}}, State: StateRunning},
+				{ID: "imports.1", Parent: "imports", Ordinal: 1, Spec: producer, State: StateCompleted, Outcome: Outcome{State: StateCompleted}, Token: 1, Outputs: output},
+				{ID: "imports.2", Parent: "imports", Ordinal: 2, Spec: consumer, State: StatePending},
+			},
+		}
+	}
+	for _, tc := range []struct {
+		name       string
+		output     string
+		wantImport bool
+	}{
+		{"null_output_refused", `{"kind":null}`, false},
+		{"empty_string_imported", `{"kind":""}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, exec, seen, ctx := adoptTestNew(t)
+			err := r.importAdopted(ctx, imageWithOutput(tc.output))
+			if !tc.wantImport {
+				require.Error(t, err)
+				require.ErrorIs(t, err, ErrAdoptState)
+				require.Empty(t, *seen)
+				require.Empty(t, exec.starts)
+				runtimeTestClose(t, ctx, r)
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, r.EnableAdoptedDispatch(ctx, "imports"))
+			require.NoError(t, r.CapacityAvailable(ctx, ""))
+			attempt := runtimeTestReceive(t, ctx, exec.starts)
+			require.Equal(t, ID("imports.2"), attempt.launch.ID)
+			var batch *Batch
+			r.onLoop(t, ctx, func() { batch = r.batches["imports"] })
+			attempt.decision <- runtimeTestDecision{execution: &runtimeTestExecution{}}
+			attempt.report(Result{State: StateCompleted})
+			runtimeTestWait(t, ctx, batch)
+			runtimeTestClose(t, ctx, r)
+		})
+	}
+}
 
 // Walk-set guard: catches removal of the retirement filter at the slice
 // level - without it the live scheduling slice keeps every settled root.

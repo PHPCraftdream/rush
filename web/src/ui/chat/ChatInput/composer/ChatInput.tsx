@@ -6,6 +6,7 @@ import type { MyPromptItem } from "../../../../actions";
 import { ws } from "../../../../backend";
 import { sitterLoop } from "../../../../backend/sitter/sitterLoop";
 import type { SkillInfo } from "../../../../domain/types";
+import { isAttachmentCountWithinLimit } from "../../../../domain/attachmentLimit/isAttachmentCountWithinLimit.ts";
 import { isAttachmentPayloadWithinLimit } from "../../../../domain/attachmentLimit";
 import { busyCarburetor } from "../../../../state/status/busy";
 import { connectionCarburetor } from "../../../../state/link/connection";
@@ -27,9 +28,13 @@ import { filterSkills } from "../menus/filterSkills";
 import { fitTextarea } from "./fitTextarea";
 import { foldQueuedDraft } from "./foldQueuedDraft";
 import { readFileAsBase64 } from "../attachments/readFileAsBase64";
+import { AttachmentReading } from "../attachments/AttachmentReading";
 import type { PendingAttachment } from "../attachments/PendingAttachment";
 import { slashQueryOf } from "../menus/slashQueryOf";
 import { toWireAttachments } from "../attachments/toWireAttachments";
+import { PendingReads } from "./PendingReads.ts";
+import { mergeRejectedDraft } from "./mergeRejectedDraft.ts";
+import type { SessionDraft } from "./mergeRejectedDraft.ts";
 import { transitionSessionDrafts } from "./transitionSessionDrafts";
 import {
   attachmentsOf,
@@ -40,6 +45,7 @@ import {
   flipHistoryOpen,
   IChatInputState,
   isBareKey,
+  ATTACHMENT_COUNT_ERROR,
   PAYLOAD_BUDGET_ERROR,
   QUEUE_BUDGET_ERROR,
   selectSkills,
@@ -64,6 +70,7 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
     text: "",
     attachments: [],
     attachmentError: "",
+    attachmentReading: false,
     histIdx: -1,
     stash: "",
     historyOpen: false,
@@ -72,7 +79,9 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
     everConnected: false,
   };
 
-  private draftsBySession = new Map<string, string>();
+  private draftsBySession = new Map<string, SessionDraft>();
+
+  private readonly attachmentReads = new PendingReads();
 
   private sessionID = currentSessionID();
 
@@ -89,6 +98,7 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
     const slashQuery = slashQueryOf(this.state.text);
     const { skills, lastUsedSkill } = skillsCarburetor.getData();
     this.useEffect(this.resetRecall, [activeSessionID]);
+    this.useEffect(this.restoreRejectedDraft, [activeSessionID, queueSignal.getData().version]);
     this.useEffect(this.focusTextarea, [activeSessionID]);
     this.useEffect(this.latchEverConnected, [connectionCarburetor.getData().connected]);
     this.useEffect(this.syncSlashMenu, [slashQuery, filterSkills(skills, slashQuery).length, lastUsedSkill]);
@@ -99,10 +109,25 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
   protected resetRecall(): void {
     const activeSessionID = currentSessionID();
     if (activeSessionID === this.sessionID) return;
-    const transition = transitionSessionDrafts(this.state, this.draftsBySession, this.sessionID, activeSessionID);
-    this.draftsBySession = transition.drafts;
+    const { drafts, text, attachments } =
+      transitionSessionDrafts(this.state, this.draftsBySession, this.sessionID, activeSessionID);
+    this.draftsBySession = drafts;
     this.sessionID = activeSessionID;
-    this.setState({ text: transition.text, histIdx: -1, stash: "", historyOpen: false });
+    const attachmentReading = !!activeSessionID && this.attachmentReads.of(activeSessionID) > 0;
+    this.setState({ text, attachments, attachmentReading, histIdx: -1, stash: "", historyOpen: false });
+  }
+
+  /** Moves a restored queue refusal back into the editable session draft. */
+  @bind
+  protected restoreRejectedDraft(): void {
+    const sessionID = currentSessionID();
+    if (!sessionID || sessionID !== this.sessionID) return;
+    const rejected = serverQueue.takeRestoredDraft(sessionID);
+    if (!rejected) return;
+    // What is on the screen counts, also a recalled prompt: it becomes the live draft.
+    const draft = mergeRejectedDraft(this.state, rejected);
+    this.setState({ ...draft, attachmentError: "", histIdx: -1, stash: "" });
+    requestAnimationFrame(this.fitAndFocusRecalled);
   }
 
   /** Focuses the textarea once a session is active. */
@@ -157,8 +182,28 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
     if (this.textareaRef.current) this.textareaRef.current.style.height = "auto";
   }
 
-  /** Clears the draft, its attachments and the recall state after a successful send. */
+  /**
+   * Whether the draft may go out now: not while a file of it is still being
+   * read, and not with more attachments than the server queue takes.
+   *
+   * @param sessionID - the session to send to
+   * @param attachments - the attachments of the draft
+   */
+  protected canSubmit(sessionID: string, attachments: readonly PendingAttachment[]): boolean {
+    if (this.sessionID !== sessionID || this.attachmentReads.of(sessionID) > 0) return false;
+    if (!serverQueue.owns(sessionID) || isAttachmentCountWithinLimit(attachments.length)) return true;
+    this.refuseCount();
+    return false;
+  }
+
+  /** Says that the message has more attachments than the server takes. */
+  protected refuseCount(): void {
+    this.setState({ attachmentError: ATTACHMENT_COUNT_ERROR });
+  }
+
+  /** Clears the draft, attachments and recall state after a successful send. */
   protected resetDraft(): void {
+    if (this.sessionID) this.draftsBySession.delete(this.sessionID);
     this.setState({ attachments: [], text: "", histIdx: -1, stash: "", historyOpen: false });
     this.resetTextareaHeight();
   }
@@ -198,15 +243,14 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
       setTimeout(this.focusEnd, 0);
       return;
     }
-    const sessionID = currentSessionID();
-    if (!sessionID) return;
-    const content = skill.instructions || `/${skill.name}`;
     const { attachments } = this.state;
+    const sessionID = currentSessionID();
+    if (!sessionID || !this.canSubmit(sessionID, attachments)) return;
+    const content = skill.instructions || `/${skill.name}`;
     if (!isAttachmentPayloadWithinLimit(content, attachments)) {
       this.setState({ attachmentError: PAYLOAD_BUDGET_ERROR });
       return;
     }
-    this.setState({ attachmentError: "" });
     // A file picked before the skill was chosen rides on the same frame
     // (same wire shape as send(): the backend appends "[Attached file:
     // <path>]" to the prompt itself) — without this the badge would stay
@@ -216,25 +260,17 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
     // reconnect). A false return keeps the draft in the composer.
     if (serverQueue.owns(sessionID)) {
       if (!serverQueue.enqueue(sessionID, content, toWireAttachments(attachments))) return;
-      this.setState({ text: "", attachments: [] });
-      this.resetTextareaHeight();
+      this.resetDraft();
       return;
     }
     const payload = buildSendPayload(sessionID, content, toWireAttachments(attachments));
     // Park in the offline outbox when the socket is down; only clear the
     // input once the frame is on the wire or queued for delivery.
     if (!ws.sendQueued("send_message", payload)) return;
-    this.setState({ text: "", attachments: [] });
-    this.resetTextareaHeight();
+    this.resetDraft();
   }
 
-  /**
-   * Intercepts the `/sitter` family before any server roundtrip — it is a
-   * pure-client toggle (start/stop the auto-resume loop). Other slash
-   * commands flow through unchanged.
-   *
-   * @param msg - the trimmed draft
-   */
+  /** Intercepts the local sitter command. */
   protected trySitterCommand(msg: string): boolean {
     if (!msg || !sitterLoop.handleCommand(msg)) return false;
     this.setState({ text: "", histIdx: -1, stash: "", historyOpen: false });
@@ -248,20 +284,15 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
     const { text, attachments } = this.state;
     const msg = text.trim();
     const sessionID = currentSessionID();
-    if (!sessionID) return;
+    if (!sessionID || !this.canSubmit(sessionID, attachments)) return;
     if (!isAttachmentPayloadWithinLimit(msg, attachments)) {
       this.setState({ attachmentError: PAYLOAD_BUDGET_ERROR });
       return;
     }
     this.setState({ attachmentError: "" });
-    // Attachment-only sends are legal: the backend's send_message accepts
-    // Attachments independent of Content (handlers_agent.go appends
-    // "[Attached file: <path>]" to the prompt itself), so a pending
-    // attachment with an empty draft still means "send".
-    // Slash-command decision: command interception is deliberately
-    // text-only — commands are parsed from the typed text, and an
-    // attachment-only send has no text, hence no command to interpret.
-    // It goes out as a raw frame with empty content.
+    // Attachment-only sends are legal: the backend appends "[Attached file:
+    // <path>]" to the prompt itself (handlers_agent.go). They carry no text,
+    // hence no slash command to interpret.
     if (!msg && attachments.length === 0) return;
     if (this.trySitterCommand(msg)) return;
     // Server-owned session: the durable server queue owns the enqueue — even
@@ -304,7 +335,7 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
     const msg = text.trim();
     const sessionID = currentSessionID();
     // Attachment-only fast-sends are legal for the same reason as send().
-    if (!sessionID || busyCarburetor.isBusy(sessionID)) return;
+    if (!sessionID || !this.canSubmit(sessionID, attachments) || busyCarburetor.isBusy(sessionID)) return;
     if (!isAttachmentPayloadWithinLimit(msg, attachments)) {
       this.setState({ attachmentError: PAYLOAD_BUDGET_ERROR });
       return;
@@ -322,20 +353,15 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
   }
 
   /**
-   * Interrupts the in-flight turn AND submits the draft immediately.
-   *
-   * The server's interrupt_and_send handler queues the new message and cancels the
-   * running turn; agent.Run()'s cancel-handling branch drains the queue
-   * and re-enters Run() with this message — so the partial assistant
-   * output stays in history and the new instruction picks up right away.
-   * Anything in the local front-end queue (text AND attachments) is folded
-   * into the submitted frame, otherwise it would race the cancel and arrive
-   * in a separate send_message after the interrupt-turn finishes.
+   * Interrupts the in-flight turn AND submits the draft: the server queues the
+   * message, cancels the turn and re-enters Run() with it. The local queue
+   * (text AND attachments) is folded in, otherwise it would race the cancel.
    */
   @bind
   protected interrupt(): void {
+    const { attachments } = this.state;
     const sessionID = currentSessionID();
-    if (!sessionID) return;
+    if (!sessionID || !this.canSubmit(sessionID, attachments)) return;
     // Owned session: legacy tab-local rows are never imported into the
     // server queue — fold the draft alone.
     const queuedMessages = serverQueue.owns(sessionID)
@@ -357,7 +383,7 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
     if (serverQueue.owns(sessionID)) {
       // A fold needs a running turn to target; without one keep the draft.
       if (!serverQueue.view(sessionID).activeTarget) return;
-      if (!serverQueue.fold(sessionID, "interrupt", content, atts)) return;
+      if (!serverQueue.fold(sessionID, "interrupt", content, atts)) return this.refuseCount();
       this.resetDraft();
       return;
     }
@@ -379,19 +405,15 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
   }
 
   /**
-   * Injects the draft into the running turn WITHOUT cancelling it.
-   *
-   * Backend persists the user message to the DB immediately (UI updates via
-   * the same pubsub path as a regular send_message) and schedules it to be
-   * appended to prepared.Messages at the next PrepareStep — so the model
-   * sees it on its next provider request inside the SAME Run(). Anything in
-   * the front-end local queue (both text AND attachments) is folded in so
-   * we don't race.
+   * Injects the draft into the running turn WITHOUT cancelling it: the server
+   * persists it at once and the model sees it on its next request of the same
+   * Run(). The local queue is folded in so that it cannot race.
    */
   @bind
   protected inject(): void {
+    const { attachments } = this.state;
     const sessionID = currentSessionID();
-    if (!sessionID) return;
+    if (!sessionID || !this.canSubmit(sessionID, attachments)) return;
     // Owned session: legacy tab-local rows are never imported into the
     // server queue — fold the draft alone.
     const queuedMessages = serverQueue.owns(sessionID)
@@ -409,7 +431,7 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
     if (serverQueue.owns(sessionID)) {
       // A fold needs a running turn to target; without one keep the draft.
       if (!serverQueue.view(sessionID).activeTarget) return;
-      if (!serverQueue.fold(sessionID, "inject", content, atts)) return;
+      if (!serverQueue.fold(sessionID, "inject", content, atts)) return this.refuseCount();
       this.resetDraft();
       return;
     }
@@ -621,11 +643,7 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
     return false;
   }
 
-  /**
-   * Routes composer keys: history menu, slash menu, shell-style recall, then Enter to send.
-   *
-   * @param e - the keydown event
-   */
+  /** Routes composer keys through menus, recall and send. */
   @bind
   protected onKey(e: KeyboardEvent<HTMLTextAreaElement>): void {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
@@ -656,7 +674,7 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
   }
 
   /**
-   * Adds files as pending attachments after checking each against the frame budget.
+   * Adds files as pending attachments after checking their size and number.
    *
    * @param files - the picked, dropped or pasted files
    */
@@ -666,16 +684,27 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
       this.setState({ attachmentError: FILE_BUDGET_ERROR });
       return;
     }
-    this.setState({ attachmentError: "" });
+    const sessionID = currentSessionID();
+    if (!sessionID || sessionID !== this.sessionID) return;
+    const total = this.state.attachments.length + this.attachmentReads.of(sessionID) + files.length;
+    if (serverQueue.owns(sessionID) && !isAttachmentCountWithinLimit(total)) return this.refuseCount();
+    this.attachmentReads.begin(sessionID, files.length);
+    this.setState({ attachmentError: "", attachmentReading: true });
     const reads = await Promise.allSettled(files.map(readFileAsBase64));
+    this.attachmentReads.finish(sessionID, files.length);
     const successful = reads.flatMap(successfulAttachment);
-    if (successful.length !== files.length) {
-      const failedNames = reads.flatMap((result, index) => result.status === "rejected" ? [files[index].name] : []);
-      this.setState({ attachmentError: `Could not read ${failedNames.join(", ")}` });
+    // The files belong to the session they were picked in, open or not.
+    if (sessionID !== this.sessionID) {
+      const draft = this.draftsBySession.get(sessionID) ?? { text: "", attachments: [] };
+      this.draftsBySession.set(sessionID, { ...draft, attachments: [...draft.attachments, ...successful] });
+      return;
     }
-    if (successful.length > 0) {
-      this.setState((s) => ({ attachments: [...s.attachments, ...successful] }));
-    }
+    const failed = reads.flatMap((result, index) => (result.status === "rejected" ? [files[index].name] : []));
+    this.setState((s) => ({
+      attachments: [...s.attachments, ...successful],
+      attachmentError: failed.length > 0 ? `Could not read ${failed.join(", ")}` : "",
+      attachmentReading: this.attachmentReads.of(sessionID) > 0,
+    }));
   }
 
   /**
@@ -719,11 +748,7 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
     e.preventDefault();
   }
 
-  /**
-   * Adds dropped files as attachments.
-   *
-   * @param e - the drop event
-   */
+  /** Adds dropped files to the active draft. */
   @bind
   protected async onDrop(e: DragEvent): Promise<void> {
     e.preventDefault();
@@ -732,11 +757,7 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
     await this.appendAttachments(files);
   }
 
-  /**
-   * Adds pasted files as attachments; plain-text pastes fall through to the textarea.
-   *
-   * @param e - the paste event
-   */
+  /** Adds pasted files; plain-text paste stays native. */
   @bind
   protected async onPaste(e: ClipboardEvent): Promise<void> {
     const items = Array.from(e.clipboardData.items);
@@ -752,7 +773,7 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
     await this.appendAttachments(pastedFiles);
   }
 
-  /** Renders the composer, or the read-only banner for a session another process drives. */
+  /** Renders composer and session-scoped attachment read status. */
   public render() {
     const { text, attachments, attachmentError, histIdx, historyOpen, slashOpen, slashIdx, everConnected } = this.state;
     const { activeSessionID, sessions } = this.useCarburetor(sessionsCarburetor);
@@ -771,12 +792,13 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
     const agentBusy = activeSessionID ? busySessions.includes(activeSessionID) : false;
     const offline = everConnected && !connected;
     const serverOwned = !!activeSessionID && serverQueue.owns(activeSessionID);
+    const readingAttachments = this.state.attachmentReading || activeSessionID !== this.sessionID;
     // The view is read even when unowned: the blocked gate stays visible for
     // a session we can't drive; error/refusal banners below are owned-only.
     const serverView = activeSessionID ? serverQueue.view(activeSessionID) : undefined;
     // A send needs text OR a pending attachment — the backend accepts
     // attachment-only frames (content goes out empty).
-    const canSend = (!!text.trim() || attachments.length > 0) && !!activeSessionID;
+    const canSend = (!!text.trim() || attachments.length > 0) && !!activeSessionID && !readingAttachments;
     let placeholder = "Select or create a session";
     if (activeSessionID) {
       placeholder = agentBusy ? "Message… (will be queued)" : "Message… (/ for skills, Enter to send)";
@@ -810,6 +832,7 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
         {attachmentError && (
           <div role="alert" className="mb-2 text-xs text-red-400">{attachmentError}</div>
         )}
+        {readingAttachments && <AttachmentReading />}
         {attachments.length > 0 && <AttachmentBadges attachments={attachments} onRemove={this.removeAttachment} />}
 
         <div className="relative">

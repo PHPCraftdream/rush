@@ -144,6 +144,10 @@ type LocalQuestion struct {
 // A database error is an error, never an empty inbox. Truncated reports that
 // more matching questions exist beyond the cap.
 func ReadLocalRootQuestions(ctx context.Context, conn *sql.DB, scope LocalQuestionScope, rootID string, cap int) ([]LocalQuestion, bool, error) {
+	return readLocalRootQuestionsAt(ctx, conn, scope, rootID, cap, time.Now().Unix())
+}
+
+func readLocalRootQuestionsAt(ctx context.Context, conn *sql.DB, scope LocalQuestionScope, rootID string, cap int, now int64) ([]LocalQuestion, bool, error) {
 	if scope.IsZero() {
 		// No authenticated local operator identity: no questions, no disclosure.
 		return []LocalQuestion{}, false, nil
@@ -162,11 +166,14 @@ func ReadLocalRootQuestions(ctx context.Context, conn *sql.DB, scope LocalQuesti
 		if err != nil {
 			return nil, false, err
 		}
-		// Actionable only while the question still waits AND the scope is
-		// the current assignee; a reached prior hop (or a disarmed marker
-		// with a saved status) is read-only.
+		deadline := effectiveLocalDeadline(r.Question.ExpiresAt.Int64, r.Question.HardDeadline.Int64, r.Question.HardDeadline.Valid)
+		effectiveNow := max(now, r.Question.TimeFloor)
+		// Actionable only while the question waits, its deadline has not
+		// passed AND the scope is the current assignee; a reached prior hop
+		// (or a disarmed marker with a saved status) is read-only.
 		current := r.Question.Phase == resume.PhaseWaiting &&
-			r.Current.AssigneeKind == principal.Kind && r.Current.AssigneeID == principal.ID
+			r.Current.AssigneeKind == principal.Kind && r.Current.AssigneeID == principal.ID &&
+			(deadline == 0 || effectiveNow < deadline)
 		out = append(out, LocalQuestion{
 			RootID:        r.Question.RootID,
 			NodeID:        r.Question.NodeID,
@@ -176,7 +183,7 @@ func ReadLocalRootQuestions(ctx context.Context, conn *sql.DB, scope LocalQuesti
 			Kind:          localQuestionKind,
 			QuestionText:  r.Question.QuestionText,
 			Options:       options,
-			Deadline:      effectiveLocalDeadline(r.Question.ExpiresAt.Int64, r.Question.HardDeadline.Int64, r.Question.HardDeadline.Valid),
+			Deadline:      deadline,
 			Phase:         r.Question.Phase,
 			Actionable:    current,
 			ReadOnly:      !current,

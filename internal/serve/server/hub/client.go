@@ -113,6 +113,11 @@ type workItem struct {
 	fn   func()
 }
 
+type orderedWork struct {
+	items   []workItem
+	running bool
+}
+
 // Client represents a single WebSocket connection.
 type Client struct {
 	hub         *Hub
@@ -157,6 +162,12 @@ type Client struct {
 	// readPump itself meant a Cancel/Interrupt frame sent right behind a
 	// 13th work frame could never even be read off the socket.
 	workQueue chan workItem
+	// ordered holds the lanes of DispatchOrdered by session; orderedN counts
+	// their queued and running items. workSem caps lanes and workers together.
+	orderedMu sync.Mutex
+	ordered   map[string]*orderedWork
+	orderedN  int
+	workSem   chan struct{}
 
 	// controlSem is the analogous semaphore for control-plane dispatches
 	// (see dispatchControl) — a separate, much larger pool so a control-plane
@@ -201,6 +212,8 @@ func newClient(hub *Hub, conn *websocket.Conn) *Client {
 		conn:       conn,
 		send:       make(chan []byte, sendBufSize),
 		workQueue:  make(chan workItem, workQueueDepth),
+		ordered:    make(map[string]*orderedWork),
+		workSem:    make(chan struct{}, workerPoolSize),
 		controlSem: make(chan struct{}, maxConcurrentControlHandlersPerConn),
 	}
 	c.startWorkers()
@@ -226,7 +239,8 @@ func (c *Client) startWorkers() {
 			go func() {
 				defer c.workers.Done()
 				for item := range c.workQueue {
-					runRecovered(item.name, func() {}, item.fn)
+					c.workSem <- struct{}{} // one cap together with the ordered lanes
+					runRecovered(item.name, func() { <-c.workSem }, item.fn)
 				}
 			}()
 		}
@@ -342,6 +356,70 @@ func (c *Client) Dispatch(name, msgID string, fn func()) {
 		c.releaseWorkBytes(size)
 		slog.Warn("ws: work queue full, rejecting", "handler", name)
 		c.Reply(msgID, wire.EventError, nil, "server busy, please retry")
+	}
+}
+
+// DispatchOrdered runs session-keyed queue frames in arrival order without blocking the reader.
+func (c *Client) DispatchOrdered(name, msgID, key string, fn func()) {
+	size := c.takeIngressCharge()
+	c.chargeMu.Lock()
+	retained := c.workBytes
+	if retained+size > ingressWorkByteBudget {
+		c.chargeMu.Unlock()
+		c.Reply(msgID, wire.EventError, nil, "server busy, please retry")
+		return
+	}
+	c.workBytes += size
+	c.chargeMu.Unlock()
+
+	c.orderedMu.Lock()
+	if c.orderedN >= workerPoolSize+workQueueDepth {
+		c.orderedMu.Unlock()
+		c.releaseWorkBytes(size)
+		c.Reply(msgID, wire.EventError, nil, "server busy, please retry")
+		return
+	}
+	lane := c.ordered[key]
+	if lane == nil {
+		lane = &orderedWork{}
+		c.ordered[key] = lane
+	}
+	lane.items = append(lane.items, workItem{name: name, fn: func() {
+		defer c.releaseWorkBytes(size)
+		fn()
+	}})
+	c.orderedN++
+	if lane.running {
+		c.orderedMu.Unlock()
+		return
+	}
+	lane.running = true
+	c.workers.Add(1)
+	c.orderedMu.Unlock()
+	go c.runOrdered(key, lane)
+}
+
+func (c *Client) runOrdered(key string, lane *orderedWork) {
+	defer c.workers.Done()
+	for {
+		c.orderedMu.Lock()
+		if len(lane.items) == 0 {
+			delete(c.ordered, key)
+			lane.running = false
+			c.orderedMu.Unlock()
+			return
+		}
+		item := lane.items[0]
+		lane.items[0] = workItem{}
+		lane.items = lane.items[1:]
+		c.orderedMu.Unlock()
+		c.workSem <- struct{}{}
+		runRecovered(item.name, func() {
+			<-c.workSem
+			c.orderedMu.Lock()
+			c.orderedN--
+			c.orderedMu.Unlock()
+		}, item.fn)
 	}
 }
 

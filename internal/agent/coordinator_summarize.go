@@ -868,6 +868,7 @@ func (ts *turnStream) accountAbandonedStep() {
 	ts.mu.Unlock()
 	tokens := turnstep.AccountAbandonedStep(ts.genCtx, ts.a, ts.a.messages, ts.a.sessions, agentcall.Model(ts.smartModel), sent, step)
 	ts.runTotalTokens += tokens
+	agentcall.AddRunTokens(ts.ctx, ts.call.MaxTokens, tokens)
 	if ts.recovery != nil {
 		ts.recovery.Spent.Add(tokens)
 	}

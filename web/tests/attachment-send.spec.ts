@@ -94,6 +94,75 @@ test("file picker retains readable attachments when another file read fails", as
   await expect(page.locator('input[type="file"]')).toHaveValue("");
 });
 
+/** Opens two sessions, the first one selected. */
+async function openTwoSessions(page: Page) {
+  await page.goto("/");
+  await sendMockWSMessage(page, {
+    type: "sessions_list",
+    payload: [makeSession({ ID: "own-a", Title: "Owner A" }), makeSession({ ID: "own-b", Title: "Owner B" })],
+  });
+  await page.getByText("Owner A").first().click();
+  await expect(page.getByTestId("chat-input-textarea")).toBeEnabled({ timeout: 5000 });
+}
+
+// Mutation: in ChatInput.resetRecall leave `attachments` out of setState.
+test("attachments stay with the session they were picked in", async ({ page }) => {
+  await openTwoSessions(page);
+  await dropFile(page, "only-a.png", "a");
+  await page.getByText("Owner B").first().click();
+  await expect(page.getByText("only-a.png")).toBeHidden();
+  await page.getByTestId("chat-input-textarea").fill("for B");
+  await page.getByTestId("chat-input-send-button").click();
+  const msg = await waitForWSSend(page, "send_message");
+  expect(payloadOf(msg).sessionID).toBe("own-b");
+  expect(attachmentsOf(msg)).toEqual([]);
+  await page.getByText("Owner A").first().click();
+  await expect(page.getByText("only-a.png")).toBeVisible();
+});
+
+/** Browser-side: file reads wait until releaseFileReads runs. */
+function holdFileReads() {
+  const original = FileReader.prototype.readAsArrayBuffer;
+  const held: [FileReader, Blob][] = [];
+  FileReader.prototype.readAsArrayBuffer = function (blob: Blob) {
+    held.push([this, blob]);
+  };
+  Object.assign(window, { __heldReads: held, __realRead: original });
+}
+
+/** Browser-side: lets the held reads finish. */
+function releaseFileReads() {
+  const { __heldReads, __realRead } = window as unknown as {
+    __heldReads: [FileReader, Blob][];
+    __realRead: (this: FileReader, blob: Blob) => void;
+  };
+  for (const [reader, blob] of __heldReads.splice(0)) __realRead.call(reader, blob);
+}
+
+// Mutation: drop the PendingReads check from canSubmit, or add a finished read to the open session.
+test("a file still being read holds the send and lands in its own session", async ({ page }) => {
+  await openTwoSessions(page);
+  await page.evaluate(holdFileReads);
+  await page.evaluate(dropFileOnComposer, { name: "slow.png", contents: "slow" });
+  await expect(page.getByTestId("attachment-reading")).toBeVisible();
+  const textarea = page.getByTestId("chat-input-textarea");
+  await textarea.fill("typed meanwhile");
+  await textarea.press("Enter");
+  await expect(page.getByTestId("chat-input-send-button")).toBeDisabled();
+  expect(await page.evaluate(countSentSendMessage)).toBe(0);
+  await expect(textarea).toHaveValue("typed meanwhile");
+
+  await page.getByText("Owner B").first().click();
+  await expect(page.getByTestId("attachment-reading")).toBeHidden();
+  await page.evaluate(releaseFileReads);
+  await page.getByText("Owner A").first().click();
+  await expect(page.getByText("slow.png")).toBeVisible();
+  await expect(textarea).toHaveValue("typed meanwhile");
+  await page.getByTestId("chat-input-send-button").click();
+  const msg = await waitForWSSend(page, "send_message");
+  expect(attachmentsOf(msg).map(fileNameOf)).toEqual(["slow.png"]);
+});
+
 /** Browser-side: how many send_message frames were sent. */
 function countSentSendMessage() {
   const sent = (window as unknown as Record<string, unknown>)["__wsSent"] as { type: string }[];

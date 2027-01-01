@@ -80,6 +80,9 @@ func seedChild(t *testing.T, ctx context.Context, conn *sql.DB, nodeID string) {
 // through the real Publish primitive, initially assigned to session "owner".
 func publishQuestion(t *testing.T, ctx context.Context, conn *sql.DB, nodeID, callID, text string, options []string, expiresAt int64) resume.QuestionRef {
 	t.Helper()
+	if expiresAt == 0 {
+		expiresAt = time.Now().Unix() + resume.RouteTTLSeconds
+	}
 	parts := `[{"type":"tool_call","data":{"id":"` + callID +
 		`","name":"question","input":"{}","provider_executed":false,"finished":true}}]`
 	_, err := db.New(conn).CreateMessage(ctx, db.CreateMessageParams{
@@ -154,6 +157,29 @@ func TestLocalQuestionFieldWhitelist(t *testing.T) {
 	require.False(t, op.IsZero())
 	require.Equal(t, "operator-1", op.Principal().ID)
 	require.Equal(t, "human", op.Principal().Kind)
+}
+
+// Fails if show still marks a waiting question actionable at deadline equality.
+func TestLocalInboxExpiredWaitingQuestionIsReadOnlyBeforeMaintenance(t *testing.T) {
+	conn, ctx, root := localFixture(t)
+	const expiresAt int64 = 150
+	ref := publishQuestion(t, ctx, conn, "root1", "call-expired", "Still available?", nil, expiresAt)
+	phase, floor := "", int64(0)
+	require.NoError(t, conn.QueryRowContext(ctx, `SELECT phase, time_floor FROM batch_questions WHERE root_id=? AND node_id=?`, root, ref.NodeID).Scan(&phase, &floor))
+	qs, truncated, err := readLocalRootQuestionsAt(ctx, conn, localScope(t, "session", "owner"), root, 16, expiresAt)
+	require.NoError(t, err)
+	require.False(t, truncated)
+	require.Len(t, qs, 1)
+	require.Equal(t, expiresAt, qs[0].Deadline)
+	require.False(t, qs[0].Actionable)
+	require.True(t, qs[0].ReadOnly)
+	var phaseAfter string
+	var floorAfter int64
+	require.NoError(t, conn.QueryRowContext(ctx, `SELECT phase, time_floor FROM batch_questions WHERE root_id=? AND node_id=?`, root, ref.NodeID).Scan(&phaseAfter, &floorAfter))
+	require.Equal(t, phase, phaseAfter, "show projection does not persist expiry")
+	require.Equal(t, floor, floorAfter, "show projection does not advance the time floor")
+	_, err = resume.Accept(ctx, conn, resume.AnswerInput{Ref: ref, Text: "yes", ActorSessionID: "owner", ActorKind: "session", RouteRevision: 1, AcceptedRevision: 1, AcceptedAt: expiresAt})
+	require.ErrorIs(t, err, resume.ErrExpired)
 }
 
 // TestLocalInboxExactScopeAndHops: current assignee sees actionable, prior
@@ -848,7 +874,7 @@ func TestPausedQuestionsReportsAFailedRead(t *testing.T) {
 	conn, ctx, root := localFixture(t)
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
-	_, answered, err := pausedQuestions(cancelled, conn, root)
+	_, answered, err := pausedQuestions(cancelled, conn, root, nil)
 	require.ErrorIs(t, err, context.Canceled)
 	require.False(t, answered)
 }

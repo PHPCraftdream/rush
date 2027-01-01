@@ -329,6 +329,49 @@ func TestRunCmdRunELateStopRefusesBeforeProviderRequest(t *testing.T) {
 	require.Zero(t, sent, "a stop set after the early check must prevent every provider request")
 }
 
+func TestRunCmdEarlyStopOutWithoutJSONIsQuietAndSynthesized(t *testing.T) {
+	// Breaking edit: pass cmd.OutOrStdout instead of io.Discard to WriteEarlyStop.
+	fx := newSlotFixture(t, nil)
+	require.NoError(t, stopctl.Write(fx.dataDir, stopctl.Stop{
+		End: time.Now().Add(time.Hour).UTC().Truncate(time.Second), Reason: "early maintenance",
+		CreatedAt: time.Now().UTC().Truncate(time.Second), Scope: "local",
+	}))
+	out := filepath.Join(t.TempDir(), "result.json")
+	previous := []byte(`{"exit_reason":"old result"}`)
+	require.NoError(t, os.WriteFile(out, previous, 0o600))
+
+	stdout, runErr := fx.runSlotOnce(t, []string{"--json", "false", "--quiet", "--out", out}, nil, "must not run")
+	var refusal StopError
+	require.ErrorAs(t, runErr, &refusal)
+	require.Equal(t, 75, refusal.ExitCode())
+	require.False(t, refusal.JSON)
+	require.Empty(t, stdout)
+
+	saved, err := os.ReadFile(out)
+	require.NoError(t, err)
+	var envelope struct {
+		ExitReason  string `json:"exit_reason"`
+		ExitCode    int    `json:"exit_code"`
+		Synthesized bool   `json:"synthesized"`
+	}
+	require.NoError(t, json.Unmarshal(saved, &envelope))
+	require.Equal(t, "stopped", envelope.ExitReason)
+	require.Equal(t, 75, envelope.ExitCode)
+	require.True(t, envelope.Synthesized)
+
+	entries, err := os.ReadDir(filepath.Dir(out))
+	require.NoError(t, err)
+	require.Len(t, entries, 2)
+	archived, err := os.ReadFile(filepath.Join(filepath.Dir(out), entries[0].Name()))
+	require.NoError(t, err)
+	if entries[0].Name() == filepath.Base(out) {
+		archived, err = os.ReadFile(filepath.Join(filepath.Dir(out), entries[1].Name()))
+		require.NoError(t, err)
+	}
+	require.Equal(t, previous, archived)
+	require.Zero(t, fx.requests(), "early stop must not reach a provider")
+}
+
 // Breaking edit: call refuseNewWork instead of refuseEarlyNewWork in CheckNewWork.
 func TestRunCmdEarlyStopWritesOutBeforeSetup(t *testing.T) {
 	for _, tc := range []struct {

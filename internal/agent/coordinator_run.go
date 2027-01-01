@@ -439,24 +439,36 @@ func (c *coordinator) runInternal(ctx context.Context, sessionID string, prompt 
 	beforeLoaded := c.skillTracker.LoadedNames()
 	var result *fantasy.AgentResult
 	var originalErr error
+	attemptOnce := func() (err error) {
+		armAttempt()
+		result, err = run()
+		return err
+	}
+	// One credential refresh per call, on whichever attempt the 401 appears. A
+	// Drain's 401 is refreshed by its own accounting, retries included.
+	refreshSpent := agentCall.IsDrain
+	attemptRefreshing := func() error {
+		if refreshSpent {
+			return attemptOnce()
+		}
+		return c.runWithUnauthorizedRetry(ctx, providerCfg, func() error {
+			err := attemptOnce()
+			refreshSpent = refreshSpent || modelkit.IsUnauthorized(err)
+			return err
+		}, rebuildCall)
+	}
 	if agentCall.IsDrain {
 		// A Drain is ONE provider attempt (attempts design 1.6): no 401
 		// rebuild-and-retry leg here and no transient retry below -- the
 		// attempt is accounted by the turn loop and retried by the launch
 		// gate's pace. A 401 refreshes the credentials in that accounting
 		// (refreshAfterUnauthorized), before it decides, not here after it.
-		armAttempt()
-		result, originalErr = run()
+		originalErr = attemptOnce()
 		if errors.Is(originalErr, ErrAgentShuttingDown) {
 			originalErr = c.drainRefused(ctx, sessionID, originalErr)
 		}
 	} else {
-		originalErr = c.runWithUnauthorizedRetry(ctx, providerCfg, func() error {
-			var err error
-			armAttempt()
-			result, err = run()
-			return err
-		}, rebuildCall)
+		originalErr = attemptRefreshing()
 	}
 	// Only what THIS attempt's own turn reported before run() returned
 	// counts. A queued admission leaves it empty UNLESS the queued copy's
@@ -478,17 +490,6 @@ func (c *coordinator) runInternal(ctx context.Context, sessionID string, prompt 
 		defer func() { executionIdentityRecord(attemptAssistantMsgID) }()
 	}
 	skills.LogTurnUsage(sessionID, prompt, c.activeSkills, c.skillTracker, beforeLoaded)
-
-	// Notify only if still unauthorized after retry — a successful
-	// retry means the user doesn't need to re-authenticate. A Drain's 401
-	// was refreshed, or found terminal, by its own accounting, which also
-	// publishes this notification when it stays terminal.
-	if originalErr != nil && !agentCall.IsDrain && modelkit.IsUnauthorized(originalErr) && c.notify != nil && model.ModelCfg.Provider == hyper.Name {
-		c.notify.Publish(pubsub.CreatedEvent, notify.Notification{
-			Type:       notify.TypeReAuthenticate,
-			ProviderID: model.ModelCfg.Provider,
-		})
-	}
 
 	// Auto-retry on transient provider failures. The agent may have written
 	// a FinishReasonError message (stream stall, empty stream) or returned a
@@ -659,13 +660,22 @@ func (c *coordinator) runInternal(ctx context.Context, sessionID string, prompt 
 		}
 		// Fresh capture target for the next attempt (R3-1); sealed by resolve().
 		trackCall.DrainTurnCommitted = trackCall.IsDrain
-		armAttempt()
-		result, originalErr = run()
+		originalErr = attemptRefreshing()
 		attemptAssistantMsgID = curAttempt.resolve()
 	}
 
 	if isRateLimitError(originalErr) {
 		originalErr = rateLimitExhausted(originalErr, providerCfg.ID, rateLimitWaits, lastRetryAfter)
+	}
+	// Notify only if still unauthorized after the last attempt — a successful
+	// retry means the user doesn't need to re-authenticate. A Drain's 401
+	// was refreshed, or found terminal, by its own accounting, which also
+	// publishes this notification when it stays terminal.
+	if originalErr != nil && !agentCall.IsDrain && modelkit.IsUnauthorized(originalErr) && c.notify != nil && model.ModelCfg.Provider == hyper.Name {
+		c.notify.Publish(pubsub.CreatedEvent, notify.Notification{
+			Type:       notify.TypeReAuthenticate,
+			ProviderID: model.ModelCfg.Provider,
+		})
 	}
 	return result, originalErr
 }

@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
@@ -143,7 +144,9 @@ type cliLoop struct {
 	reportRetryRemaining int
 	reportRecoveryTried  bool
 	recoveredReport      bool
-	stderr               io.Writer
+	// Run-scoped per-step counter; session snapshots may repeat.
+	runTokenMeter *atomic.Int64
+	stderr        io.Writer
 }
 
 // cliLoopStderr, when non-nil, replaces os.Stderr (read at each write, like
@@ -160,6 +163,7 @@ func (l *cliLoop) errOut() io.Writer {
 	return os.Stderr
 }
 
+// runNonInteractiveWithAsyncResults runs the CLI loop.
 func runNonInteractiveWithAsyncResults(env RunEnv, ctx context.Context, output io.Writer, prompt string, overrides RunOverrides, hideSpinner bool, mode RunMode, continueSessionID string, useLast bool) (final *RunResult, runErr error) {
 	if output == nil {
 		output = io.Discard
@@ -240,6 +244,11 @@ func runNonInteractiveWithAsyncResults(env RunEnv, ctx context.Context, output i
 				final.Usage.DeltaCostUSD, final.Usage.DeltaTokens, time.Since(started))
 		}
 	}()
+	var runTokenMeter *atomic.Int64
+	if overrides.MaxTokens > 0 {
+		runTokenMeter = &atomic.Int64{}
+		ctx = agent.WithRunTokenMeter(ctx, runTokenMeter)
+	}
 	writeScope, scopeErr := apprun.ResolveWriteScope(env.Config.Config().Permissions, overrides, env.Config.WorkingDir())
 	if scopeErr != nil {
 		return nil, scopeErr
@@ -251,6 +260,7 @@ func runNonInteractiveWithAsyncResults(env RunEnv, ctx context.Context, output i
 		hideSpinner: hideSpinner, overrides: overrides, turnOverrides: turnOverrides,
 		prompt: prompt, continueSessionID: continueSessionID, useLast: useLast,
 		started: started, sessionID: continueSessionID, lastBuffered: &bytes.Buffer{},
+		runTokenMeter:        runTokenMeter,
 		reportRetryRemaining: max(overrides.ReportRetries, 0),
 		verifyEligible:       strings.TrimSpace(prompt) != "",
 		reviewBasis:          captureReviewBasis(env, ctx, overrides.ModelRole, prompt, started),
@@ -302,10 +312,13 @@ func (l *cliLoop) runTurn(first bool) (*RunResult, *bytes.Buffer, error) {
 	// The loop-private controls travel through the exported control API
 	// (design §3.3).
 	req := RunRequest{
-		Prompt: l.prompt, Overrides: l.turnOverrides, Mode: l.mode,
+		Prompt: l.prompt, Overrides: l.turnOverridesForNextTurn(), Mode: l.mode,
 		ContinueSessionID: l.continueSessionID, UseLast: l.useLast,
 		Origin: l.overrides.Origin, Stdout: turnOutput, Stderr: l.errOut(),
 		HideSpinner: l.hideSpinner,
+	}
+	if l.firstSubmitted {
+		req.Overrides.AutomaticRetry = true
 	}
 	req.SetLoopControls(RunLoopControls{
 		CaptureResult:     true,
@@ -345,33 +358,6 @@ func (l *cliLoop) turnSink() (buffered *bytes.Buffer, out io.Writer) {
 	return buffered, l.output
 }
 
-// runReportRecoveryTurn submits a fresh user turn, not a replay or Drain.
-func (l *cliLoop) runReportRecoveryTurn() (*RunResult, *bytes.Buffer, error) {
-	l.reportRetryRemaining--
-	l.reportRecoveryTried = true
-	buffered, turnOutput := l.turnSink()
-	// The loop-private controls travel through the exported control API
-	// (design §3.3).
-	req := RunRequest{
-		Prompt:    "The previous provider stream failed after tool calls, and its final answer is empty. Do not repeat or reissue any prior tool calls. Use the completed work and its results already present in this session to compose a concise report of what was done, outcomes, and any remaining issues. This is a new user turn.",
-		Overrides: l.turnOverrides, Mode: l.mode, ContinueSessionID: l.sessionID,
-		Origin: l.overrides.Origin, Stdout: turnOutput, Stderr: l.errOut(),
-		HideSpinner: l.hideSpinner,
-	}
-	req.SetLoopControls(RunLoopControls{
-		CaptureResult:     true,
-		LoopTurn:          true,
-		ReportTurn:        true,
-		DeferReviewer:     true,
-		OnSessionResolved: l.claim,
-	})
-	result, err := l.host.executeRun(l.ctx, req)
-	if cliLoopTurnDoneSeam != nil {
-		cliLoopTurnDoneSeam()
-	}
-	return result, buffered, err
-}
-
 // closePhase handles a closed scope: the reviewer pass first, when due. A
 // clean review turn returns evCloseAgain: the turn keeps bash (every CLI bash
 // is an async job), so the loop decides again -- running work waited on, Owed
@@ -394,6 +380,10 @@ func (l *cliLoop) closePhase() cliStepResult {
 	if !l.reviewerDue() {
 		final, err := l.exit(l.runErr, "")
 		return cliStepResult{ev: evCloseEnded, final: final, err: err}
+	}
+	if err := l.turnBudgetError(); err != nil {
+		final, exitErr := l.exitPrecheck(err)
+		return cliStepResult{ev: evCloseEnded, final: final, err: exitErr}
 	}
 	l.reviewerDone = true
 	if precheckErr := l.stopError(); precheckErr != nil {
@@ -558,6 +548,10 @@ func (l *cliLoop) run() (*RunResult, error) {
 
 // firstTurnPhase runs the user's own turn and classifies how it ended.
 func (l *cliLoop) firstTurnPhase() cliStepResult {
+	if err := l.turnBudgetError(); err != nil {
+		final, exitErr := l.exitPrecheck(err)
+		return cliStepResult{ev: evFirstDead, final: final, err: exitErr}
+	}
 	result, buffered, err := l.runTurn(true)
 	// The session never resolved, its driver claim was refused (another live
 	// loop drives it), or a setup step failed before the user's turn was
@@ -662,6 +656,10 @@ func (l *cliLoop) cancelAwaitTimersAtClose() {
 // drainPhase runs one Drain iteration: the pre-launch checks, the turn, the
 // classification of its outcome (afterDrain).
 func (l *cliLoop) drainPhase() cliStepResult {
+	if err := l.turnBudgetError(); err != nil {
+		final, exitErr := l.exitPrecheck(err)
+		return cliStepResult{ev: evScopeStop, final: final, err: exitErr}
+	}
 	if err := l.stopError(); err != nil {
 		final, exitErr := l.exitPrecheck(err)
 		return cliStepResult{ev: evScopeStop, final: final, err: exitErr}
@@ -821,6 +819,9 @@ func (l *cliLoop) nextStep() (step cliStep, why string, err error) {
 				continue
 			}
 			if messageID != "" {
+				if err := l.turnBudgetError(); err != nil {
+					return stepCanceled, "", err
+				}
 				if err := l.runWaitingInterrupt(messageID); err != nil {
 					return stepExit, "", err
 				}

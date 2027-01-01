@@ -12,6 +12,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -378,6 +379,43 @@ func TestQueueWireHandshakeOverLiveGate(t *testing.T) {
 	require.Equal(t, "accepted", r4.Outcome)
 	require.Equal(t, itemID, r4.ItemID)
 	expectSilence(t, conn, "q4", wire.EventQueueReceipt, 600*time.Millisecond)
+}
+
+// Breaking change: dispatching queue frames on separate workers can persist Y before X.
+func TestQueueWireFramesPersistInConnectionOrder(t *testing.T) {
+	f := newQueueWireFixture(t)
+	tok := f.token(t, "full", []string{"read", "run", "admin"}, "auto", config.APITokenBinding{})
+	conn := dialQueueWire(t, f, tok)
+	sendFrame(t, conn, "order-probe", wire.CmdQueueSnapshot, map[string]any{"sessionID": f.sessionID, "queueProtocol": 1})
+	var probe queueStatePayload
+	payloadOf(t, waitFor(t, conn, "order-probe", wire.EventQueueState), &probe)
+	require.Equal(t, f.sessionID, probe.SessionID)
+	require.Equal(t, 1, probe.QueueProtocol)
+
+	// A frame with a file takes longer than the plain one behind it.
+	const frames = 20
+	for i := range frames {
+		id := fmt.Sprintf("order-%02d", i)
+		body := map[string]any{"sessionID": f.sessionID, "clientOpId": id, "content": id}
+		if i%2 == 0 {
+			body["attachments"] = []map[string]any{{"fileName": "x.txt", "mimeType": "text/plain", "base64": "aGVsbG8="}}
+		}
+		sendFrame(t, conn, id, wire.CmdQueueEnqueue, body)
+	}
+	for i := range frames {
+		id := fmt.Sprintf("order-%02d", i)
+		var receipt queueReceiptPayload
+		payloadOf(t, waitFor(t, conn, id, wire.EventQueueReceipt), &receipt)
+		require.Equal(t, "accepted", receipt.Outcome, id)
+	}
+
+	sendFrame(t, conn, "order-state", wire.CmdQueueSnapshot, map[string]any{"sessionID": f.sessionID})
+	var state queueStatePayload
+	payloadOf(t, waitFor(t, conn, "order-state", wire.EventQueueState), &state)
+	require.Len(t, state.Items, frames)
+	for i, item := range state.Items {
+		require.Equal(t, fmt.Sprintf("order-%02d", i), item.Content)
+	}
 }
 
 // TestQueueWireStatusMissingReceipts: reportMissing answers EVERY requested

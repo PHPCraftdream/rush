@@ -196,6 +196,9 @@ stuff, and so on.
 > [!NOTE]
 > Event names are case insensitive and snake-caseable, so `PreToolUse`,
 > `pretooluse`, `PRETOOLUSE`, `pre_tool_use`, and `PRE_TOOL_USE` all work.
+> Hooks under several spellings in one config run in the alphabetical order of
+> the spellings (capitals first), not in the order of the file; use one
+> spelling when the order matters.
 
 **Scope**: `PreToolUse` only fires on top-level agent calls. In a CLI provider's
 MCP HTTP bridge, it applies to `Bash`, `Read` (hook name `view`), `Write`, `Glob`, `Grep`,

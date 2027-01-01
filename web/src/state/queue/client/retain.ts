@@ -7,11 +7,13 @@ import type { RejectedDraft } from "./wire.ts";
  * @param state - the session's operations
  * @param op - the op whose draft is returned
  * @param uncertain - the server may or may not have it
+ * @param refusal - why the server refused it, if it did
  */
-export const retain = (state: OpState, op: Op, uncertain?: boolean): void => {
+export const retain = (state: OpState, op: Op, uncertain?: boolean, refusal?: RejectedDraft["refusal"]): void => {
   const draft = op.draft;
   if (!draft || (!draft.content && draft.attachments.length === 0)) return;
   const entry: RejectedDraft = { id: op.opID, content: draft.content, attachments: draft.attachments };
   if (uncertain) entry.uncertain = true;
+  if (refusal) entry.refusal = refusal;
   state.rejected = [...state.rejected, entry];
 };

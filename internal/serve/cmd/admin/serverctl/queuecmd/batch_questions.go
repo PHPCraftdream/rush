@@ -97,7 +97,8 @@ func NewBatchAnswerCmd() *cobra.Command {
 from standard input and nothing runs until rush batch resume <root-id>. Copy
 --token, --sequence and --route-revision from the paused command's output or
 from rush batch show. Only the local operator the question was routed to may
-answer.
+answer. An expired or stopped question cannot accept a first answer (exit 7,
+conflict); an unavailable store remains exit 8.
 
 Exit codes: 2 malformed input, 3 denied, 4 unknown question, 7 stale or
 conflicting, 8 unavailable.`,
@@ -225,7 +226,12 @@ func classifyBatchAnswerError(err error) error {
 	case errors.Is(err, resume.ErrRouteStale),
 		errors.Is(err, resume.ErrConflict),
 		errors.Is(err, resume.ErrNotWaiting),
-		errors.Is(err, sessionbatch.ErrBatchChildAnswerStaleQuestion):
+		errors.Is(err, resume.ErrExpired),
+		errors.Is(err, resume.ErrRouteExpired),
+		errors.Is(err, resume.ErrStopRequested),
+		errors.Is(err, sessionbatch.ErrBatchChildAnswerStaleQuestion),
+		errors.Is(err, sessionbatch.ErrBatchControlStale),
+		errors.Is(err, sessionbatch.ErrBatchControlTerminal):
 		return batchAnswerFail(7, "conflict", err)
 	default:
 		return batchAnswerFail(8, "unavailable", err)

@@ -126,6 +126,10 @@ func sessionsGrepCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Com
 	for _, sess := range sessions {
 		msgs, err := a.Messages.List(ctx, sess.ID)
 		if err != nil {
+			if sessionFilter != "" {
+				return fmt.Errorf("session %s is unreadable: failed to read messages: %w", sess.ID, err)
+			}
+			fmt.Fprintf(cmd.ErrOrStderr(), "warning: session %s is unreadable; grep results are incomplete: %v\n", sess.ID, err)
 			continue
 		}
 

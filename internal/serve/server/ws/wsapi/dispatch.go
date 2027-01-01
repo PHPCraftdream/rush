@@ -2,11 +2,20 @@ package wsapi
 
 import (
 	"context"
+	"encoding/json"
 
 	appPkg "github.com/PHPCraftdream/rush/internal/app"
 	hub "github.com/PHPCraftdream/rush/internal/serve/server/hub"
 	wire "github.com/PHPCraftdream/rush/internal/serve/server/wire"
 )
+
+func queueSessionID(raw json.RawMessage) string {
+	var payload struct {
+		SessionID string `json:"sessionID"`
+	}
+	_ = json.Unmarshal(raw, &payload)
+	return payload.SessionID
+}
 
 func Dispatch(ctx context.Context, a *appPkg.App, c *hub.Client, msg wire.WSMessage) bool {
 	switch msg.Type {
@@ -86,25 +95,25 @@ func Dispatch(ctx context.Context, a *appPkg.App, c *hub.Client, msg wire.WSMess
 		c.Dispatch("handleUpdateTodos", msg.ID, func() { handleUpdateTodos(ctx, a, c, msg) })
 		return true
 	case wire.CmdQueueSnapshot:
-		c.Dispatch("handleQueueSnapshot", msg.ID, func() { handleQueueSnapshot(ctx, a, c, msg) })
+		c.DispatchOrdered("handleQueueSnapshot", msg.ID, queueSessionID(msg.Payload), func() { handleQueueSnapshot(ctx, a, c, msg) })
 		return true
 	case wire.CmdQueueStatus:
-		c.Dispatch("handleQueueStatus", msg.ID, func() { handleQueueStatus(ctx, a, c, msg) })
+		c.DispatchOrdered("handleQueueStatus", msg.ID, queueSessionID(msg.Payload), func() { handleQueueStatus(ctx, a, c, msg) })
 		return true
 	case wire.CmdQueueEnqueue:
-		c.Dispatch("handleQueueEnqueue", msg.ID, func() { handleQueueEnqueue(ctx, a, c, msg) })
+		c.DispatchOrdered("handleQueueEnqueue", msg.ID, queueSessionID(msg.Payload), func() { handleQueueEnqueue(ctx, a, c, msg) })
 		return true
 	case wire.CmdQueueEdit:
-		c.Dispatch("handleQueueEdit", msg.ID, func() { handleQueueEdit(ctx, a, c, msg) })
+		c.DispatchOrdered("handleQueueEdit", msg.ID, queueSessionID(msg.Payload), func() { handleQueueEdit(ctx, a, c, msg) })
 		return true
 	case wire.CmdQueueRemove:
-		c.Dispatch("handleQueueRemove", msg.ID, func() { handleQueueRemove(ctx, a, c, msg) })
+		c.DispatchOrdered("handleQueueRemove", msg.ID, queueSessionID(msg.Payload), func() { handleQueueRemove(ctx, a, c, msg) })
 		return true
 	case wire.CmdQueueSend:
-		c.Dispatch("handleQueueSend", msg.ID, func() { handleQueueSend(ctx, a, c, msg) })
+		c.DispatchOrdered("handleQueueSend", msg.ID, queueSessionID(msg.Payload), func() { handleQueueSend(ctx, a, c, msg) })
 		return true
 	case wire.CmdQueueRetry:
-		c.Dispatch("handleQueueRetry", msg.ID, func() { handleQueueRetry(ctx, a, c, msg) })
+		c.DispatchOrdered("handleQueueRetry", msg.ID, queueSessionID(msg.Payload), func() { handleQueueRetry(ctx, a, c, msg) })
 		return true
 	default:
 		return false

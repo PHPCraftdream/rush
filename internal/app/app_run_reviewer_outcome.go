@@ -8,6 +8,7 @@ package app
 // of the work (docs/plans/2026-10-02-reviewer-pass-verification.md §5, §9).
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -801,4 +802,65 @@ func classifyRunTimeout(ctx context.Context, final *RunResult, err error, sessio
 func runTimeoutCommitted(err error) bool {
 	var timeoutErr *RunTimeoutError
 	return errors.As(err, &timeoutErr) && timeoutErr.CommittedResult
+}
+
+// turnOverridesForNextTurn gives a turn only what is left of --max-tokens.
+func (l *cliLoop) turnOverridesForNextTurn() RunOverrides {
+	overrides := l.turnOverrides
+	if l.runTokenMeter != nil {
+		overrides.MaxTokens = max(overrides.MaxTokens-l.runTokenMeter.Load(), 1)
+	}
+	return overrides
+}
+
+// turnBudgetError refuses the next paid turn once --max-tokens is used up; at
+// the cap exactly the finished turn still counts as a success.
+func (l *cliLoop) turnBudgetError() error {
+	if l.runTokenMeter == nil {
+		return nil
+	}
+	used := l.runTokenMeter.Load()
+	if used < l.overrides.MaxTokens {
+		return nil
+	}
+	return &runIncompleteError{Reason: "error", Detail: fmt.Sprintf("session %s aborted before the next turn: %d of %d tokens used", l.sessionID, used, l.overrides.MaxTokens)}
+}
+
+// recordedTokens sums the usage of all messages of the session. An interrupt
+// runs on the queue pump, where the meter does not see it, and the session row
+// holds only the last step.
+func (l *cliLoop) recordedTokens() (int64, bool) {
+	report, err := l.env.Messages().UsageBySession(l.ctx, l.sessionID)
+	if err != nil {
+		return 0, false
+	}
+	u := report.Total()
+	return max(u.PromptTokens()+u.OutputTokens, u.TotalTokens), true
+}
+
+// runReportRecoveryTurn submits a fresh user turn, not a replay or Drain.
+func (l *cliLoop) runReportRecoveryTurn() (*RunResult, *bytes.Buffer, error) {
+	l.reportRetryRemaining--
+	l.reportRecoveryTried = true
+	buffered, turnOutput := l.turnSink()
+	// The loop-private controls travel through the exported control API
+	// (design §3.3).
+	req := RunRequest{
+		Prompt:    "The previous provider stream failed after tool calls, and its final answer is empty. Do not repeat or reissue any prior tool calls. Use the completed work and its results already present in this session to compose a concise report of what was done, outcomes, and any remaining issues. This is a new user turn.",
+		Overrides: l.turnOverridesForNextTurn(), Mode: l.mode, ContinueSessionID: l.sessionID,
+		Origin: l.overrides.Origin, Stdout: turnOutput, Stderr: l.errOut(),
+		HideSpinner: l.hideSpinner,
+	}
+	req.SetLoopControls(RunLoopControls{
+		CaptureResult:     true,
+		LoopTurn:          true,
+		ReportTurn:        true,
+		DeferReviewer:     true,
+		OnSessionResolved: l.claim,
+	})
+	result, err := l.host.executeRun(l.ctx, req)
+	if cliLoopTurnDoneSeam != nil {
+		cliLoopTurnDoneSeam()
+	}
+	return result, buffered, err
 }

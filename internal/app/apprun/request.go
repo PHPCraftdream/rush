@@ -139,6 +139,9 @@ type RunOverrides struct {
 	// MaxTokens aborts the run if total prompt+completion tokens exceed this
 	// value. 0 = no cap. Fork patch: batch 30.
 	MaxTokens int64
+	// AutomaticRetry marks a repeated attempt of one command: its admission
+	// honours a pending session cancel instead of clearing it as stale.
+	AutomaticRetry bool
 	// AllowPeakHours, when true, bypasses the per-provider peak_hours refusal
 	// for this single invocation. `rush run --allow-peak-hours` sets it.
 	// There is intentionally NO config-level "always allow" equivalent: the

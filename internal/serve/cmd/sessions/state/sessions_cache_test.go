@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/provauth"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -47,6 +49,63 @@ func mkNoUsage(t *testing.T, ctx context.Context, m message.Service, sessionID s
 	})
 	require.NoError(t, err)
 	return msg
+}
+
+func TestCacheJSONTotalEstimatedPerSessionAndAggregate(t *testing.T) {
+	// Breaking line: set total estimated to zero in renderCacheJSON; both CLI modes lose grouped estimates.
+	cmdtest.IsolateConfigEnvForTests(t)
+	t.Chdir(t.TempDir())
+	dataDir := t.TempDir()
+	seedCmd := NewSessionsCacheCmd(cmdkit.SetupApp)
+	ensureRootFlagStandIns(seedCmd, dataDir)
+	if seedCmd.Flags().Lookup("cwd") == nil {
+		seedCmd.Flags().StringP("cwd", "c", "", "")
+	}
+	require.NoError(t, seedCmd.Flags().Set("cwd", ""))
+	seedCmd.SetContext(context.Background())
+	seed, err := cmdkit.SetupApp(seedCmd)
+	require.NoError(t, err)
+	ctx := context.Background()
+	sess, err := seed.Sessions.Create(ctx, "cache json estimates")
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		text  string
+		usage message.TokenUsage
+	}{
+		{text: "estimated one", usage: message.TokenUsage{InputTokens: 12, TotalTokens: 12, CostUSD: 0.01, Provider: "p", Model: "m-estimated-one", Estimated: true}},
+		{text: "measured", usage: message.TokenUsage{InputTokens: 20, TotalTokens: 20, CostUSD: 0.02, Provider: "p", Model: "m-measured"}},
+		{text: "estimated two", usage: message.TokenUsage{InputTokens: 8, TotalTokens: 8, CostUSD: 0.03, Provider: "p", Model: "m-estimated-two", Estimated: true}},
+	} {
+		mkAssistant(t, ctx, seed.Messages, sess.ID, tc.text, tc.usage)
+	}
+	seed.Shutdown()
+
+	for _, args := range [][]string{{sess.ID, "--json"}, {"--by", "model", "--json"}} {
+		cmd := NewSessionsCacheCmd(cmdkit.SetupApp)
+		ensureRootFlagStandIns(cmd, dataDir)
+		if cmd.Flags().Lookup("cwd") == nil {
+			cmd.Flags().StringP("cwd", "c", "", "")
+		}
+		require.NoError(t, cmd.Flags().Set("cwd", ""))
+		cmd.SetArgs(args)
+		var runErr error
+		stdout, _ := cmdtest.CaptureStdoutAndStderr(t, func() { runErr = cmd.Execute() })
+		require.NoError(t, runErr)
+		var out cacheReportJSON
+		require.NoError(t, json.Unmarshal([]byte(stdout), &out))
+		require.Equal(t, int64(3), out.Total.Messages)
+		require.Equal(t, int64(2), out.Total.Estimated)
+		require.Len(t, out.ByModel, 3)
+		estimatedByModel := make(map[string]int64, len(out.ByModel))
+		for _, group := range out.ByModel {
+			estimatedByModel[group.Model] = group.Estimated
+		}
+		require.Equal(t, int64(1), estimatedByModel["m-estimated-one"])
+		require.Equal(t, int64(0), estimatedByModel["m-measured"])
+		require.Equal(t, int64(1), estimatedByModel["m-estimated-two"])
+		require.Equal(t, int64(40), out.Total.InputTokens)
+		require.InDelta(t, 0.06, out.Total.CostUSD, 1e-9)
+	}
 }
 
 func TestByDayAmbiguousTotalTextCount(t *testing.T) {

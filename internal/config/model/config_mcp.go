@@ -784,13 +784,20 @@ func normalizeHookEvent(name string) string {
 // only validates up front so the user sees config errors at load time
 // rather than on the first tool call.
 func (c *Config) ValidateHooks() error {
-	// Normalize event name keys.
-	for event, eventHooks := range c.Hooks {
-		canonical := normalizeHookEvent(event)
-		if canonical != event {
-			c.Hooks[canonical] = append(c.Hooks[canonical], eventHooks...)
-			delete(c.Hooks, event)
+	if len(c.Hooks) > 0 {
+		// Sort aliases lexically; Go maps don't retain the config document's key order.
+		events := make([]string, 0, len(c.Hooks))
+		for event := range c.Hooks {
+			events = append(events, event)
 		}
+		slices.Sort(events)
+
+		normalized := make(map[string][]HookConfig, len(c.Hooks))
+		for _, event := range events {
+			canonical := normalizeHookEvent(event)
+			normalized[canonical] = append(normalized[canonical], c.Hooks[event]...)
+		}
+		c.Hooks = normalized
 	}
 
 	for event, eventHooks := range c.Hooks {

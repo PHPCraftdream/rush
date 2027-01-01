@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -114,6 +115,9 @@ var queueAddCmd = &cobra.Command{
 
 		// Flag-shape validation happens BEFORE any stdin read or app setup so a
 		// malformed invocation fails fast instead of blocking on a pipe.
+		if math.IsNaN(maxCost) || math.IsInf(maxCost, 0) {
+			return fmt.Errorf("--max-cost: invalid value %v (must be a number like 0.50 or 2.00)", maxCost)
+		}
 		if worktree == "" && (base != "" || branch != "") {
 			return fmt.Errorf("--base/--branch require --worktree")
 		}

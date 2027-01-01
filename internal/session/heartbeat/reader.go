@@ -330,7 +330,7 @@ func Summarize(es []Entry) []ModelSummary {
 				m[k] = s
 			}
 			s.Entries++
-			if e.Alive {
+			if e.Alive && e.State != "stale" {
 				s.Live++
 			}
 			s.Requests += x.Requests
@@ -463,8 +463,12 @@ func flush(force bool) {
 	lastFlushMu.Lock()
 	throttled := !lastFlushAt.IsZero() && now().Sub(lastFlushAt) < 5*time.Second
 	lastFlushMu.Unlock()
+	if throttled && !force {
+		return
+	}
 	dir := resolveDir()
-	if dir == "" || throttled && !force {
+	if dir == "" {
+		failUnavailableFinalWrites()
 		return
 	}
 	registry.Lock()
@@ -484,6 +488,7 @@ func flush(force bool) {
 	for _, r := range rows {
 		b, e := json.Marshal(r)
 		if e != nil {
+			failFinalWrite(r)
 			continue
 		}
 		if len(b) > snapshotBudget {
@@ -492,12 +497,15 @@ func flush(force bool) {
 		path := filepath.Join(dir, filename(launchCwd, r.identity))
 		tmp := filepath.Join(dir, "."+filepath.Base(path)+".json.tmp")
 		if os.MkdirAll(dir, 0o700) != nil {
+			failFinalWrite(r)
 			continue
 		}
 		if writeFile(tmp, b, 0o600) != nil {
+			failFinalWrite(r)
 			continue
 		}
 		if renameFile(tmp, path) != nil {
+			failFinalWrite(r)
 			continue
 		}
 		lastFlushMu.Lock()
@@ -511,6 +519,44 @@ func flush(force bool) {
 			}
 		}
 		registry.Unlock()
+	}
+}
+
+// maxFinalAttempts is how often the last state of a closed client is written
+// before it is given up; a live row is retried for as long as it lives.
+const maxFinalAttempts uint8 = 5
+
+func isClosedFinal(r *record) bool {
+	return r != nil && r.owner != nil && r.owner.closed.Load() && r.State == "stopped"
+}
+
+func failFinalWrite(r *record) {
+	if !isClosedFinal(r) {
+		return
+	}
+	registry.Lock()
+	defer registry.Unlock()
+	current := registry.rows[r.identity]
+	if current == nil || current.generation != r.generation || !isClosedFinal(current) {
+		return
+	}
+	current.finalAttempts++
+	if current.finalAttempts >= maxFinalAttempts {
+		delete(registry.rows, r.identity)
+	}
+}
+
+func failUnavailableFinalWrites() {
+	registry.Lock()
+	defer registry.Unlock()
+	for id, r := range registry.rows {
+		if !isClosedFinal(r) {
+			continue
+		}
+		r.finalAttempts++
+		if r.finalAttempts >= maxFinalAttempts {
+			delete(registry.rows, id)
+		}
 	}
 }
 

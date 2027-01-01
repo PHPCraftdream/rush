@@ -372,6 +372,17 @@ func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunRes
 			if err := appbatch.PersistSessionExecutionIntent(actx, env.Sessions(), sessID, providerIntent, requirement, customFenceEnabled); err != nil {
 				return err
 			}
+			// A cancel set while this command runs ends it; only its first
+			// attempt may clear an older one.
+			if overrides.AutomaticRetry {
+				canceled, err := env.Sessions().IsCancelRequested(actx, sessID)
+				if err != nil {
+					return fmt.Errorf("check cancel request before retry attempt: %w", err)
+				}
+				if canceled {
+					return fmt.Errorf("session %s, before the repeated attempt: %w", sessID, agent.ErrRequestCancelled)
+				}
+			}
 			prepareAdmittedRun(env, actx, sessID, overrides)
 			return nil
 		})

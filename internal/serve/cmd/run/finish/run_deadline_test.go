@@ -44,7 +44,43 @@ func (b *lockedBuf) String() string {
 	return b.buf.String()
 }
 
-// Revert-check: InstallRunDeadline's WithTimeoutCause pins the typed default cap and RunTimeoutCause.Error wording.
+// Breaking edit: writing diagnostics synchronously before exit(124) lets blocked stderr prevent timeout termination.
+func TestRunDeadlineForcedExitDoesNotWaitForDiagnostics(t *testing.T) {
+	stderrEntered, stderrRelease := make(chan struct{}), make(chan struct{})
+	stderr := blockingWriter{entered: stderrEntered, release: stderrRelease}
+	exited := make(chan int, 1)
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cause := &watchdog.RunTimeoutCause{Duration: time.Second, Source: "--timeout"}
+	timerArmed := make(chan func(), 1)
+	callbackDone := make(chan struct{})
+	go func() {
+		hardKillCallbackWithTimer(ctx, time.Second, time.Second, false, stderr, func(code int) { exited <- code }, func(_ time.Duration, fire func()) func() {
+			timerArmed <- fire
+			return func() {}
+		})()
+		close(callbackDone)
+	}()
+	cancel(cause)
+	<-stderrEntered
+	(<-timerArmed)()
+	if code := <-exited; code != 124 {
+		t.Fatalf("exit code=%d, want 124", code)
+	}
+	close(stderrRelease)
+	<-callbackDone
+}
+
+type blockingWriter struct {
+	entered chan struct{}
+	release <-chan struct{}
+}
+
+func (w blockingWriter) Write(p []byte) (int, error) {
+	close(w.entered)
+	<-w.release
+	return len(p), nil
+}
+
 func TestInstallRunDeadline_DefaultCapIsAGracefulDeadline(t *testing.T) {
 	t.Parallel()
 	stderr, rec := newLockedBuf(), cmdtest.NewExitRecorder()
@@ -115,6 +151,7 @@ func TestInstallRunDeadline_HardKillOnlyPastTheGrace(t *testing.T) {
 
 	cmdtest.AwaitClosed(t, rec.First, "the hard kill past the grace")
 	require.Equal(t, []int{124}, rec.Calls())
+	cmdtest.AwaitClosed(t, stderr.sawN, "the asynchronous bounded diagnostic")
 	require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded, "the graceful deadline had ended the context first")
 	require.Contains(t, stderr.String(), "default cap of 10ms + 10ms grace")
 	require.Contains(t, stderr.String(), "force-killing")

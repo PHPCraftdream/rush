@@ -14,7 +14,8 @@ import (
 	"github.com/PHPCraftdream/rush/internal/kit/sys/proctrack"
 )
 
-const processStopBudget = 250 * time.Millisecond
+// ProcessStopBudget bounds stopping the process trees on a forced exit.
+const ProcessStopBudget = 250 * time.Millisecond
 
 var (
 	processStopInstalled atomic.Bool
@@ -37,7 +38,7 @@ func InstallProcessStop() func() {
 		return func() {}
 	}
 	stop := newProcessStop(proctrack.StopTrackedProcessTrees, os.Exit, func(f func()) func() {
-		timer := time.AfterFunc(processStopBudget, f)
+		timer := time.AfterFunc(ProcessStopBudget, f)
 		return func() { timer.Stop() }
 	})
 	activeProcessStop.Store(&processStopAction{stop: stop})
@@ -76,11 +77,18 @@ func InstallProcessStop() func() {
 }
 
 func newProcessStop(stopTrees func(), exit func(int), armDeadline func(func()) func()) func(int) {
+	return BoundedStopThenExit(stopTrees, exit, exit, ProcessStopBudget, func(_ time.Duration, fire func()) func() {
+		return armDeadline(fire)
+	})
+}
+
+// BoundedStopThenExit stops the process trees and exits. forceExit ends the
+// process after budget even when the teardown or exit itself is stuck.
+func BoundedStopThenExit(stopTrees func(), exit, forceExit func(int), budget time.Duration, armTimer func(time.Duration, func()) func()) func(int) {
 	var once sync.Once
 	return func(code int) {
 		once.Do(func() {
-			// Никаких журналов, отмены с cleanup или ожидания дисковых mutex.
-			stopDeadline := armDeadline(func() { exit(code) })
+			stopDeadline := armTimer(budget, func() { forceExit(code) })
 			defer stopDeadline()
 			stopTrees()
 			exit(code)
