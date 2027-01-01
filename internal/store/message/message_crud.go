@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
@@ -125,48 +126,50 @@ func (s *service) Delete(ctx context.Context, sessionID, id string) error {
 	return nil
 }
 
-// DeleteForCompaction removes one compaction candidate only if it is terminal
-// and unpinned at the moment the DELETE runs. Its SQL predicate closes the
-// late-pin race between candidate selection and deletion. A candidate pinned
-// before the DELETE is a successful no-op; the existing terminal guard and
-// DeletedEvent semantics apply to an actual deletion.
-func (s *service) DeleteForCompaction(ctx context.Context, sessionID, id string) error {
+// DeleteForCompaction removes one compaction candidate only if it is terminal,
+// unpinned and still has the content of revision when the DELETE runs. One
+// edited since then is pinned instead: the summary does not know the new text.
+// A candidate pinned or deleted meanwhile is a successful no-op.
+func (s *service) DeleteForCompaction(ctx context.Context, sessionID, id, revision string) error {
 	q, release, err := s.writer(ctx, sessionID)
 	if err != nil {
 		return err
 	}
 	defer release()
-	message, err := s.Get(ctx, sessionID, id)
-	if err != nil {
-		return err
-	}
-	rowsAffected, err := q.DeleteMessageForCompaction(ctx, db.DeleteMessageForCompactionParams{
-		ID:        message.ID,
-		SessionID: sessionID,
-	})
-	if err != nil {
-		return err
-	}
-	if rowsAffected == 0 {
-		// The pin and terminal conditions can change after the initial read.
-		// Read the current row to preserve Delete's streaming error while
-		// treating a late pin (or a concurrent delete) as a no-op.
-		current, err := ownedMessage(ctx, q, sessionID, id)
+	for range 3 { // again only when an edit landed between the read and the DELETE
+		row, err := ownedMessage(ctx, q, sessionID, id)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		if current.Role == string(Assistant) && !current.FinishedAt.Valid && current.IsSummaryMessage == 0 {
+		if row.Pinned != 0 {
+			return nil
+		}
+		if row.Role == string(Assistant) && !row.FinishedAt.Valid && row.IsSummaryMessage == 0 {
 			return ErrMessageStillStreaming
 		}
-		return nil
+		message, err := s.fromDBItem(row)
+		if err != nil {
+			return err
+		}
+		if message.Revision() != revision {
+			return s.SetPinned(ctx, sessionID, id, true)
+		}
+		deleted, err := q.DeleteMessageForCompaction(ctx, db.DeleteMessageForCompactionParams{
+			ID: id, SessionID: sessionID, Parts: row.Parts,
+		})
+		if err != nil {
+			return err
+		}
+		if deleted > 0 {
+			message.DeleteGeneration = s.bumpDeleteGeneration(sessionID)
+			s.PublishMustDeliver(ctx, pubsub.DeletedEvent, message.Clone())
+			return nil
+		}
 	}
-
-	message.DeleteGeneration = s.bumpDeleteGeneration(message.SessionID)
-	s.PublishMustDeliver(ctx, pubsub.DeletedEvent, message.Clone())
-	return nil
+	return fmt.Errorf("message %s keeps changing", id)
 }
 
 // ForceDelete unconditionally deletes a message, bypassing the

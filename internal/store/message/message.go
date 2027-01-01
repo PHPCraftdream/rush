@@ -169,11 +169,11 @@ type Service interface {
 	StampInterruptedAssistantIfStillLast(ctx context.Context, sessionID string, msg Message) (applied bool, err error)
 	Delete(ctx context.Context, sessionID, id string) error
 	// DeleteForCompaction removes one compaction candidate only if it is
-	// terminal and unpinned at the atomic DELETE. A message pinned after the
-	// compaction candidate snapshot is retained without publishing a deletion.
+	// terminal, unpinned and unchanged at the atomic DELETE. One pinned after the
+	// snapshot is retained, one edited after it (see Revisions) is pinned.
 	// An unpinned, still-streaming assistant message returns
 	// ErrMessageStillStreaming, like Delete.
-	DeleteForCompaction(ctx context.Context, sessionID, id string) error
+	DeleteForCompaction(ctx context.Context, sessionID, id, revision string) error
 	// ForceDelete unconditionally deletes a message, bypassing the
 	// DeleteMessageIfTerminal streaming guard. This is ONLY for callers that
 	// have verified no live agent turn owns the row (session cancelled + idle,
