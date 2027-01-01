@@ -1,12 +1,41 @@
 package projects
 
 import (
+	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 )
+
+// TestLoadResolvesLegacyRelativeDataDirAgainstProject breaks if legacy paths use process cwd instead of the project path.
+func TestLoadResolvesLegacyRelativeDataDirAgainstProject(t *testing.T) {
+	global := t.TempDir()
+	t.Setenv("RUSH_GLOBAL_DIR", "")
+	t.Setenv("RUSH_GLOBAL_DATA", global)
+	t.Setenv("RUSH_GLOBAL_CONFIG", global)
+	base := t.TempDir()
+	project := filepath.Join(base, "project")
+	dataDir := filepath.Join(project, "state")
+	require := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	require(os.MkdirAll(dataDir, 0o700))
+	registry := filepath.Join(global, projectsFileName)
+	payload, err := json.Marshal(ProjectList{Projects: []Project{{Path: project, DataDir: "state"}}})
+	require(err)
+	require(os.WriteFile(registry, payload, 0o600))
+	list, err := Load()
+	require(err)
+	if len(list.Projects) != 1 || list.Projects[0].DataDir != dataDir {
+		t.Fatalf("legacy data directory = %#v, want %q", list.Projects, dataDir)
+	}
+}
 
 func TestRegisterAndList(t *testing.T) {
 	// Create a temporary directory for the test

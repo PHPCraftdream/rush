@@ -348,6 +348,47 @@ func TestProjectsPrunePreservesSharedAndRelinkedStores(t *testing.T) {
 	})
 }
 
+// TestProjectsPruneProtectsRegisteredWorkingPath breaks if a registered work path inside the store does not block prune.
+func TestProjectsPruneProtectsRegisteredWorkingPath(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		name := "preview"
+		if late {
+			name = "recheck"
+		}
+		t.Run(name, func(t *testing.T) {
+			base, dataRoot := pruneTestEnv(t)
+			parent := filepath.Join(base, "projects")
+			require.NoError(t, os.Mkdir(parent, 0o700))
+			root := filepath.Join(parent, "gone")
+			_, store := centralPruneFixture(t, parent, dataRoot, "gone", pruneMetadata(t, root))
+			nested := filepath.Join(store, "scratch")
+			require.NoError(t, os.Mkdir(nested, 0o700))
+			payload := filepath.Join(nested, "keep.txt")
+			require.NoError(t, os.WriteFile(payload, []byte("working project"), 0o600))
+			registerNested := func() error {
+				return projects.Register(nested, filepath.Join(base, "nested-data"))
+			}
+			if !late {
+				require.NoError(t, registerNested())
+				out := new(bytes.Buffer)
+				require.NoError(t, runPruneTestCommand(t, out, "prune", "--yes", "--data"))
+				require.Contains(t, compactPruneOutput(out.String()), "store contains registered working path "+nested)
+				require.FileExists(t, payload)
+				return
+			}
+			writer := &pruneCheckingActionWriter{action: registerNested}
+			require.NoError(t, runPruneTestCommand(t, writer, "prune", "--yes", "--data"))
+			compact := compactPruneOutput(writer.output.String())
+			require.Contains(t, compact, "kept "+root+": store contains registered working path "+nested)
+			require.Contains(t, compact, "removed 0 of 1 registrations")
+			require.FileExists(t, payload)
+			rows, err := projects.List()
+			require.NoError(t, err)
+			require.Len(t, rows, 2)
+		})
+	}
+}
+
 // TestProjectsPruneKeepsUncertainVolume breaks if confirmedMissingPath ignores a mismatched registered volume identity.
 func TestProjectsPruneKeepsUncertainVolume(t *testing.T) {
 	base, dataRoot := pruneTestEnv(t)

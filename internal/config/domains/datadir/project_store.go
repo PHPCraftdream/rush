@@ -133,11 +133,17 @@ func ensureProjectDir(dir string) error {
 	return os.WriteFile(ignore, []byte(projectGitIgnore), 0o644)
 }
 
+var projectStoreFiles = []string{storepath.StoreV1Filename, storepath.LegacyFilename, "rush.json", "rush.ktav"}
+
 // HasLocalStore reports whether dir's .rush already holds sessions or
 // workspace settings.
 func HasLocalStore(dir string) bool {
-	for _, name := range []string{storepath.StoreV1Filename, storepath.LegacyFilename, "rush.json", "rush.ktav"} {
-		if _, err := os.Stat(filepath.Join(dir, cfgmodel.DefaultDataDirectory, name)); err == nil {
+	return hasLocalStoreDir(filepath.Join(dir, cfgmodel.DefaultDataDirectory))
+}
+
+func hasLocalStoreDir(dataDir string) bool {
+	for _, name := range projectStoreFiles {
+		if _, err := os.Stat(filepath.Join(dataDir, name)); err == nil {
 			return true
 		}
 	}
@@ -153,7 +159,7 @@ func userProjectDataDir(workspace string, create bool) (string, bool, error) {
 	if HasLocalStore(main) || HasLocalStore(canonicalConfigPath(workspace)) {
 		return "", false, nil
 	}
-	path := filepath.Join(root, ProjectKey(main))
+	path := availableProjectStorePath(root, main)
 	if !create {
 		return path, true, nil
 	}
@@ -206,6 +212,36 @@ func ProjectKey(root string) string {
 	return name + "-" + hex.EncodeToString(sum[:4])
 }
 
+// availableProjectStorePath names the store of a project that has no pointer:
+// its own folder, or the next free name when a moved project took that one.
+// The answer depends only on the disk, so processes starting together agree.
+func availableProjectStorePath(root, main string) string {
+	base := filepath.Join(root, ProjectKey(main))
+	path := base
+	for suffix := 1; !projectStoreUsable(path, main); suffix++ {
+		path = fmt.Sprintf("%s-relinked-%d", base, suffix)
+	}
+	return path
+}
+
+// projectStoreUsable refuses only what surely belongs to somebody else. A folder
+// without readable metadata is usable: another process may be creating it.
+func projectStoreUsable(path, main string) bool {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return true // creating the folder reports the reason
+	}
+	if !info.IsDir() || storeRelinked(path) {
+		return false
+	}
+	var metadata projectStoreMetadata
+	data, err := os.ReadFile(filepath.Join(path, "project.json"))
+	if err != nil || json.Unmarshal(data, &metadata) != nil || metadata.MainRoot == "" {
+		return true
+	}
+	return sameDir(canonicalConfigPath(metadata.MainRoot), main)
+}
+
 func projectRoot(workspace string) string {
 	if root := worktreeRoot(workspace); root != "" {
 		return root
@@ -215,22 +251,29 @@ func projectRoot(workspace string) string {
 
 func RelinkProject(oldRoot, newRoot string) error {
 	oldRoot = canonicalConfigPath(oldRoot)
-	oldData, err := filepath.Abs(filepath.Join(configuredProjectRoot(), ProjectKey(projectRoot(oldRoot))))
-	if err != nil {
-		return err
-	}
 	newRoot = canonicalConfigPath(newRoot)
 	if info, err := os.Stat(newRoot); err != nil {
 		return err
 	} else if !info.IsDir() {
 		return os.ErrInvalid
 	}
+	if targetRoot := projectRoot(newRoot); !sameDir(targetRoot, newRoot) {
+		return fmt.Errorf("relink target %s is inside git repository %s; run `git -C %s init` to make it a separate repository or use %s as the new root", newRoot, targetRoot, newRoot, targetRoot)
+	}
+	projects, err := filepath.Abs(configuredProjectRoot())
+	if err != nil {
+		return err
+	}
+	oldData := availableProjectStorePath(projects, projectRoot(oldRoot))
 
 	pointed, pointerErr := ResolveProjectPointer(newRoot)
 	if pointerErr != nil {
 		return pointerErr
 	}
 	if pointed != "" {
+		if storeRelinked(pointed) {
+			return nil // relinked before; the old root may have a new store since
+		}
 		oldInfo, oldErr := os.Stat(oldData)
 		if oldErr != nil && !errors.Is(oldErr, os.ErrNotExist) {
 			return oldErr
@@ -256,22 +299,25 @@ func RelinkProject(oldRoot, newRoot string) error {
 	if err := ensureProjectDir(filepath.Dir(pointer)); err != nil {
 		return err
 	}
-	if err := markStoreRelinked(oldData); err != nil {
+	// The pointer goes first: a repeated relink then finds the store and marks it.
+	if err := fsext.AtomicWriteFile(pointer, []byte(oldData+"\n"), 0o600); err != nil {
 		return err
 	}
-	return fsext.AtomicWriteFile(pointer, []byte(oldData+"\n"), 0o600)
+	return markStoreRelinked(oldData)
 }
 
 // relinkedMarker in a store says that a moved project uses it.
 const relinkedMarker = ".project-store-relinked"
 
-// markStoreRelinked protects the store of a moved project from
-// `rush projects prune`; only a store with a project.json is ever pruned.
+// markStoreRelinked keeps the store of a moved project from `rush projects prune`
+// and from a new project in the old folder.
 func markStoreRelinked(store string) error {
-	if _, err := os.Stat(filepath.Join(store, "project.json")); err != nil {
-		return nil
-	}
 	return fsext.AtomicWriteFile(filepath.Join(store, relinkedMarker), []byte("A moved project uses this store.\n"), 0o600)
+}
+
+func storeRelinked(store string) bool {
+	_, err := os.Lstat(filepath.Join(store, relinkedMarker))
+	return err == nil
 }
 
 // StorePrunePath returns the store a project has in the common folder.
