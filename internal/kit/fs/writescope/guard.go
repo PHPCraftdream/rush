@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // hashLimit bounds content hashing; a larger file is compared by size and
@@ -24,8 +25,10 @@ const absentFile = "absent"
 // treeState is every path of a git worktree that differs from HEAD, with a
 // fingerprint of its content. Untracked directories are expanded to files.
 type treeState struct {
-	head  string // full commit; empty for an unborn HEAD
-	files map[string]treeEntry
+	head        string // full commit; empty for an unborn HEAD
+	files       map[string]treeEntry
+	ignored     map[string]string // path to stat print; git shows no change of these
+	ignoredDirs map[string]bool   // not listed file by file: one may be node_modules
 }
 
 type treeEntry struct {
@@ -43,6 +46,7 @@ type Guard struct {
 	skip    string // root-relative directory never checked (the session store)
 	base    treeState
 	baseErr error
+	started time.Time
 	// verified maps a path a verify round changed to its fingerprint after
 	// that round: the exclusion ends as soon as anything else changes it.
 	verified map[string]string
@@ -54,7 +58,7 @@ func NewGuard(ctx context.Context, scope *Scope, skipDir string) *Guard {
 	if scope == nil {
 		return nil
 	}
-	g := &Guard{scope: scope, root: scope.root, verified: map[string]string{}}
+	g := &Guard{scope: scope, root: scope.root, started: time.Now(), verified: map[string]string{}}
 	if skipDir != "" {
 		if rel, err := filepath.Rel(g.root, skipDir); err == nil && filepath.IsLocal(rel) && rel != "." {
 			g.skip = toSlashRel(rel)
@@ -118,21 +122,31 @@ func (g *Guard) AroundVerify(ctx context.Context, round func()) {
 
 // Revert restores violating paths to the commit the run started from.
 func (g *Guard) Revert(ctx context.Context, violations []Violation) ([]string, []RevertRefusal) {
-	preDirty := make(map[string]bool, len(g.base.files))
+	preDirty := make(map[string]bool, len(g.base.files)+len(g.base.ignored))
 	for path := range g.base.files {
 		preDirty[path] = true
 	}
-	return Revert(ctx, g.root, g.base.head, violations, preDirty)
+	for path := range g.base.ignored {
+		preDirty[path] = true
+	}
+	uncertain := map[string]bool{}
+	for _, violation := range violations {
+		path := toSlashRel(violation.Path)
+		if g.base.underIgnoredDir(path) {
+			uncertain[path] = true
+		}
+	}
+	return revert(ctx, g.root, g.base.head, violations, preDirty, uncertain)
 }
 
 func (g *Guard) read(ctx context.Context) (treeState, error) {
-	state := treeState{files: map[string]treeEntry{}}
+	state := treeState{files: map[string]treeEntry{}, ignored: map[string]string{}, ignoredDirs: map[string]bool{}}
 	head, err := headCommit(ctx, g.root)
 	if err != nil {
 		return treeState{}, err
 	}
 	state.head = head
-	out, err := gitRaw(ctx, g.root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames")
+	out, err := gitRaw(ctx, g.root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching", "--no-renames")
 	if err != nil {
 		return treeState{}, err
 	}
@@ -142,6 +156,14 @@ func (g *Guard) read(ctx context.Context) (treeState, error) {
 		}
 		xy, path := record[:2], g.relative(record[3:])
 		if g.skipped(path) {
+			continue
+		}
+		if xy == "!!" {
+			if strings.HasSuffix(record, "/") {
+				state.ignoredDirs[path] = true
+			} else {
+				state.ignored[path] = g.statPrint(path)
+			}
 			continue
 		}
 		state.files[path] = treeEntry{print: g.fingerprint(path) + xySuffix(g, path, xy), added: xy == "??" || strings.Contains(xy, "A")}
@@ -213,14 +235,18 @@ func (g *Guard) changes(ctx context.Context, before, after treeState) ([]Change,
 	for path := range before.files {
 		status[path] = "modified" // existed, or was already deleted, before
 	}
-
 	changes := make([]Change, 0, len(status))
 	for path, kind := range status {
-		now := g.printOf(after, path)
-		if was, dirty := before.files[path]; dirty && was.print == now {
+		if was, ignored := before.ignored[path]; ignored && was == g.statPrint(path) {
 			continue
 		}
-		if now == absentFile {
+		if kind == "added" && before.underIgnoredDir(path) && g.olderThanRun(path) {
+			continue // an old file that git only now shows
+		}
+		if was, dirty := before.files[path]; dirty && was.print == g.printOf(after, path) {
+			continue
+		}
+		if now := g.printOf(after, path); now == absentFile {
 			kind = "deleted"
 		}
 		changes = append(changes, Change{Path: path, Status: kind})
@@ -231,6 +257,27 @@ func (g *Guard) changes(ctx context.Context, before, after treeState) ([]Change,
 
 // emptyTree is git's well-known empty tree, the parent of a first commit.
 const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+// underIgnoredDir also holds for a guard that stands inside the ignored
+// directory, which is then "." or above it.
+func (s treeState) underIgnoredDir(path string) bool {
+	for dir := range s.ignoredDirs {
+		if dir == "." || dir == ".." || strings.HasSuffix(dir, "/..") || path == dir || strings.HasPrefix(path, dir+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *Guard) olderThanRun(path string) bool {
+	info, err := os.Lstat(filepath.Join(g.root, filepath.FromSlash(path)))
+	return err == nil && info.ModTime().Before(g.started)
+}
+
+// statPrint is a fingerprint without the content: ignored files are many.
+func (g *Guard) statPrint(path string) string {
+	return FileFingerprint(filepath.Join(g.root, filepath.FromSlash(path)), -1)
+}
 
 func (g *Guard) printOf(state treeState, path string) string {
 	if entry, ok := state.files[path]; ok {

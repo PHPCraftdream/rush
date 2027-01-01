@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/stretchr/testify/require"
@@ -113,6 +114,96 @@ func TestGuardIgnoresUntouchedDirtyFiles(t *testing.T) {
 		{Path: "notes/old.txt", Status: "modified"},
 		{Path: "tracked.txt", Status: "deleted"},
 	}, check(t, g))
+}
+
+func TestGuardIgnoredFileBecomingVisibleUnchangedIsNotViolation(t *testing.T) {
+	// Mutation: removing the matching fingerprint check misreports an unchanged ignored draft.
+	t.Parallel()
+	root := initRepo(t, t.TempDir())
+	put(t, root, ".gitignore", "/draft.txt\n")
+	git(t, root, "add", ".gitignore")
+	git(t, root, "commit", "-m", "ignore draft")
+	put(t, root, "draft.txt", "existing local draft\n")
+	g := newGuard(t, root, "", []string{".gitignore"}, nil)
+	put(t, root, ".gitignore", "")
+	require.Empty(t, check(t, g))
+}
+
+func TestGuardIgnoredFileModifiedAfterBecomingVisibleRefusesRevert(t *testing.T) {
+	// Mutation: dropping base.ignored from preDirty deletes the changed pre-existing draft.
+	t.Parallel()
+	root := initRepo(t, t.TempDir())
+	put(t, root, ".gitignore", "/draft.txt\n")
+	git(t, root, "add", ".gitignore")
+	git(t, root, "commit", "-m", "ignore draft")
+	put(t, root, "draft.txt", "existing local draft\n")
+	g := newGuard(t, root, "", []string{".gitignore"}, nil)
+	put(t, root, ".gitignore", "")
+	put(t, root, "draft.txt", "changed local draft\n")
+	violations := check(t, g)
+	require.Equal(t, []Violation{{Path: "draft.txt", Status: "added"}}, violations)
+	reverted, refused := g.Revert(t.Context(), violations)
+	require.Empty(t, reverted)
+	require.Len(t, refused, 1)
+	require.Contains(t, refused[0].Reason, "before the run started")
+	require.FileExists(t, filepath.Join(root, "draft.txt"))
+}
+
+func TestGuardIgnoredDirectoryCollapsesAndRefusesUncertainDescendant(t *testing.T) {
+	// Mutation: enumerating a collapsed ignored directory or removing the descendant refusal destroys old files.
+	t.Parallel()
+	root := initRepo(t, t.TempDir())
+	put(t, root, ".gitignore", "/cache/\n")
+	git(t, root, "add", ".gitignore")
+	git(t, root, "commit", "-m", "ignore cache")
+	put(t, root, "cache/old.txt", "old local file\n")
+	old := time.Now().Add(-time.Hour)
+	require.NoError(t, os.Chtimes(filepath.Join(root, "cache", "old.txt"), old, old))
+	g := newGuard(t, root, "", []string{".gitignore"}, nil)
+	put(t, root, ".gitignore", "")
+	put(t, root, "cache/new.txt", "new local file\n")
+	violations := check(t, g)
+	require.Equal(t, []Violation{{Path: "cache/new.txt", Status: "added"}}, violations, "the old file did not change")
+	reverted, refused := g.Revert(t.Context(), violations)
+	require.Empty(t, reverted)
+	require.NotEmpty(t, refused)
+	require.Contains(t, refused[0].Reason, "ignored directory")
+	require.FileExists(t, filepath.Join(root, "cache", "old.txt"))
+	require.FileExists(t, filepath.Join(root, "cache", "new.txt"))
+}
+
+func TestGuardInsideAnIgnoredDirectoryRevertsNothing(t *testing.T) {
+	// Mutation: dropping the "." and ".." cases of underIgnoredDir deletes the old file.
+	t.Parallel()
+	for _, sub := range []string{"cache", "cache/deep"} {
+		root := initRepo(t, t.TempDir())
+		put(t, root, ".gitignore", "/cache/\n")
+		git(t, root, "add", ".gitignore")
+		git(t, root, "commit", "-m", "ignore cache")
+		put(t, root, "cache/deep/old.txt", "old\n")
+		put(t, root, "cache/old.txt", "old\n")
+		g := newGuard(t, filepath.Join(root, filepath.FromSlash(sub)), "", []string{"allowed/**"}, nil)
+		put(t, root, ".gitignore", "")
+		put(t, root, sub+"/old.txt", "changed\n")
+		reverted, refused := g.Revert(t.Context(), check(t, g))
+		require.Empty(t, reverted)
+		require.NotEmpty(t, refused)
+		require.FileExists(t, filepath.Join(root, filepath.FromSlash(sub), "old.txt"))
+	}
+}
+
+func TestGuardRevertsProvenNewUntrackedFile(t *testing.T) {
+	// Mutation: refusing proven-new paths breaks removal of a newly created violation.
+	t.Parallel()
+	root := initRepo(t, t.TempDir())
+	g := newGuard(t, root, "", []string{"allowed/**"}, nil)
+	put(t, root, "new.txt", "new\n")
+	violations := check(t, g)
+	require.Equal(t, []Violation{{Path: "new.txt", Status: "added"}}, violations)
+	reverted, refused := g.Revert(t.Context(), violations)
+	require.Empty(t, refused)
+	require.Equal(t, []string{"new.txt"}, reverted)
+	require.NoFileExists(t, filepath.Join(root, "new.txt"))
 }
 
 // Git folds a new directory into one line; the globs need its files.

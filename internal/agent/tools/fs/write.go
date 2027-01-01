@@ -6,6 +6,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -188,14 +189,6 @@ func ProcessMultiEditWithCreation(edit EditContext, params MultiEditParams, call
 	if err := toolcore.CheckProtectedWrite(dir); err != nil {
 		return fantasy.NewTextErrorResponse(err.Error()), nil
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		if regularopen.IsFatalOSFailure(err) {
-			return fantasy.ToolResponse{}, fmt.Errorf("failed to create parent directories: %w", err)
-		}
-		return fantasy.NewTextErrorResponse(fmt.Sprintf(
-			"Cannot create the parent directory for %s: %v. A path component is a file rather than a directory, the target exists with different permissions, or the OS refused to create it. The file was not created and nothing was written. Try a different path or a corrected form of this one.",
-			params.FilePath, err)), nil
-	}
 
 	// Start with the seed content from the first edit and apply the
 	// remaining edits per op in the raw domain, so the seed's own line
@@ -248,6 +241,15 @@ func ProcessMultiEditWithCreation(edit EditContext, params MultiEditParams, call
 		return resp, nil
 	}
 
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		if regularopen.IsFatalOSFailure(err) {
+			return fantasy.ToolResponse{}, fmt.Errorf("failed to create parent directories: %w", err)
+		}
+		return fantasy.NewTextErrorResponse(fmt.Sprintf(
+			"Cannot create the parent directory for %s: %v. A path component is a file rather than a directory, the target exists with different permissions, or the OS refused to create it. The file was not created and nothing was written. Try a different path or a corrected form of this one.",
+			params.FilePath, err)), nil
+	}
+
 	// Write the file. Resolve the real destination first: if the path is a
 	// link, the rename must land on its target, not replace the link.
 	if err := toolcore.CheckForbiddenWriteResolved(params.FilePath); err != nil {
@@ -260,8 +262,11 @@ func ProcessMultiEditWithCreation(edit EditContext, params MultiEditParams, call
 	if err := toolcore.CheckForbiddenWriteResolved(writePath); err != nil {
 		return fantasy.NewTextErrorResponse(err.Error()), nil
 	}
-	err = fsext.AtomicRewriteFile(writePath, []byte(currentContent), 0o644)
+	err = fsext.AtomicCreateFile(writePath, []byte(currentContent), 0o644)
 	if err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return staleCreateRefusal(params.FilePath), nil
+		}
 		if regularopen.IsFatalOSFailure(err) {
 			return fantasy.ToolResponse{}, fmt.Errorf("failed to write file: %w", err)
 		}
@@ -528,6 +533,7 @@ func NewWriteTool(
 
 			fileInfo, err := os.Stat(filePath)
 			oldContent := ""
+			fileExisted := err == nil
 			if err == nil {
 				if fileInfo.IsDir() {
 					return fantasy.NewTextErrorResponse(fmt.Sprintf("Path is a directory, not a file: %s", filePath)), nil
@@ -614,8 +620,7 @@ func NewWriteTool(
 					filePath, err)), nil
 			}
 
-			// Resolve the real destination first: if the path is a link,
-			// the rename must land on its target, not replace the link.
+			// Re-resolve links after permission so the atomic commit targets the approved real destination.
 			if err := toolcore.CheckForbiddenWriteResolved(filePath); err != nil {
 				return fantasy.NewTextErrorResponse(err.Error()), nil
 			}
@@ -626,7 +631,17 @@ func NewWriteTool(
 			if err = toolcore.CheckForbiddenWriteResolved(writePath); err != nil {
 				return fantasy.NewTextErrorResponse(err.Error()), nil
 			}
-			err = fsext.AtomicRewriteFile(writePath, []byte(params.Content), 0o644)
+			if fileExisted {
+				if !holdsContent(writePath, oldContent) {
+					return fantasy.NewTextErrorResponse(fmt.Sprintf("Cannot write %s: the file changed after permission was requested. Read the current file and retry.", filePath)), nil
+				}
+				err = fsext.AtomicRewriteFile(writePath, []byte(params.Content), 0o644)
+			} else {
+				err = fsext.AtomicCreateFile(writePath, []byte(params.Content), 0o644)
+				if errors.Is(err, fs.ErrExist) {
+					return staleCreateRefusal(filePath), nil
+				}
+			}
 			if err != nil {
 				if regularopen.IsFatalOSFailure(err) {
 					return fantasy.ToolResponse{}, fmt.Errorf("error writing file: %w", err)
@@ -786,4 +801,15 @@ func WriteShrinkRefusal(tool, partialTools, path string, oldBytes, newBytes int)
 		"Refusing to replace %s (%d bytes) with %d bytes of content: %s overwrites the WHOLE file, so sending only the changed part would delete the rest. "+
 			"For a partial change use %s; if you really mean to replace the file with this much smaller content, repeat the call with allow_shrink=true. Nothing was written.",
 		path, oldBytes, newBytes, tool, partialTools)
+}
+
+// holdsContent reports whether path still is the regular file with content. The
+// size is compared first: a changed file may be huge, or a pipe that blocks.
+func holdsContent(path, content string) bool {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != int64(len(content)) {
+		return false
+	}
+	current, err := os.ReadFile(path)
+	return err == nil && string(current) == content
 }
