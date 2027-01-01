@@ -125,14 +125,8 @@ func DeleteUndriven(ctx context.Context, a *app.App, id string) error {
 		}
 		return nil
 	}
-	if sessions, ok := a.Sessions.(*routed.Service); ok && sessions.Trees().Unavailable() == nil {
-		tree, err := sessions.Trees().ResidentTree(ctx, id)
-		if err != nil {
-			return err
-		}
-		if tree != "" {
-			return sessions.DeleteResidentGuarded(ctx, []string{id}, guard)
-		}
+	if sessions, ok := a.Sessions.(*routed.Service); ok {
+		return sessions.DeleteChecked(ctx, id, guard)
 	}
 	deleter, ok := a.Sessions.(interface {
 		DeleteTreeGuarded(context.Context, []string, func(context.Context, *sql.Tx) error) error
