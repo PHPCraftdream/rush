@@ -7,9 +7,9 @@ and what the runtime actually does when a provider is blocked.
 ## 1. Overview
 
 Peak hours are configured **per provider**. New requests are refused inside a
-peak window unless an operator pause is active. A pause temporarily suspends
-peak-hours enforcement and allows requests. Already-started streams are never
-interrupted; each subsequent provider request is checked again.
+peak window unless an operator pause is active. Requests recheck peak hours
+before and after waiting for a provider slot; already-started streams are never
+interrupted, and each subsequent request is checked again.
 
 Key properties:
 
@@ -158,8 +158,11 @@ no cron, and no background writer.
   or is **outside any peak window**, and when the band never ends.
 - Passing a duration again **replaces** an earlier pause; it never extends or
   errors.
-- Expiry needs no background job: the next status evaluation simply observes
-  that `paused_until` has passed.
+- Expiry needs no background job: the next status evaluation observes the
+  passed deadline. A pause written to a scope materializes the effective
+  schedule there, so local windows still apply after pause expiry.
+- `resume` clears only `paused_until`; the stored schedule remains. Explicit
+  local off (`peak_hours: null`) suppresses the inherited global schedule.
 - The **settings lock applies** to these writes like any other config write —
   there is no hidden unlock path for pausing.
 
@@ -174,13 +177,19 @@ window the pause changes nothing.
 
 ## 6. Runtime behaviour
 
-The runtime gate is **pre-flight only**: it applies to **new provider
-requests** (the `buildCall` pre-check plus the summarize/sub-agent pre-checks).
-A window opening mid-turn **never aborts a running stream**; the old mid-turn
-watcher was removed. Already-started streams are never interrupted by a
-window boundary or a pause.
+The runtime gate checks **new provider requests** at pre-flight and again
+immediately after they acquire a concurrency slot. The second check catches a
+window that opened while the request waited; refusal releases the acquired
+slot. The `buildCall` and summarize/sub-agent pre-checks also apply. A window
+opening mid-turn never aborts a running stream; the old mid-turn watcher was
+removed. Already-started streams are never interrupted by a window boundary or
+a pause.
 
-- New provider requests are refused pre-flight with a typed `PeakHoursError`;
+- `rush ping` also waits for a configured provider concurrency slot. The wait
+  notice is written to stderr, and time spent queued counts toward the ping
+  timeout; the `peak_hours` label in ping output is informational only and does
+  not gate the diagnostic request.
+- New provider requests are refused with a typed `PeakHoursError`;
   the refusal text always contains the stable marker `is in peak hours (` for
   tooling and fallback automation to match. A fully blocked week reports
   **"no scheduled reopen"** — never a `0001` date or an invented `00:00`.

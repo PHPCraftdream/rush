@@ -32,6 +32,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/callbeat"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage/requestlimit"
 	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/config"
 	modeluse "github.com/PHPCraftdream/rush/internal/serve/cmd/modelctl/models/use"
@@ -261,6 +262,7 @@ func runPing(cmd *cobra.Command, a *app.App, modelType config.SelectedModelType,
 	defer cancel()
 
 	// Attribute this ping's model calls in the heartbeat snapshot.
+	ctx = agentcall.WithRateLimitNotifySink(ctx, cmd.ErrOrStderr())
 	ctx = heartbeat.WithContext(ctx, heartbeat.Context{
 		SessionID: "ping",
 		Purpose:   heartbeat.PurposePing,
@@ -502,7 +504,11 @@ func buildPingProvider(ctx context.Context, store *config.ConfigStore, cfg *conf
 	if err != nil {
 		return nil, err
 	}
-	return callbeat.NewHeartbeatProvider(responsesws.AdmitAndWrapProvider(p, cfg, providerCfg)), nil
+	limit := 0
+	if cfg != nil && cfg.Options != nil {
+		limit = cfg.Options.MaxConcurrentRequests[providerCfg.ID]
+	}
+	return requestlimit.NewProvider(callbeat.NewHeartbeatProvider(responsesws.AdmitAndWrapProvider(p, cfg, providerCfg)), providerCfg.ID, string(providerCfg.Type), limit), nil
 }
 
 // buildPingProviderRaw constructs a provider for the ping request.

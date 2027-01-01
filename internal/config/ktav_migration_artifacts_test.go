@@ -258,6 +258,8 @@ func TestKtavArtifactCacheMTimePreserved(t *testing.T) {
 	require.NoError(t, os.Chtimes(providers, old, old))
 	sourceAge, ageErr := catalogsrc.NewCache[map[string]any](providers).Age()
 	require.NoError(t, ageErr)
+	// Compared here: the migration itself may take longer than the tolerance.
+	require.WithinDuration(t, old, time.Now().Add(-sourceAge), 2*time.Second)
 
 	require.NoError(t, migrateKtavArtifact(context.Background(), providers, dir))
 
@@ -276,7 +278,6 @@ func TestKtavArtifactCacheMTimePreserved(t *testing.T) {
 	convertedAge, ageErr := catalogsrc.NewCache[map[string]any](providers).Age()
 	require.NoError(t, ageErr)
 	require.WithinDuration(t, old, time.Now().Add(-convertedAge), 2*time.Second, "Age() must be unchanged by conversion")
-	require.WithinDuration(t, old, time.Now().Add(-sourceAge), 2*time.Second)
 }
 
 func TestKtavArtifactCatalogFetchedAtUntouched(t *testing.T) {

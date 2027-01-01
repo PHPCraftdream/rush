@@ -747,6 +747,11 @@ func TestParsePeakPauseDuration(t *testing.T) {
 		{"zero duration", "0s", time.Time{}, true},
 		{"negative duration", "-1h", time.Time{}, true},
 		{"over the cap", "8d", time.Time{}, true},
+		{"small excess", "7d1s", time.Time{}, true},
+		{"overflowing day count", "213504d", time.Time{}, true},
+		{"summed day overflow", "7d7d", time.Time{}, true},
+		{"day and max duration", "1d9223372036854775807ns", time.Time{}, true},
+
 		{"absolute in the past", now.Add(-time.Hour).Format(time.RFC3339), time.Time{}, true},
 		{"absolute beyond the cap", now.Add(8 * 24 * time.Hour).Format(time.RFC3339), time.Time{}, true},
 		{"garbage", "garbage", time.Time{}, true},

@@ -45,12 +45,19 @@ func CheckPeakHours(providerCfg config.ProviderConfig) error {
 	return checkPeakHours(providerCfg)
 }
 
+func CheckPeakHoursAt(providerCfg config.ProviderConfig, now time.Time) error {
+	return checkPeakHoursAt(providerCfg, now)
+}
+
 func checkPeakHours(providerCfg config.ProviderConfig) error {
+	return checkPeakHoursAt(providerCfg, time.Now())
+}
+
+func checkPeakHoursAt(providerCfg config.ProviderConfig, now time.Time) error {
 	ph := providerCfg.PeakHours
 	if ph == nil || ph.IsOff() {
 		return nil
 	}
-	now := time.Now()
 	st := ph.Status(now)
 	if !st.Blocked {
 		return nil
@@ -82,7 +89,7 @@ func checkPeakHours(providerCfg config.ProviderConfig) error {
 	if !e.ReopensAt.IsZero() {
 		args = append(args,
 			"available_again", e.ReopensAt.Format("15:04"),
-			"in", time.Until(e.ReopensAt).Round(time.Minute).String(),
+			"in", e.ReopensAt.Sub(now).Round(time.Minute).String(),
 		)
 	}
 	if st.Timezone != "" {
@@ -212,21 +219,36 @@ type PeakHoursRequestGateHost interface {
 
 type PeakHoursRequestGateComponent struct {
 	host PeakHoursRequestGateHost
+	now  func() time.Time
 }
 
-func NewPeakHoursRequestGateComponent(host PeakHoursRequestGateHost) *PeakHoursRequestGateComponent {
-	return &PeakHoursRequestGateComponent{host: host}
+func NewPeakHoursRequestGateComponent(host PeakHoursRequestGateHost, clocks ...func() time.Time) *PeakHoursRequestGateComponent {
+	now := time.Now
+	if len(clocks) > 0 && clocks[0] != nil {
+		now = clocks[0]
+	}
+	return &PeakHoursRequestGateComponent{host: host, now: now}
+}
+
+func (g *PeakHoursRequestGateComponent) CheckPeakHoursRequest(ctx context.Context, pc config.ProviderConfig) error {
+	if opts := g.host.CallOptionsFrom(ctx); opts != nil && opts.AllowPeakHours {
+		return nil
+	}
+	now := g.now()
+	if pc.ID == "" {
+		return checkPeakHoursAt(pc, now)
+	}
+	if live, ok := g.host.(interface {
+		CheckLivePeakHoursAt(string, time.Time) error
+	}); ok {
+		return live.CheckLivePeakHoursAt(pc.ID, now)
+	}
+	return g.host.CheckLivePeakHours(pc.ID)
 }
 
 func (g *PeakHoursRequestGateComponent) WithPeakHoursRequestGate(provider fantasy.Provider, pc config.ProviderConfig) fantasy.Provider {
 	return &peakHoursRequestProvider{Provider: provider, check: func(ctx context.Context) error {
-		if opts := g.host.CallOptionsFrom(ctx); opts != nil && opts.AllowPeakHours {
-			return nil
-		}
-		if pc.ID == "" {
-			return checkPeakHours(pc)
-		}
-		return g.host.CheckLivePeakHours(pc.ID)
+		return g.CheckPeakHoursRequest(ctx, pc)
 	}}
 }
 

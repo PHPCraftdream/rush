@@ -2,16 +2,125 @@ package agent
 
 import (
 	"context"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	usagepolicy "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/machinelock"
 	"github.com/stretchr/testify/require"
 )
+
+// Revert check: change `if m.postAcquire != nil` to `if false` in acquire.
+func TestPeakRequestGateRechecksAfterSlotGrantAllMethods(t *testing.T) {
+	hbIsolate(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	coord, _ := newControlCoordinator(t)
+	start := time.Date(2027, time.January, 1, 11, 59, 0, 0, time.UTC)
+	var clock atomic.Int64
+	clock.Store(start.UnixNano())
+	var requests atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer server.Close()
+	// On disk: the slot files change the folder, so the check reloads the config.
+	require.NoError(t, os.MkdirAll(filepath.Dir(config.GlobalConfigData()), 0o700))
+	require.NoError(t, os.WriteFile(config.GlobalConfigData(), fmt.Appendf(nil, `{
+		"options": {"max_concurrent_requests": {"peak-queue-probe": 1}},
+		"providers": {"peak-queue-probe": {
+			"type": "openai", "api_key": "fixture", "base_url": %q, "models": [{"id": "fixture"}],
+			"peak_hours": {"timezone": "UTC", "windows": [{"start": "12:00", "end": "13:00"}]}
+		}}
+	}`, server.URL), 0o600))
+	require.NoError(t, coord.cfg.ReloadFromDisk(ctx))
+	providerCfg, ok := coord.cfg.Config().Providers.Get("peak-queue-probe")
+	require.True(t, ok)
+	provider, err := coord.buildProviderWithValuesAndAuth(coord.cfg.Config(), providerCfg, config.SelectedModel{Model: "fixture"}, false, "fixture", server.URL, false, providerCfg.ID, func() time.Time { return time.Unix(0, clock.Load()) })
+	require.NoError(t, err)
+	model, err := provider.LanguageModel(ctx, "fixture")
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name string
+		run  func(context.Context, fantasy.LanguageModel) error
+	}{
+		{"generate", func(ctx context.Context, m fantasy.LanguageModel) error {
+			_, err := m.Generate(ctx, fantasy.Call{})
+			return err
+		}},
+		{"stream", func(ctx context.Context, m fantasy.LanguageModel) error {
+			_, err := m.Stream(ctx, fantasy.Call{})
+			return err
+		}},
+		{"generate object", func(ctx context.Context, m fantasy.LanguageModel) error {
+			_, err := m.GenerateObject(ctx, fantasy.ObjectCall{})
+			return err
+		}},
+		{"stream object", func(ctx context.Context, m fantasy.LanguageModel) error {
+			_, err := m.StreamObject(ctx, fantasy.ObjectCall{})
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock.Store(start.UnixNano())
+			held, err := machinelock.AcquireRequestSlot(ctx, filepath.Dir(config.GlobalConfigData()), providerCfg.ID, 1, nil, nil)
+			require.NoError(t, err)
+			defer func() {
+				if held != nil {
+					held()
+				}
+			}()
+			waiting := make(chan struct{}, 1)
+			finished := make(chan error, 1)
+			modelCtx := agentcall.WithRateLimitNotifySink(ctx, peakWaitSink(waiting))
+			go func() { finished <- tc.run(modelCtx, model) }()
+			select {
+			case <-waiting:
+			case <-ctx.Done():
+				t.Fatal("request did not wait for the occupied provider slot")
+			}
+			clock.Store(start.Add(2 * time.Minute).UnixNano())
+			held()
+			held = nil
+			select {
+			case err := <-finished:
+				require.ErrorIs(t, err, errProviderPeakHours)
+			case <-ctx.Done():
+				t.Fatal("request did not finish after the held slot was released")
+			}
+			release, err := machinelock.AcquireRequestSlot(ctx, filepath.Dir(config.GlobalConfigData()), providerCfg.ID, 1, nil, nil)
+			require.NoError(t, err, "a refused request must release its slot")
+			if release != nil {
+				release()
+			}
+		})
+	}
+	require.Zero(t, requests.Load(), "queued requests denied by peak hours must not reach the local endpoint")
+}
+
+type peakWaitWriter chan struct{}
+
+func peakWaitSink(ch chan struct{}) io.Writer { return peakWaitWriter(ch) }
+
+func (w peakWaitWriter) Write(p []byte) (int, error) {
+	select {
+	case w <- struct{}{}:
+	default:
+	}
+	return len(p), nil
+}
 
 func TestPeakRequestGateRejectsEveryNewModelCallBeforeUpstream(t *testing.T) {
 	hbIsolate(t)

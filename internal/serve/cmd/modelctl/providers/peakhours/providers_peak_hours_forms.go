@@ -327,6 +327,8 @@ rush providers peak-hours clear zai --local
 	},
 }
 
+var peakHoursNow = time.Now
+
 var peakHoursPauseCmd = &cobra.Command{
 	Use:   "pause <id> [<duration-or-rfc3339>]",
 	Args:  cobra.RangeArgs(1, 2),
@@ -348,7 +350,7 @@ rush providers peak-hours pause zai
 			return err
 		}
 		id := args[0]
-		now := time.Now()
+		now := peakHoursNow()
 
 		a, err := cmdkit.SetupAppLite(cmd)
 		if err != nil {
@@ -385,10 +387,13 @@ rush providers peak-hours pause zai
 			return err
 		}
 		// Pause writes the effective policy into the chosen scope: when
-		// the target scope has no entry, the merged effective policy (a
-		// legacy window converted to the weekly form) is copied for consistency.
+		// the target scope has no complete window of its own, the merged
+		// effective policy (a legacy window converted to the weekly form) is copied.
 		pol := peakTargetPolicy(entry, p.PeakHours.EffectiveMessage())
-		if entry == nil && p.PeakHours != nil {
+		if entry != nil && entry.Legacy != nil && (entry.Legacy.Start == "") != (entry.Legacy.End == "") {
+			pol.Windows = nil // the other half is inherited
+		}
+		if len(pol.Windows) == 0 && p.PeakHours != nil {
 			if conv := p.PeakHours.AsPolicy(); conv != nil {
 				pol = conv
 			}
