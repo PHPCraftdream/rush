@@ -1,17 +1,5 @@
-// Per-call credential isolation for the embeddable SDK
-// (sdk.Client.RunWithCredentials): the wire types an embedder uses to
-// hand Rush a tenant's own provider credentials for exactly one call,
-// and the coordinator path that builds ad-hoc provider clients from
-// them instead of reading the shared config/session state.
-//
-// Threading model in one paragraph: RunWithCredentials resolves the
-// turn's smart/fast Models from the CredentialSet — never touching
-// c.currentAgent's shared model values or the model cache — and pins
-// them onto the SessionAgentCall through the same resolvedOverrides.pin
-// path RunWithOverrides uses. The CredentialSet itself rides the call's
-// context so sub-agent spawns inside the turn (runSubAgent) build their
-// own ad-hoc model from the SAME tenant credentials. Every ad-hoc
-// provider client is built fresh per call and never cached.
+// Per-call credential isolation for embedded SDK calls: resolve tenant models
+// and build uncached provider clients without shared config state.
 package agent
 
 import (
@@ -77,18 +65,9 @@ type credentialRunner interface {
 
 var _ credentialRunner = (*coordinator)(nil)
 
-// RunWithCredentials is like Run but resolves this call's smart/fast
-// models — and any sub-agent spawn's worker model inside the turn —
-// from the given CredentialSet instead of config/session state.
-// Uncovered smart/fast roles are a hard error before any provider
-// traffic unless creds.AllowConfiguredRoleFallback is set (see
-// CredentialSet).
-// Built for the embeddable SDK's concurrent multi-tenant story:
-// several RunWithCredentials calls may be in flight on ONE coordinator,
-// each fully isolated by its own credentials. Nothing here touches the
-// coordinator's shared model values, the model cache, or any other
-// call's state, and every ad-hoc provider client is built fresh per
-// call (never cached).
+// RunWithCredentials resolves this call's smart/fast models and sub-agent
+// worker model from creds, isolated from config/session state. Uncovered
+// roles fail before provider traffic unless configured fallback is allowed.
 func (c *coordinator) RunWithCredentials(ctx context.Context, sessionID, prompt string, creds *CredentialSet, attachments ...message.Attachment) (*fantasy.AgentResult, error) {
 	// R12-H2a round 2: resolution builds this call's toolset into the
 	// trusted call state's build-resource scope before runInternal runs, so
@@ -660,7 +639,7 @@ func (c *coordinator) buildProviderWithValues(cfg *config.Config, providerCfg co
 // inner half comes from the child component, then the result is wrapped
 // exactly once in the heartbeat provider, the request limit of gateProviderID
 // and the peak-hours gate.
-func (c *coordinator) buildProviderWithValuesAndAuth(cfg *config.Config, providerCfg config.ProviderConfig, model config.SelectedModel, isSubAgent bool, apiKey, baseURL string, allowAmbientAuth bool, gateProviderID string) (fantasy.Provider, error) {
+func (c *coordinator) buildProviderWithValuesAndAuth(cfg *config.Config, providerCfg config.ProviderConfig, model config.SelectedModel, isSubAgent bool, apiKey, baseURL string, allowAmbientAuth bool, gateProviderID string, clocks ...func() time.Time) (fantasy.Provider, error) {
 	p, err := newProviderBuildComponent(c).BuildProviderWithValuesInner(cfg, providerCfg, model, isSubAgent, apiKey, baseURL, allowAmbientAuth)
 	if err != nil {
 		return nil, err
@@ -670,7 +649,11 @@ func (c *coordinator) buildProviderWithValuesAndAuth(cfg *config.Config, provide
 	if cfg != nil && cfg.Options != nil {
 		limit = cfg.Options.MaxConcurrentRequests[gateProviderID]
 	}
-	return c.withPeakHoursRequestGate(requestlimit.NewProvider(callbeat.NewHeartbeatProvider(p), gateProviderID, string(providerCfg.Type), limit), providerCfg), nil
+	peakGate := usage.NewPeakHoursRequestGateComponent(c, clocks...)
+	limited := requestlimit.NewProvider(callbeat.NewHeartbeatProvider(p), gateProviderID, string(providerCfg.Type), limit, func(ctx context.Context) error {
+		return peakGate.CheckPeakHoursRequest(ctx, providerCfg)
+	})
+	return peakGate.WithPeakHoursRequestGate(limited, providerCfg), nil
 }
 
 func (c *coordinator) withPeakHoursRequestGate(provider fantasy.Provider, pc config.ProviderConfig) fantasy.Provider {
@@ -730,6 +713,10 @@ func (c *coordinator) refreshAfterUnauthorized(ctx context.Context, providerID s
 // long-running agents in one process can observe peak_hours edits made by the
 // web UI or CLI in another process.
 func (c *coordinator) checkLivePeakHours(providerID string) error {
+	return c.checkLivePeakHoursAt(providerID, time.Now())
+}
+
+func (c *coordinator) checkLivePeakHoursAt(providerID string, now time.Time) error {
 	if c == nil || c.cfg == nil || providerID == "" {
 		return nil
 	}
@@ -748,7 +735,7 @@ func (c *coordinator) checkLivePeakHours(providerID string) error {
 	if !ok {
 		return nil
 	}
-	return checkPeakHours(pc)
+	return usage.CheckPeakHoursAt(pc, now)
 }
 
 func checkPeakHours(providerCfg config.ProviderConfig) error {
@@ -781,6 +768,10 @@ func hasRefreshableCredential(providerCfg config.ProviderConfig) bool {
 
 func (c *coordinator) CheckLivePeakHours(providerID string) error {
 	return c.checkLivePeakHours(providerID)
+}
+
+func (c *coordinator) CheckLivePeakHoursAt(providerID string, now time.Time) error {
+	return c.checkLivePeakHoursAt(providerID, now)
 }
 
 // coordinatorProviderHost is the root-side port adapter for the provider

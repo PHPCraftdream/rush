@@ -594,6 +594,29 @@ func TestNextCallReconnectsAfterFailedRenewal(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// One-line break: pacing after success blocks the next failed-session reconnect.
+func TestSuccessfulReconnectDoesNotPaceLaterFailure(t *testing.T) {
+	const name = "reconnect-success-not-paced"
+	url, down, _ := switchableServer(t)
+	down.Store(true)
+	store := persistedMCPStore(t, name, url, false)
+	owner, err := Acquire()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, owner.Close(context.Background())) }()
+	require.Error(t, owner.InitializeSingle(context.Background(), name, store))
+
+	down.Store(false)
+	_, err = owner.RunTool(context.Background(), store, name, "quick", "{}")
+	require.NoError(t, err)
+
+	down.Store(true)
+	_, err = owner.RunTool(context.Background(), store, name, "quick", "{}")
+	require.Error(t, err)
+	down.Store(false)
+	_, err = owner.RunTool(context.Background(), store, name, "quick", "{}")
+	require.NoError(t, err)
+}
+
 func TestReconnectAfterFailedStartIsPaced(t *testing.T) {
 	const name = "reconnect-paced"
 	url, down, refused := switchableServer(t)

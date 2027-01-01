@@ -260,6 +260,59 @@ func TestPinnedOrphanToolResultMediaReachesOnlyVisionModels(t *testing.T) {
 	}
 }
 
+// Breaking line: omitting media.Text drops the spill path during provider conversion.
+func TestToolResultSpillPathSurvivesReplayAndMediaWorkaround(t *testing.T) {
+	t.Parallel()
+
+	spillPath := "[output saved to file: artifacts/report.txt (30001 bytes)]"
+	stored := message.Message{Role: message.Tool, Parts: []message.ContentPart{message.ToolResult{
+		ToolCallID: "spill-call", Name: "view", Content: spillPath,
+		Data: "aGVsbG8=", MIMEType: "image/png",
+	}}}
+	messages := stored.ToAIMessage()
+	require.Len(t, messages, 1)
+
+	for _, supportsImages := range []bool{true, false} {
+		converted := (PromptComponent{}).WorkaroundProviderMediaLimitations(messages, agentcall.Model{
+			ModelCfg:   config.SelectedModel{Provider: "openai"},
+			CatwalkCfg: catwalk.Model{SupportsImages: supportsImages},
+		})
+		tool := converted[0]
+		require.Equal(t, fantasy.MessageRoleTool, tool.Role)
+		require.Len(t, tool.Content, 1)
+		result, ok := fantasy.AsMessagePart[fantasy.ToolResultPart](tool.Content[0])
+		require.True(t, ok)
+		text, ok := fantasy.AsToolResultOutputType[fantasy.ToolResultOutputContentText](result.Output)
+		require.True(t, ok)
+		require.Equal(t, 1, strings.Count(text.Text, spillPath))
+		if supportsImages {
+			require.Len(t, converted, 2)
+			file, ok := fantasy.AsMessagePart[fantasy.FilePart](converted[1].Content[1])
+			require.True(t, ok)
+			require.Equal(t, "hello", string(file.Data))
+		} else {
+			require.Len(t, converted, 1)
+			require.Contains(t, text.Text, "not supported by this model")
+		}
+	}
+
+	invalid := []fantasy.Message{{Role: fantasy.MessageRoleTool, Content: []fantasy.MessagePart{
+		fantasy.ToolResultPart{ToolCallID: "bad-media", Output: fantasy.ToolResultOutputContentMedia{
+			Text: spillPath, Data: "invalid!", MediaType: "image/png",
+		}},
+	}}}
+	converted := (PromptComponent{}).WorkaroundProviderMediaLimitations(invalid, agentcall.Model{
+		ModelCfg:   config.SelectedModel{Provider: "openai"},
+		CatwalkCfg: catwalk.Model{SupportsImages: true},
+	})
+	require.Len(t, converted, 1)
+	result, ok := fantasy.AsMessagePart[fantasy.ToolResultPart](converted[0].Content[0])
+	require.True(t, ok)
+	text, ok := fantasy.AsToolResultOutputType[fantasy.ToolResultOutputContentText](result.Output)
+	require.True(t, ok)
+	require.Equal(t, spillPath+"\n[Image/media content could not be loaded]", text.Text)
+}
+
 // Breaking edit: remove synthetic tool results for a pinned assistant call.
 func TestPreparePromptStillSynthesizesMissingCallResults(t *testing.T) {
 	t.Parallel()

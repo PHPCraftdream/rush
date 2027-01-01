@@ -212,8 +212,12 @@ func handleRemoveRecentModel(a *appPkg.App, c *hub.Client, msg wirePkg.WSMessage
 		return
 	}
 	modelType := config.SelectedModelType(p.ModelType)
-	if err := store.RemoveRecentModel(config.ScopeGlobal, modelType, config.SelectedModel{Provider: p.Provider, Model: p.Model}); err != nil {
-		slog.Warn("ws: failed to remove recent model", "err", err)
+	// The shown list merges both scopes, so the entry leaves both.
+	for _, scope := range []config.Scope{config.ScopeGlobal, config.ScopeWorkspace} {
+		if err := store.RemoveRecentModel(scope, modelType, config.SelectedModel{Provider: p.Provider, Model: p.Model}); err != nil {
+			c.Reply(msg.ID, wirePkg.EventError, nil, err.Error())
+			return
+		}
 	}
 	if wire, ok := buildConfigWire(a); ok {
 		c.Hub().Broadcast(wirePkg.EventConfig, wire)
@@ -396,11 +400,21 @@ func handleSetScopedModel(a *appPkg.App, c *hub.Client, msg wirePkg.WSMessage) {
 		c.Reply(msg.ID, wirePkg.EventError, nil, "provider and model are required")
 		return
 	}
-	if err := store.UpdatePreferredModelWithAuthority(scope, slot, config.SelectedModel{
+	modelsAtScope, err := store.ReadAllModelsAtScope(scope)
+	if err != nil {
+		c.Reply(msg.ID, wirePkg.EventError, nil, err.Error())
+		return
+	}
+	model := config.SelectedModel{
 		Provider:        p.Provider,
 		Model:           p.Model,
 		ReasoningEffort: p.ReasoningEffort,
-	}, c.SettingsWriteAuthority()); err != nil {
+	}
+	if existing := modelsAtScope[slot]; existing != nil && existing.Provider == p.Provider && existing.Model == p.Model {
+		model = *existing
+		model.ReasoningEffort = p.ReasoningEffort
+	}
+	if err := store.UpdatePreferredModelWithAuthority(scope, slot, model, c.SettingsWriteAuthority()); err != nil {
 		c.Reply(msg.ID, wirePkg.EventError, nil, err.Error())
 		return
 	}

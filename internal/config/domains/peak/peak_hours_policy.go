@@ -495,7 +495,15 @@ func parsePeakPauseRelative(s, spec string) (time.Duration, error) {
 			if err != nil {
 				return 0, fmt.Errorf("peak pause %q: invalid day count %q", spec, part)
 			}
-			total += time.Duration(days) * 24 * time.Hour
+			dayDuration := 24 * time.Hour
+			if days > uint64(PeakPauseMaxWindow/dayDuration) {
+				return 0, fmt.Errorf("peak pause %q: extends beyond the %s maximum window", spec, PeakPauseMaxWindow)
+			}
+			addition := time.Duration(days) * dayDuration
+			if addition > PeakPauseMaxWindow-total {
+				return 0, fmt.Errorf("peak pause %q: extends beyond the %s maximum window", spec, PeakPauseMaxWindow)
+			}
+			total += addition
 			continue
 		}
 		if part == "" {
@@ -504,6 +512,9 @@ func parsePeakPauseRelative(s, spec string) (time.Duration, error) {
 		rest, err := time.ParseDuration(part)
 		if err != nil {
 			return 0, fmt.Errorf("peak pause %q: %w", spec, err)
+		}
+		if rest > 0 && rest > PeakPauseMaxWindow-total {
+			return 0, fmt.Errorf("peak pause %q: extends beyond the %s maximum window", spec, PeakPauseMaxWindow)
 		}
 		total += rest
 	}

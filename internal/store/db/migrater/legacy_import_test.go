@@ -574,6 +574,103 @@ func TestLegacyImportRefusesUnknownColumns(t *testing.T) {
 	legacyImportNoArtifacts(t, dataDir)
 }
 
+func TestLegacyImportPreservesUpdatedAtAcrossPrivateMigrations(t *testing.T) {
+	t.Parallel()
+	dataDir := t.TempDir()
+	legacy := storepath.DataDirPath(dataDir, storepath.LegacyFilename)
+	conn := openTestDB(t, legacy)
+	require.NoError(t, ApplyLocked(t.Context(), conn, "", legacyImportLegacyFSUpTo(t, 20260816000002), MigrateOptions{MayMigrate: true}))
+	for _, stmt := range []string{
+		`INSERT INTO sessions (id,title,updated_at,created_at,cost,parent_session_id) VALUES ('old-root','root',1700000000,1700000000,10,NULL)`,
+		`INSERT INTO sessions (id,title,updated_at,created_at,cost,parent_session_id) VALUES ('old-child','child',1700001000,1700001000,1,'old-root')`,
+		`INSERT INTO sessions (id,title,updated_at,created_at,cost,parent_session_id) VALUES ('message-root','message root',1700002000,1700002000,0,NULL)`,
+		`INSERT INTO messages (id,session_id,role,parts,created_at,updated_at) VALUES ('old-message','message-root','user','[]',1700000000,1700000500)`,
+		`INSERT INTO files (id,session_id,path,content,version,created_at,updated_at) VALUES ('old-file','old-root','old.txt','data',1,1700000000,1700000600)`,
+	} {
+		_, err := conn.ExecContext(t.Context(), stmt)
+		require.NoError(t, err, stmt)
+	}
+	// Removing disableLegacyTimestampTriggers alters migrated timestamps.
+	readUpdatedAt := func(query, id string) int64 {
+		var updated int64
+		require.NoError(t, conn.QueryRowContext(t.Context(), query, id).Scan(&updated), id)
+		return updated
+	}
+	rootUpdated := readUpdatedAt(`SELECT updated_at FROM sessions WHERE id = ?`, "old-root")
+	childUpdated := readUpdatedAt(`SELECT updated_at FROM sessions WHERE id = ?`, "old-child")
+	messageRootUpdated := readUpdatedAt(`SELECT updated_at FROM sessions WHERE id = ?`, "message-root")
+	messageUpdated := readUpdatedAt(`SELECT updated_at FROM messages WHERE id = ?`, "old-message")
+	fileUpdated := readUpdatedAt(`SELECT updated_at FROM files WHERE id = ?`, "old-file")
+	require.NoError(t, conn.Close())
+	before := legacyImportHashes(t, legacy)
+	result, err := ImportLegacyStore(t.Context(), dataDir, LegacyImportOptions{Schema: legacyImportSchema(t)})
+	require.NoError(t, err)
+	require.Equal(t, LegacyImportImported, result.Status)
+	require.Equal(t, before, legacyImportHashes(t, legacy))
+	fresh := openTestDB(t, storepath.StoreV1Path(dataDir))
+	defer fresh.Close()
+	compareUpdatedAt := func(query, id string, want int64) {
+		var got int64
+		require.NoError(t, fresh.QueryRowContext(t.Context(), query, id).Scan(&got), id)
+		require.Equal(t, want, got, id)
+	}
+	compareUpdatedAt(`SELECT updated_at FROM sessions WHERE id = ?`, "old-root", rootUpdated)
+	compareUpdatedAt(`SELECT updated_at FROM sessions WHERE id = ?`, "old-child", childUpdated)
+	compareUpdatedAt(`SELECT updated_at FROM sessions WHERE id = ?`, "message-root", messageRootUpdated)
+	compareUpdatedAt(`SELECT updated_at FROM messages WHERE id = ?`, "old-message", messageUpdated)
+	compareUpdatedAt(`SELECT updated_at FROM files WHERE id = ?`, "old-file", fileUpdated)
+}
+
+func TestLegacyImportRefusesDestinationSidecars(t *testing.T) {
+	t.Parallel()
+	for _, suffix := range []string{"-wal", "-shm"} {
+		t.Run(suffix, func(t *testing.T) {
+			t.Parallel()
+			dataDir := t.TempDir()
+			legacy, conn := createLegacyFixture(t, dataDir)
+			defer conn.Close()
+			before := legacyImportHashes(t, legacy)
+			dest := storepath.StoreV1Path(dataDir)
+			sidecar := filepath.Join(filepath.Dir(dest), filepath.Base(dest)+suffix)
+			content := []byte("foreign sidecar")
+			require.NoError(t, os.WriteFile(sidecar, content, 0o600))
+			// Removing refuseImportDestinationSidecars permits foreign sidecar reuse.
+			_, err := ImportLegacyStore(t.Context(), dataDir, LegacyImportOptions{Schema: legacyImportSchema(t)})
+			require.ErrorContains(t, err, filepath.Base(dest)+suffix)
+			readBack, readErr := os.ReadFile(sidecar)
+			require.NoError(t, readErr)
+			require.Equal(t, content, readBack)
+			_, err = os.Stat(dest)
+			require.ErrorIs(t, err, os.ErrNotExist)
+			require.Equal(t, before, legacyImportHashes(t, legacy))
+
+			// Without an old database there is nothing to import and nothing to refuse.
+			empty := t.TempDir()
+			require.NoError(t, os.WriteFile(storepath.StoreV1Path(empty)+suffix, content, 0o600))
+			result, err := ImportLegacyStore(t.Context(), empty, LegacyImportOptions{Schema: legacyImportSchema(t)})
+			require.NoError(t, err)
+			require.Equal(t, LegacyImportNoop, result.Status)
+		})
+	}
+}
+
+func TestLegacyImportRejectsMissingMigratedCarriedTable(t *testing.T) {
+	t.Parallel()
+	dataDir := t.TempDir()
+	legacy, conn := createLegacyFixture(t, dataDir)
+	_, err := conn.ExecContext(t.Context(), `DROP TABLE files`)
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
+	before := legacyImportHashes(t, legacy)
+	// Removing the missing-carried-table check accepts a partial recovery.
+	_, err = ImportLegacyStore(t.Context(), dataDir, LegacyImportOptions{Schema: legacyImportSchema(t)})
+	require.ErrorContains(t, err, `missing required carried table "files"`)
+	_, err = os.Stat(storepath.StoreV1Path(dataDir))
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.Equal(t, before, legacyImportHashes(t, legacy))
+	legacyImportNoArtifacts(t, dataDir)
+}
+
 func TestLegacyImportSweepsDebrisFromCrashedRun(t *testing.T) {
 	pimCrashChild() // re-executed crash child: runs the import and exits
 	t.Parallel()
@@ -584,20 +681,34 @@ func TestLegacyImportSweepsDebrisFromCrashedRun(t *testing.T) {
 	dataDir := t.TempDir()
 	_, legacyConn := createLegacyFixture(t, dataDir)
 	t.Cleanup(func() { _ = legacyConn.Close() })
-	staleSnapshot := filepath.Join(dataDir, ".rush-import-snapshot-crashed")
-	staleProbe := filepath.Join(dataDir, ".rush-host-probe-crashed")
-	staleBuilding := filepath.Join(dataDir, ".rush-import-building-crashed.db")
+	staleSnapshot := filepath.Join(dataDir, ".rush-import-snapshot-123")
+	staleBuilding := filepath.Join(dataDir, ".rush-import-building-456.db")
+	wrongKindSnapshot := filepath.Join(dataDir, ".rush-import-snapshot-789")
+	wrongKindBuilding := filepath.Join(dataDir, ".rush-import-building-789.db")
+	manualSnapshot := filepath.Join(dataDir, ".rush-import-snapshot-manual")
+	manualBuilding := filepath.Join(dataDir, ".rush-import-building-manual.db")
+	manualProbe := filepath.Join(dataDir, ".rush-host-probe-manual")
+	// Replacing generatedTempName with prefix checks deletes lookalikes.
 	require.NoError(t, os.Mkdir(staleSnapshot, 0o755))
-	require.NoError(t, os.Mkdir(staleProbe, 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(staleSnapshot, "legacy.db"), []byte("junk"), 0o600))
 	require.NoError(t, os.WriteFile(staleBuilding, []byte("junk"), 0o600))
 	require.NoError(t, os.WriteFile(staleBuilding+"-wal", []byte("junk"), 0o600))
+	require.NoError(t, os.WriteFile(wrongKindSnapshot, []byte("not a generated snapshot directory"), 0o600))
+	require.NoError(t, os.Mkdir(wrongKindBuilding, 0o755))
+	for _, dir := range []string{manualSnapshot, manualProbe} {
+		require.NoError(t, os.Mkdir(dir, 0o755))
+	}
+	require.NoError(t, os.WriteFile(manualBuilding, []byte("manual"), 0o600))
 	result, err := ImportLegacyStore(t.Context(), dataDir, LegacyImportOptions{Schema: legacyImportSchema(t)})
 	require.NoError(t, err)
 	require.Equal(t, LegacyImportImported, result.Status)
-	for _, path := range []string{staleSnapshot, staleProbe, staleBuilding, staleBuilding + "-wal"} {
+	for _, path := range []string{staleSnapshot, staleBuilding, staleBuilding + "-wal"} {
 		_, err := os.Stat(path)
 		require.ErrorIs(t, err, os.ErrNotExist, path)
+	}
+	for _, path := range []string{manualSnapshot, manualBuilding, manualProbe, wrongKindSnapshot, wrongKindBuilding} {
+		_, err := os.Stat(path)
+		require.NoError(t, err, "manual prefix lookalike must remain")
 	}
 }
 

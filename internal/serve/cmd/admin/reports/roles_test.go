@@ -82,11 +82,20 @@ func TestRolesCLISetShowUpdateAndRemove(t *testing.T) {
 	require.NotNil(t, view.Role.Tools, "changing only model/effort must not silently remove the cap")
 	require.Empty(t, *view.Role.Tools)
 
-	output, err = runRolesTestCommand(t, globalPath, "set", "reader", "zai/glm-5.3", "--inherit-tools", "--json")
+	output, err = runRolesTestCommand(t, globalPath, "set", "reader", "zai/glm-5.3", "--inherit-tools", "--think=true", "--json")
 	require.NoError(t, err, output)
 	view = customRoleView{}
 	require.NoError(t, json.Unmarshal([]byte(output), &view))
-	require.Nil(t, view.Role.Tools)
+	// Breaking mutation: omitting selected.Think assignment drops explicit --think=true.
+	require.True(t, view.Role.Think)
+	require.Nil(t, view.Role.Tools, "--inherit-tools must remain preserved")
+
+	output, err = runRolesTestCommand(t, globalPath, "set", "reader", "zai/glm-4.6", "--think=false", "--json")
+	require.NoError(t, err, output)
+	view = customRoleView{}
+	require.NoError(t, json.Unmarshal([]byte(output), &view))
+	require.False(t, view.Role.Think)
+
 	output, err = runRolesTestCommand(t, globalPath, "show", "reader", "--scope", "global", "--json")
 	require.NoError(t, err, output)
 	var shown customRoleView

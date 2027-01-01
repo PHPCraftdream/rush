@@ -151,12 +151,13 @@ func newRolesCmd() *cobra.Command {
 	)
 	set := &cobra.Command{
 		Use: "set <name> <provider/model[@effort]>", Short: "Create or update a custom role", Args: cobra.ExactArgs(2), RunE: runCustomRoleSet,
-		Long: "Create or update a role using the model atom or provider/model@effort syntax.\n" +
+		Long: "Create or update a role using the model atom or provider/model[@effort] syntax.\n" +
 			"Omitting --tools preserves an existing scoped tools list; a new definition has no extra restriction.\n" +
 			"Use --tools '[]' for no tools or --inherit-tools to remove the restriction explicitly.\n" +
 			"Only * and ? are wildcard characters; permissions and ancestor restrictions still apply.",
 	}
 	set.Flags().String("tools", "", "Allowed tool-name patterns as a JSON array; [] denies all tools")
+	set.Flags().Bool("think", false, "Enable or disable model thinking")
 	set.Flags().Bool("inherit-tools", false, "Remove this role's tools field")
 	set.MarkFlagsMutuallyExclusive("tools", "inherit-tools")
 	command.AddCommand(set)
@@ -218,6 +219,9 @@ func runCustomRoleSet(cmd *cobra.Command, args []string) error {
 	})
 	if err != nil {
 		return err
+	}
+	if cmd.Flags().Changed("think") {
+		selected.Think, _ = cmd.Flags().GetBool("think")
 	}
 	if err := config.ValidateCustomRoleSelection(cfg, config.CustomRole{SelectedModel: selected, Tools: patterns}); err != nil {
 		return err

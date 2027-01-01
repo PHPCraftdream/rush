@@ -2,6 +2,7 @@ package toolcore
 
 import (
 	"maps"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -44,7 +45,7 @@ func (in *refInliner) schema(value any) any {
 	case map[string]any:
 		out := make(map[string]any, len(v))
 		ref, isRef := v["$ref"].(string)
-		isRef = isRef && strings.HasPrefix(ref, "#/")
+		isRef = isRef && isLocalPointer(ref)
 		var target map[string]any
 		var known bool
 		if isRef {
@@ -132,13 +133,24 @@ func (in *refInliner) target(ref string) (schema map[string]any, ok bool) {
 	return schema, true
 }
 
+func isLocalPointer(ref string) bool {
+	if !strings.HasPrefix(ref, "#") {
+		return false
+	}
+	return strings.HasPrefix(ref, "#/") || (len(ref) >= 4 && strings.EqualFold(ref[1:4], "%2F"))
+}
+
 // lookup follows a local JSON pointer to a schema.
 func (in *refInliner) lookup(ref string) (any, bool) {
-	if !strings.HasPrefix(ref, "#/") {
+	if !strings.HasPrefix(ref, "#") {
+		return nil, false
+	}
+	pointer, err := url.PathUnescape(ref[1:])
+	if err != nil || !strings.HasPrefix(pointer, "/") {
 		return nil, false
 	}
 	var node any = in.root
-	for _, part := range strings.Split(ref[len("#/"):], "/") {
+	for _, part := range strings.Split(pointer[1:], "/") {
 		switch parent := node.(type) {
 		case map[string]any:
 			node = parent[strings.NewReplacer("~1", "/", "~0", "~").Replace(part)]
@@ -175,9 +187,6 @@ func (in *refInliner) kind(node any) map[string]any {
 				out["items"] = map[string]any{}
 			}
 			return out
-		}
-		if _, ok := definition["properties"]; ok {
-			return map[string]any{"type": "object"}
 		}
 		ref, _ := definition["$ref"].(string)
 		if node, ok = in.lookup(ref); !ok {

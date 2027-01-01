@@ -17,12 +17,17 @@ import (
 
 // NewProvider gates provider calls using the limit from the caller's loaded config.
 // Local CLI providers and unlimited providers are passed through unchanged.
-func NewProvider(inner fantasy.Provider, providerID, providerType string, limit int) fantasy.Provider {
+func NewProvider(inner fantasy.Provider, providerID, providerType string, limit int, postAcquire ...func(context.Context) error) fantasy.Provider {
 	if inner == nil || providerID == "" || cfgmodel.IsLocalCLIProvider(providerID, providerType) || limit <= 0 {
 		return inner
 	}
+	var admission func(context.Context) error
+	if len(postAcquire) > 0 {
+		admission = postAcquire[0]
+	}
 	return &provider{
 		inner: inner, id: providerID, root: filepath.Dir(config.GlobalConfigData()), limit: limit,
+		postAcquire: admission,
 		onWait: func(ctx context.Context, id string) {
 			if sink := agentcall.RateLimitNotifySinkFrom(ctx); sink != nil {
 				fmt.Fprintf(sink, "Waiting for provider %s request slot...\n", id)
@@ -38,12 +43,13 @@ func NewProvider(inner fantasy.Provider, providerID, providerType string, limit 
 }
 
 type provider struct {
-	inner  fantasy.Provider
-	id     string
-	root   string
-	limit  int
-	onWait func(context.Context, string)
-	onPoll func(context.Context)
+	inner       fantasy.Provider
+	id          string
+	root        string
+	limit       int
+	postAcquire func(context.Context) error
+	onWait      func(context.Context, string)
+	onPoll      func(context.Context)
 }
 
 func (p *provider) Name() string { return p.inner.Name() }
@@ -53,16 +59,17 @@ func (p *provider) LanguageModel(ctx context.Context, modelID string) (fantasy.L
 	if err != nil {
 		return nil, err
 	}
-	return &languageModel{inner: model, id: p.id, root: p.root, limit: p.limit, onWait: p.onWait, onPoll: p.onPoll}, nil
+	return &languageModel{inner: model, id: p.id, root: p.root, limit: p.limit, postAcquire: p.postAcquire, onWait: p.onWait, onPoll: p.onPoll}, nil
 }
 
 type languageModel struct {
-	inner  fantasy.LanguageModel
-	id     string
-	root   string
-	limit  int
-	onWait func(context.Context, string)
-	onPoll func(context.Context)
+	inner       fantasy.LanguageModel
+	id          string
+	root        string
+	limit       int
+	postAcquire func(context.Context) error
+	onWait      func(context.Context, string)
+	onPoll      func(context.Context)
 }
 
 // PinnedConsentAdmission preserves the admission gate from the wrapped model.
@@ -96,7 +103,19 @@ func (m *languageModel) acquire(ctx context.Context) (func(), error) {
 			drainctl.NotifyStallPause(ctx, false)
 		}
 	}()
-	return machinelock.AcquireRequestSlot(ctx, m.root, m.id, m.limit, onWait, poll)
+	release, err := machinelock.AcquireRequestSlot(ctx, m.root, m.id, m.limit, onWait, poll)
+	if err != nil {
+		return nil, err
+	}
+	if m.postAcquire != nil {
+		if err := m.postAcquire(ctx); err != nil {
+			if release != nil {
+				release()
+			}
+			return nil, err
+		}
+	}
+	return release, nil
 }
 
 func requestLease(ctx context.Context, release func()) func() {

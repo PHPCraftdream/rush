@@ -81,6 +81,60 @@ func TestMCPToolPreservesErrorEnvelope(t *testing.T) {
 			require.Equal(t, result.MediaType, response.MediaType)
 		})
 	}
+	// Fails if a model without images gets the note instead of the text.
+	for _, kind := range []string{"image", "audio"} {
+		t.Run(kind+" for a text model", func(t *testing.T) {
+			textCtx := context.WithValue(ctx, SupportsImagesContextKey, false)
+			response, err := tool.Run(textCtx, fantasy.ToolCall{ID: "call", Name: tool.Name(), Input: `{"kind":"` + kind + `"}`})
+			require.NoError(t, err)
+			require.True(t, response.IsError)
+			require.Empty(t, response.Data)
+			require.Contains(t, response.Content, "unchanged\n")
+			require.Contains(t, response.Content, "does not support image data")
+		})
+	}
+}
+
+// Fails if lookup skips one-time URI-fragment unescaping.
+func TestMCPToolInfoUnescapesRefFragmentsBeforePointerSplitting(t *testing.T) {
+	info := (&Tool{mcpName: "refs", tool: &mcp.Tool{Name: "call", InputSchema: map[string]any{
+		"properties": map[string]any{
+			"space":          map[string]any{"$ref": "#/$defs/item%20name"},
+			"encodedPercent": map[string]any{"$ref": "#/$defs/item%2520name"},
+			"plus":           map[string]any{"$ref": "#/$defs/item+name"},
+			"slash":          map[string]any{"$ref": "#/$defs/item%2Fname"},
+		},
+		"$defs": map[string]any{
+			"item name":   map[string]any{"type": "string"},
+			"item%20name": map[string]any{"type": "integer"},
+			"item+name":   map[string]any{"type": "boolean"},
+			"item":        map[string]any{"name": map[string]any{"type": "number"}},
+		},
+	}}}).Info()
+
+	require.Equal(t, map[string]any{"type": "string"}, info.Parameters["space"])
+	require.Equal(t, map[string]any{"type": "integer"}, info.Parameters["encodedPercent"])
+	require.Equal(t, map[string]any{"type": "boolean"}, info.Parameters["plus"])
+	require.Equal(t, map[string]any{"type": "number"}, info.Parameters["slash"])
+}
+
+// Fails if kind infers object from properties on a recursive union.
+func TestMCPToolInfoKeepsRecursiveUnionKinds(t *testing.T) {
+	info := (&Tool{mcpName: "refs", tool: &mcp.Tool{Name: "call", InputSchema: map[string]any{
+		"type":       "object",
+		"properties": map[string]any{"root": map[string]any{"$ref": "#/$defs/node"}},
+		"$defs": map[string]any{"node": map[string]any{
+			"anyOf": []any{
+				map[string]any{"type": "string"},
+				map[string]any{"type": "object"},
+			},
+			"properties": map[string]any{"child": map[string]any{"$ref": "#/$defs/node"}},
+		}},
+	}}}).Info()
+	require.Equal(t, map[string]any{
+		"anyOf":      []any{map[string]any{"type": "string"}, map[string]any{"type": "object"}},
+		"properties": map[string]any{"child": map[string]any{}},
+	}, info.Parameters["root"])
 }
 
 func TestMCPToolInfoInlinesSchemaRefs(t *testing.T) {
