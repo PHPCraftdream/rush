@@ -2,6 +2,9 @@ package message
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -183,4 +186,27 @@ func decodeResponsesReasoningMetadata(data json.RawMessage) (*openai.ResponsesRe
 		return nil, err
 	}
 	return &metadata, nil
+}
+
+// Revision identifies the content of m: every edit changes it.
+func (m *Message) Revision() string {
+	data, err := marshalParts(m.Parts)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// Revisions maps every stored message of a session to its revision.
+func Revisions(ctx context.Context, messages Service, sessionID string) (map[string]string, error) {
+	rows, err := messages.List(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(rows))
+	for _, m := range rows {
+		out[m.ID] = m.Revision()
+	}
+	return out, nil
 }

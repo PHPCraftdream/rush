@@ -342,6 +342,11 @@ func RunSummarizeBody(deps SummarizeBodyDeps, ctx context.Context, sessionID str
 	if err != nil {
 		return fmt.Errorf("failed to get session: %w", err)
 	}
+	// Read before the history: an edit in between only keeps a message too many.
+	revisions, err := message.Revisions(ctx, deps.Messages(), sessionID)
+	if err != nil {
+		return err
+	}
 	msgs, err := deps.GetSessionMessages(ctx, currentSession)
 	if err != nil {
 		return err
@@ -565,7 +570,7 @@ func RunSummarizeBody(deps SummarizeBodyDeps, ctx context.Context, sessionID str
 	// drop the historical non-pinned messages. The summary message itself was
 	// created AFTER the snapshot above so it is not in toDelete.
 	for _, m := range toDelete {
-		if delErr := deps.Messages().DeleteForCompaction(commitCtx, sessionID, m.ID); delErr != nil {
+		if delErr := deps.Messages().DeleteForCompaction(commitCtx, sessionID, m.ID, revisions[m.ID]); delErr != nil {
 			slog.Warn("summarise: failed to delete old message", "id", m.ID, "err", delErr)
 		}
 	}

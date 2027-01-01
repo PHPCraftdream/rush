@@ -155,12 +155,20 @@ func (s *service) SetUsage(ctx context.Context, sessionID string, promptTokens, 
 // `summary_message_id IS NULL`. An empty string and NULL are therefore
 // equivalent for every consumer of this column today. Do not "fix" this
 // without first auditing for a new IS NULL usage.
+//
+// A summary that another client deleted meanwhile is refused: the caller would
+// go on to delete the history it stands for.
 func (s *service) SetSummaryAndUsage(ctx context.Context, sessionID, summaryMessageID string, promptTokens, completionTokens int64) error {
-	if _, err := s.DB.ExecContext(ctx,
-		`UPDATE sessions SET summary_message_id = ?, prompt_tokens = ?, completion_tokens = ?, updated_at = strftime('%s', 'now') WHERE id = ?`,
+	res, err := s.DB.ExecContext(ctx,
+		`UPDATE sessions SET summary_message_id = ?1, prompt_tokens = ?2, completion_tokens = ?3, updated_at = strftime('%s', 'now')
+		WHERE id = ?4 AND (?1 = '' OR EXISTS (SELECT 1 FROM messages WHERE id = ?1 AND session_id = ?4))`,
 		summaryMessageID, promptTokens, completionTokens, sessionID,
-	); err != nil {
+	)
+	if err != nil {
 		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 && summaryMessageID != "" {
+		return errors.Join(errors.New("the summary was deleted while the history was being compacted; nothing was removed"), err)
 	}
 	if sess, err := s.Get(ctx, sessionID); err == nil {
 		s.Publish(pubsub.UpdatedEvent, sess)
