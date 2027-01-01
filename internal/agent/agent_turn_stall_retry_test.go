@@ -25,6 +25,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
 	"github.com/PHPCraftdream/rush/internal/agent/timeoutsummary"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/config/domains/oauth"
 	"github.com/PHPCraftdream/rush/internal/kit/diag/log"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/gorilla/websocket"
@@ -567,9 +568,8 @@ func TestRunTurnIncompleteStreamDrainAfterToolRetried(t *testing.T) {
 	require.Equal(t, 1, fake.count(), "a first-step cut leaves the debt open: the launch gate retries it")
 }
 
-// Break: start refreshSpent with false; the rebuilt call is no Drain any more and has no prompt.
+// Break: start refreshSpent with false; a rebuilt call would be no Drain any more and have no prompt.
 func TestRunTurnDrainRetryLeavesUnauthorizedToItsAccounting(t *testing.T) {
-	t.Setenv("DRAIN_RETRY_KEY", "fresh-key")
 	tool := fantasy.NewAgentTool("probe_tool", "probe", func(context.Context, struct{}, fantasy.ToolCall) (fantasy.ToolResponse, error) {
 		return fantasy.NewTextResponse("probe-result"), nil
 	})
@@ -579,15 +579,20 @@ func TestRunTurnDrainRetryLeavesUnauthorizedToItsAccounting(t *testing.T) {
 		{{Type: fantasy.StreamPartTypeError, Error: &fantasy.ProviderError{StatusCode: http.StatusUnauthorized, Message: "expired"}}},
 	}}
 	f, pinned := newIncompleteStreamFixture(t, fake, tool)
-	pinned.providerCfg.APIKeyTemplate = "$DRAIN_RETRY_KEY"
-	f.coord.cfg.SetProviderRuntimeConfig(pinned.providerCfg.ID, pinned.providerCfg)
+	// Only the ordinary path reads this token: the accounting goes by the config.
+	pinned.providerCfg.OAuthToken = &oauth.Token{AccessToken: "stale", ExpiresAt: time.Now().Add(time.Hour).Unix()}
+	refreshes := 0
+	f.coord.refreshOAuth2TokenFn = func(context.Context, config.ProviderConfig) error {
+		refreshes++
+		return nil
+	}
 	f.sa.coord = f.coord
 	bindBatchNodeFacts(t, f.coord, f.env.conn, f.env.dbDir)
 	seedFixtureJobDebt(t, f.env.conn, f.sessID, "call-"+f.sessID, true)
 
 	_, err := f.coord.runInternal(sessionprompt.WithDrainCall(t.Context()), f.sessID, "", pinned)
 	require.True(t, modelkit.IsUnauthorized(err), "%v", err)
-	require.NotErrorIs(t, err, ErrEmptyPrompt)
+	require.Zero(t, refreshes, "the ordinary refresh must stay out of a Drain")
 	require.Equal(t, 3, fake.count(), "tool step, cut step, one retry")
 }
 
