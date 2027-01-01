@@ -86,9 +86,15 @@ export interface RejectedDraft {
   id: string;
   content: string;
   attachments: WireAttachment[];
+  /** Why the server refused it, when it did. */
+  refusal?: QueueRefusal;
   /** True when the op's outcome was unknown: retrying may duplicate it. */
   uncertain?: boolean;
 }
+
+/** A refusal that the same draft meets again every time; anything else may pass on a retry. */
+export const isPermanentRefusal = (refusal?: { readonly error: string }): boolean =>
+  !!refusal?.error.includes("attachment_cap");
 
 /** What the composer renders for one session. */
 export interface QueueView {

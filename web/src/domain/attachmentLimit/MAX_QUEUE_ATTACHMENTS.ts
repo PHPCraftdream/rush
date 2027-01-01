@@ -1,0 +1,1 @@
+export const MAX_QUEUE_ATTACHMENTS = 10;

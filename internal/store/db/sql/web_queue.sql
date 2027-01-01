@@ -409,8 +409,7 @@ UPDATE web_queue_ops
 SET outcome = ?, settled_at = ?
 WHERE session_id = ? AND item_id = ? AND outcome = 'accepted';
 
--- The pump row will be deleted with the other stop signals; preserve any
--- ordinary lease identity as the possibly-started marker.
+-- Preserve only a claimed execution; a promoted pending row never started.
 -- name: MarkWebQueueStoppedExecutions :execrows
 UPDATE web_queue_items
 SET state = 'executing',
@@ -421,6 +420,7 @@ WHERE web_queue_items.session_id = ? AND web_queue_items.state = 'leased'
       SELECT 1 FROM session_run_queue r
       WHERE r.session_id = web_queue_items.session_id
         AND r.id = web_queue_items.execution_id
+        AND r.status = 'leased'
   );
 
 -- An unconsumed inject and an unconfirmed interrupt never ran; canceled, neither
@@ -457,7 +457,7 @@ SET state = 'canceled', last_error = 'session_stopped',
     revision = revision + 1, updated_at = ?
 WHERE web_queue_items.session_id = ? AND web_queue_items.state = 'pending';
 
--- Any other lease without a matching pump row never started.
+-- Any other lease without a matching claimed pump row never started.
 -- name: CancelWebQueueStoppedLeasedItems :execrows
 UPDATE web_queue_items
 SET state = 'canceled', last_error = 'session_stopped',
@@ -472,6 +472,7 @@ WHERE web_queue_items.session_id = ? AND web_queue_items.state = 'leased'
           SELECT 1 FROM session_run_queue r
           WHERE r.session_id = web_queue_items.session_id
             AND r.id = web_queue_items.execution_id
+            AND r.status = 'leased'
       )
   );
 
