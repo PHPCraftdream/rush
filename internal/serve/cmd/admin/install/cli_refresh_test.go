@@ -8,8 +8,8 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/admin/install/targets"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
 
-	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -18,27 +18,23 @@ import (
 // helpers
 // ---------------------------------------------------------------------------
 
-// runCLIRefreshCmd builds a fresh *cobra.Command carrying the same flags
-// cliRefreshCmd itself registers, parses args into it, and invokes
-// runCLIRefresh directly. Restores the process cwd afterward since
-// cmdkit.ResolveCwd (used in local mode with no [root] arg) calls os.Chdir.
+// runCLIRefreshCmd constructs and executes the public cli-refresh command with its real flag parsing.
 func runCLIRefreshCmd(t *testing.T, args ...string) error {
 	t.Helper()
 	orig, err := os.Getwd()
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		if err := os.Chdir(orig); err != nil {
-			t.Logf("restore cwd: %v", err)
-		}
-	})
-
-	cmd := &cobra.Command{}
-	cmd.Flags().StringP("cwd", "c", "", "")
-	cmd.Flags().BoolP("recursive", "r", false, "")
-	cmd.Flags().Bool("global", false, "")
-	cmd.Flags().Bool("dry-run", false, "")
-	require.NoError(t, cmd.ParseFlags(args))
-	return runCLIRefresh(cmd, cmd.Flags().Args())
+	if err != nil {
+		return err
+	}
+	cmd := NewCliRefreshCmd()
+	cmd.Flags().String("cwd", "", "")
+	cmd.SilenceErrors = true
+	cmd.SilenceUsage = true
+	cmd.SetArgs(args)
+	err = cmd.Execute()
+	if restoreErr := os.Chdir(orig); restoreErr != nil {
+		return restoreErr
+	}
+	return err
 }
 
 // ---------------------------------------------------------------------------
@@ -247,6 +243,49 @@ func TestCLIRefresh_DryRunMakesNoChanges(t *testing.T) {
 	assert.True(t, os.IsNotExist(err))
 	_, err = os.Stat(filepath.Join(dir, ".qwen"))
 	assert.True(t, os.IsNotExist(err))
+}
+
+// Breaking edit: remove migration checking before cleanup in refreshOneDir.
+func TestCLIRefreshPreservesLegacyCommandWhenRushNameIsForeignAndRetries(t *testing.T) {
+	root := t.TempDir()
+	commands := filepath.Join(root, ".claude", "commands")
+	require.NoError(t, os.MkdirAll(commands, 0o755))
+	foreign := []byte("User-owned /rush command\n")
+	foreignPath := filepath.Join(commands, "rush.md")
+	legacy := []byte(legacyClaudeSlashCommandSentinel + "\nprevious working /crush command\n")
+	legacyPath := filepath.Join(commands, "crush.md")
+	require.NoError(t, os.WriteFile(foreignPath, foreign, 0o644))
+	require.NoError(t, os.WriteFile(legacyPath, legacy, 0o644))
+
+	var err error
+	var stdout, stderr string
+	stdout, stderr = cmdtest.CaptureStdoutAndStderr(t, func() {
+		err = runCLIRefreshCmd(t, "--cwd", root)
+	})
+	require.Error(t, err)
+	require.Contains(t, strings.Join(strings.Fields(err.Error()), " "), "incomplete migration")
+	require.Contains(t, strings.Join(strings.Fields(stderr), " "), "skipping")
+	assert.NotContains(t, strings.Join(strings.Fields(stdout), " "), "[claude] refreshed")
+	got, readErr := os.ReadFile(foreignPath)
+	require.NoError(t, readErr)
+	require.Equal(t, foreign, got)
+	got, readErr = os.ReadFile(legacyPath)
+	require.NoError(t, readErr)
+	require.Equal(t, legacy, got)
+
+	require.NoError(t, os.Remove(foreignPath))
+	stdout, stderr = cmdtest.CaptureStdoutAndStderr(t, func() {
+		err = runCLIRefreshCmd(t, "--cwd", root)
+	})
+	require.NoError(t, err)
+	assert.Contains(t, strings.Join(strings.Fields(stdout), " "), "[claude] refreshed")
+	assert.NotContains(t, strings.Join(strings.Fields(stderr), " "), "skipping")
+	if _, statErr := os.Stat(legacyPath); !os.IsNotExist(statErr) {
+		t.Fatalf("legacy /crush command remains after successful retry: %v", statErr)
+	}
+	if _, statErr := os.Stat(foreignPath); statErr != nil {
+		t.Fatalf("new /rush command was not installed after conflict resolution: %v", statErr)
+	}
 }
 
 // Breaking edit: remove a name from claudeCommandFiles, or plan a write for identical bytes.

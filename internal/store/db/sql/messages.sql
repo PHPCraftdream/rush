@@ -153,11 +153,13 @@ WHERE id = ?
 -- name: DeleteMessageForCompaction :execrows
 -- Compaction candidates may have been pinned after the caller selected them.
 -- Keep both the pin check and the existing terminal-write guard inside this
--- DELETE so a late pin cannot be lost between a read and deletion.
+-- DELETE so a late pin cannot be lost between a read and deletion. parts is the
+-- content the caller has just compared with the one it summarized.
 DELETE FROM messages
 WHERE id = ?
   AND session_id = ?
   AND pinned = 0
+  AND parts = ?
   AND (role != 'assistant' OR finished_at IS NOT NULL OR is_summary_message = 1);
 
 -- name: DeleteSessionMessagesByIDs :many

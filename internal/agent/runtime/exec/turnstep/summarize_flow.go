@@ -436,6 +436,11 @@ func (c *Recovery) RunSummarizeSilentForRecovery(ctx context.Context, sessionID 
 	if err != nil {
 		return fmt.Errorf("failed to get session: %w", err)
 	}
+	// Read before the history: an edit in between only keeps a message too many.
+	revisions, err := message.Revisions(ctx, c.host.CompactionMessages(), sessionID)
+	if err != nil {
+		return err
+	}
 	msgs, err := c.host.GetSessionMessages(ctx, currentSession)
 	if err != nil {
 		return err
@@ -844,7 +849,7 @@ func (c *Recovery) RunSummarizeSilentForRecovery(ctx context.Context, sessionID 
 	// replaces. A failure here is survivable — the summary already stands in
 	// for these rows, so the worst case is redundant history, not a hole.
 	for _, m := range toSummarise {
-		if delErr := c.host.CompactionMessages().DeleteForCompaction(commitCtx, sessionID, m.ID); delErr != nil {
+		if delErr := c.host.CompactionMessages().DeleteForCompaction(commitCtx, sessionID, m.ID, revisions[m.ID]); delErr != nil {
 			slog.Warn("silent summarise: failed to delete old message", "id", m.ID, "err", delErr)
 		}
 	}

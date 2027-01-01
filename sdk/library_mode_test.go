@@ -20,12 +20,14 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/app/projects"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db"
@@ -77,6 +79,42 @@ func runLibraryPrompt(t *testing.T, client *sdk.Client, sessionID string) *sdk.R
 	require.Equal(t, "end_turn", res.ExitReason, "output %q", buf.String())
 	require.NotEmpty(t, res.FinalText)
 	return res
+}
+
+// TestOpenLibraryMode_RelativeDataDirUsesWorkingDir breaks if ModeLibrary leaves a relative DataDir anchored at process cwd.
+func TestOpenLibraryMode_RelativeDataDirUsesWorkingDir(t *testing.T) {
+	isolateGlobalConfigForWorkdirTest(t)
+	root := t.TempDir()
+	caller := filepath.Join(root, "caller")
+	require.NoError(t, os.Mkdir(caller, 0o700))
+	t.Chdir(caller)
+	workDir := filepath.Join(root, "workspace")
+	require.NoError(t, os.Mkdir(workDir, 0o700))
+	dataDir := filepath.Join(workDir, "state")
+	client, err := sdk.Open(context.Background(), sdk.Options{
+		Mode:          sdk.ModeLibrary,
+		WorkingDir:    workDir,
+		DataDir:       "state",
+		LibraryConfig: libraryConfigFor("http://127.0.0.1:1", "sk-library-secret"),
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = db.ReleaseAll(dataDir)
+		_ = db.ReleaseAll(filepath.Join(root, "state"))
+	})
+	require.FileExists(t, filepath.Join(dataDir, "rush_store_v1.db"))
+	registered, err := projects.List()
+	require.NoError(t, err)
+	require.Len(t, registered, 1)
+	require.Equal(t, workDir, registered[0].Path)
+	raw, err := os.ReadFile(filepath.Join(os.Getenv("RUSH_GLOBAL_DATA"), "projects.json"))
+	require.NoError(t, err)
+	var rawList projects.ProjectList
+	require.NoError(t, json.Unmarshal(raw, &rawList))
+	require.Len(t, rawList.Projects, 1)
+	require.Equal(t, dataDir, rawList.Projects[0].DataDir)
+	require.Equal(t, dataDir, registered[0].DataDir)
 }
 
 func TestOpenLibraryMode_EphemeralInMemorySession(t *testing.T) {

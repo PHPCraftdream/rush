@@ -16,7 +16,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 
@@ -51,11 +50,11 @@ var claudeWrushCommandTemplate string
 //go:embed claude_wcrush_command.md
 var claudeWcrushCommandTemplate string
 
-// claudeInitBlockPattern matches any version of the legacy inserted block —
-// `<!-- crush-claude-init:v1 --> … <!-- /crush-claude-init -->`.
-// Kept around because `claude-init` still runs it on existing CLAUDE.md
-// files to GC the block when an old install is upgraded.
-var claudeInitBlockPattern = regexp.MustCompile(`(?s)<!-- crush-claude-init:v\d+ -->.*?<!-- /crush-claude-init -->\s*`)
+// Removes complete legacy CLAUDE.md blocks only when both marker lines are standalone and outside Markdown fences.
+const (
+	claudeInitStartMarker = "<!-- crush-claude-init:v"
+	claudeInitEndMarker   = "<!-- /crush-claude-init -->"
+)
 
 const (
 	claudeMdFile            = "CLAUDE.md"
@@ -177,23 +176,125 @@ func stripLegacyBlockFromCLAUDEMd(cwd string) error {
 		return fmt.Errorf("failed to read %s: %w", path, err)
 	}
 	body := string(data)
-	matches := claudeInitBlockPattern.FindAllString(body, -1)
-	if len(matches) == 0 {
+	stripped, count := stripLegacyClaudeInitBlocks(body)
+	if count == 0 {
 		return nil
 	}
-	stripped := strings.TrimRight(claudeInitBlockPattern.ReplaceAllString(body, ""), " \t\n")
-	if stripped == "" {
+	if strings.TrimSpace(stripped) == "" {
 		if err := os.Remove(path); err != nil {
 			return fmt.Errorf("failed to remove now-empty %s: %w", path, err)
 		}
-		fmt.Fprintf(os.Stderr, "stripped %d legacy crush-claude-init block(s) and removed now-empty %s\n", len(matches), path)
+		fmt.Fprintf(os.Stderr, "stripped %d legacy crush-claude-init block(s) and removed now-empty %s\n", count, path)
 		return nil
 	}
-	if err := fsext.AtomicRewriteFile(path, []byte(stripped+"\n"), 0o644); err != nil {
+	if err := fsext.AtomicRewriteFile(path, []byte(stripped), 0o644); err != nil {
 		return fmt.Errorf("failed to write %s: %w", path, err)
 	}
-	fmt.Fprintf(os.Stderr, "stripped %d legacy crush-claude-init block(s) from %s\n", len(matches), path)
+	fmt.Fprintf(os.Stderr, "stripped %d legacy crush-claude-init block(s) from %s\n", count, path)
 	return nil
+}
+
+// stripLegacyClaudeInitBlocks removes complete legacy blocks bounded by
+// standalone marker lines outside fenced Markdown examples. Bytes outside the
+// matched lines are retained verbatim.
+func stripLegacyClaudeInitBlocks(body string) (string, int) {
+	type byteRange struct{ start, end int }
+	var removed []byteRange
+	blockStart := -1
+	fenceChar := byte(0)
+	fenceLength := 0
+
+	for lineStart := 0; lineStart < len(body); {
+		lineEnd := strings.IndexByte(body[lineStart:], '\n')
+		contentEnd := len(body)
+		end := len(body)
+		if lineEnd >= 0 {
+			contentEnd = lineStart + lineEnd
+			end = contentEnd + 1
+		}
+		line := body[lineStart:contentEnd]
+		line = strings.TrimSuffix(line, "\r")
+
+		if fenceChar != 0 {
+			if isClosingMarkdownFence(line, fenceChar, fenceLength) {
+				fenceChar, fenceLength = 0, 0
+			}
+			lineStart = end
+			continue
+		}
+		if char, length, ok := openingMarkdownFence(line); ok {
+			fenceChar, fenceLength = char, length
+			lineStart = end
+			continue
+		}
+
+		if blockStart < 0 && isClaudeInitStartMarker(line) {
+			blockStart = lineStart
+		} else if blockStart >= 0 && line == claudeInitEndMarker {
+			removed = append(removed, byteRange{start: blockStart, end: end})
+			blockStart = -1
+		}
+		lineStart = end
+	}
+
+	if len(removed) == 0 {
+		return body, 0
+	}
+	var cleaned strings.Builder
+	cleaned.Grow(len(body))
+	cursor := 0
+	for _, span := range removed {
+		cleaned.WriteString(body[cursor:span.start])
+		cursor = span.end
+	}
+	cleaned.WriteString(body[cursor:])
+	return cleaned.String(), len(removed)
+}
+
+func isClaudeInitStartMarker(line string) bool {
+	if !strings.HasPrefix(line, claudeInitStartMarker) || !strings.HasSuffix(line, " -->") {
+		return false
+	}
+	version := strings.TrimSuffix(strings.TrimPrefix(line, claudeInitStartMarker), " -->")
+	if version == "" {
+		return false
+	}
+	for _, digit := range version {
+		if digit < '0' || digit > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func openingMarkdownFence(line string) (byte, int, bool) {
+	trimmed := strings.TrimLeft(line, " ")
+	indent := len(line) - len(trimmed)
+	if indent > 3 || len(trimmed) < 3 || (trimmed[0] != '`' && trimmed[0] != '~') {
+		return 0, 0, false
+	}
+	char := trimmed[0]
+	length := 0
+	for length < len(trimmed) && trimmed[length] == char {
+		length++
+	}
+	if length < 3 || (char == '`' && strings.Contains(trimmed[length:], "`")) {
+		return 0, 0, false
+	}
+	return char, length, true
+}
+
+func isClosingMarkdownFence(line string, char byte, minimumLength int) bool {
+	trimmed := strings.TrimLeft(line, " ")
+	indent := len(line) - len(trimmed)
+	if indent > 3 {
+		return false
+	}
+	length := 0
+	for length < len(trimmed) && trimmed[length] == char {
+		length++
+	}
+	return length >= minimumLength && strings.TrimSpace(trimmed[length:]) == ""
 }
 
 // claudeCommandFiles is the one list of init, del and refresh. rush.md is written

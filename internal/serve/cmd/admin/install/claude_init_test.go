@@ -40,6 +40,34 @@ func runClaudeDelInDir(t *testing.T, dir string) {
 	require.NoError(t, runClaudeDel(dir))
 }
 
+func runClaudeInitCLIInDir(t *testing.T, dir string) {
+	t.Helper()
+	orig, err := os.Getwd()
+	require.NoError(t, err)
+	cmd := NewClaudeInitCmd()
+	cmd.Flags().String("cwd", "", "")
+	cmd.SilenceErrors = true
+	cmd.SilenceUsage = true
+	cmd.SetArgs([]string{"--local", "--cwd", dir})
+	err = cmd.Execute()
+	require.NoError(t, os.Chdir(orig))
+	require.NoError(t, err)
+}
+
+func runClaudeDelCLIInDir(t *testing.T, dir string) {
+	t.Helper()
+	orig, err := os.Getwd()
+	require.NoError(t, err)
+	cmd := NewClaudeDelCmd()
+	cmd.Flags().String("cwd", "", "")
+	cmd.SilenceErrors = true
+	cmd.SilenceUsage = true
+	cmd.SetArgs([]string{"--local", "--cwd", dir})
+	err = cmd.Execute()
+	require.NoError(t, os.Chdir(orig))
+	require.NoError(t, err)
+}
+
 // ---------------------------------------------------------------------------
 // claude-init tests — new behaviour (batch 22):
 //   * Never writes a block into CLAUDE.md.
@@ -89,6 +117,36 @@ func TestClaudeInit_StripsLegacyBlockByReplacingInode(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotEqual(t, string(got), string(aliased), "replacement should leave the hard link pointing at the old file")
 	assert.Contains(t, string(aliased), "legacy")
+}
+
+func TestClaudeInit_StripsOnlyStandaloneUnfencedMarkersAndPreservesOtherBytes(t *testing.T) {
+	// Breaking edit: match either marker within prose or fenced examples.
+	initCLI := func(t *testing.T, dir string) { runClaudeInitCLIInDir(t, dir) }
+	delCLI := func(t *testing.T, dir string) { runClaudeDelCLIInDir(t, dir) }
+	for _, tc := range []struct {
+		name string
+		run  func(*testing.T, string)
+	}{
+		{name: "claude-init", run: initCLI},
+		{name: "claude-del", run: delCLI},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, claudeMdFile)
+			before := "prefix without final newline"
+			quoted := "\n\nQuoted markers: ‘<!-- crush-claude-init:v1 -->’ and ‘<!-- /crush-claude-init -->’\n> <!-- crush-claude-init:v2 -->\n> <!-- /crush-claude-init -->\n"
+			fenced := "~~~markdown\n<!-- crush-claude-init:v3 -->\nexample bytes\n<!-- /crush-claude-init -->\n~~~\n"
+			legacy := "<!-- crush-claude-init:v8 -->\ninstalled bytes\n<!-- /crush-claude-init -->\n"
+			after := "suffix bytes\r\n"
+			original := before + quoted + fenced + legacy + after
+			want := before + quoted + fenced + after
+			require.NoError(t, os.WriteFile(path, []byte(original), 0o644))
+			tc.run(t, dir)
+			got, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.Equal(t, want, string(got))
+		})
+	}
 }
 
 func TestClaudeInit_StripsLegacyBlock_KeepsRestOfFile(t *testing.T) {

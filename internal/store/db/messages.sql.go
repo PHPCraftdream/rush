@@ -167,19 +167,22 @@ DELETE FROM messages
 WHERE id = ?
   AND session_id = ?
   AND pinned = 0
+  AND parts = ?
   AND (role != 'assistant' OR finished_at IS NOT NULL OR is_summary_message = 1)
 `
 
 type DeleteMessageForCompactionParams struct {
 	ID        string `json:"id"`
 	SessionID string `json:"session_id"`
+	Parts     string `json:"parts"`
 }
 
 // Compaction candidates may have been pinned after the caller selected them.
 // Keep both the pin check and the existing terminal-write guard inside this
-// DELETE so a late pin cannot be lost between a read and deletion.
+// DELETE so a late pin cannot be lost between a read and deletion. parts is the
+// content the caller has just compared with the one it summarized.
 func (q *Queries) DeleteMessageForCompaction(ctx context.Context, arg DeleteMessageForCompactionParams) (int64, error) {
-	result, err := q.exec(ctx, q.deleteMessageForCompactionStmt, deleteMessageForCompaction, arg.ID, arg.SessionID)
+	result, err := q.exec(ctx, q.deleteMessageForCompactionStmt, deleteMessageForCompaction, arg.ID, arg.SessionID, arg.Parts)
 	if err != nil {
 		return 0, err
 	}

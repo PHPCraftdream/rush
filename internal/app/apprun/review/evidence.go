@@ -72,6 +72,8 @@ type GitSnapshot struct {
 	// it. A nil Untracked means unknown.
 	Root      string
 	Untracked map[string]UntrackedPrint
+	// Tracked is the fingerprint of every dirty tracked file.
+	Tracked map[string]UntrackedPrint
 }
 
 // ReviewBasis is what the first turn records for the reviewer pass: when the
@@ -258,6 +260,17 @@ func ChangedDuringRun(before, after GitSnapshot) []string {
 			continue
 		}
 		if was, ok := before.Status[path]; !ok || was != xy || xy == "??" {
+			add(path)
+		}
+	}
+	// Tracked dirty files need content comparison too: status and numstat can
+	// stay identical when a one-line replacement changes the same number of lines.
+	for path, xy := range after.Status {
+		beforeXY, existed := before.Status[path]
+		if xy == "??" || !existed || beforeXY == "??" {
+			continue
+		}
+		if !trackedSame(before, after, path) {
 			add(path)
 		}
 	}

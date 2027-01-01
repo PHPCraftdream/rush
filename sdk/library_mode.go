@@ -15,6 +15,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/app/projects"
 	"github.com/PHPCraftdream/rush/internal/config"
 	rushlog "github.com/PHPCraftdream/rush/internal/kit/diag/log"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/filepathext"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/csync"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
@@ -250,7 +251,12 @@ func openLibrary(ctx context.Context, o Options) (*Client, error) {
 			slog.Warn("sdk: Options.DataDir is ignored in library mode without a WorkingDir; using an ephemeral in-memory session")
 		}
 	} else if o.DataDir != "" {
-		dataDir = o.DataDir
+		dataDir = filepath.Clean(filepathext.SmartJoin(workDir, o.DataDir))
+		var err error
+		dataDir, err = filepath.Abs(dataDir)
+		if err != nil {
+			return nil, fmt.Errorf("sdk: failed to resolve data directory %q: %w", o.DataDir, err)
+		}
 	} else {
 		dataDir = filepath.Join(workDir, ".rush")
 	}

@@ -75,6 +75,31 @@ func TestChangedFilesBetween_Statuses(t *testing.T) {
 	}
 }
 
+func TestChangedFiles_TrackedDirtyContentChangedWithoutNumstatChange(t *testing.T) {
+	// Breaking change: deleting the tracked fingerprint comparison omits a one-line rewrite from changed_files.
+	dir := committedRepo(t)
+	writeRepoFile(t, dir, "tracked.txt", "y\n")
+	baseline := CaptureChangedFilesBaseline(context.Background(), dir, nil)
+	writeRepoFile(t, dir, "tracked.txt", "z\n")
+
+	require.Equal(t, []ChangedFile{{Path: "tracked.txt", Status: "modified"}}, attachedFiles(t, baseline))
+}
+
+// Breaking line: the trackedSame condition; "not compared" then counts as changed.
+func TestChangedFiles_DirtyBeforeAndUntouchedIsNotListed(t *testing.T) {
+	dir := committedRepo(t)
+	writeRepoFile(t, dir, "gone.txt", "g\n")
+	writeRepoFile(t, dir, "kept.txt", "k\n")
+	gitRun(t, dir, "add", ".")
+	gitRun(t, dir, "commit", "-m", "more")
+	require.NoError(t, os.Remove(filepath.Join(dir, "gone.txt")))
+	writeRepoFile(t, dir, "kept.txt", "dirty\n")
+	baseline := CaptureChangedFilesBaseline(context.Background(), dir, nil)
+	writeRepoFile(t, dir, "tracked.txt", "by the run\n")
+
+	require.Equal(t, []ChangedFile{{Path: "tracked.txt", Status: "modified"}}, attachedFiles(t, baseline))
+}
+
 func TestChangedFiles_EmptyAndAttach(t *testing.T) {
 	dir := initGitRepo(t)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "a.txt"), []byte("a\n"), 0o644))

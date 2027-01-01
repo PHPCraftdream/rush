@@ -24,24 +24,16 @@ import (
 // ProjectSkillsDir), each called multiple times per Load and Load itself
 // running several times per test.
 //
-// Keyed on dir (as passed in, not canonicalized) and cached for the life of
-// the process: a directory's git-worktree membership does not change while
-// rush is running under any normal workflow (unlike cliprovider.Available's
-// PATH-keyed cache, which DOES need to invalidate on a PATH change a running
-// process can legitimately observe, worktreeRoot has no equivalent
-// externally-observable "this changed" signal to key on). The one scenario
-// this trades away — running `git worktree add/remove` or `git init` on a
-// directory rush already resolved a boundary for, in the same long-lived
-// process, without restarting — is the same class of staleness
-// cliprovider.detectAvailable's cache already accepts for a newly-installed
-// CLI (see that function's doc comment). Every caller (lookupConfigs,
-// setDefaults, ProjectSkillsDir) treats worktreeRoot purely as a config-file
-// SEARCH BOUNDARY, never as a live git status source of truth — a stale
-// boundary would at worst mean an upward config search stops one directory
-// too early/late until restart, not silent data corruption. Launch failures
-// (git not on PATH, resource errors) are NOT cached; only git's own answers
-// are.
+// Keyed on dir (as passed in, not canonicalized). An answer holds only while
+// the nearest .git above dir is the one seen at the probe (worktreeMarkerCache):
+// the root also selects the project's store, so a repository created or removed
+// under a running process must not leave it writing to another project's data.
+// Launch failures (git not on PATH, resource errors) are NOT cached; only git's
+// own answers are.
 var worktreeRootCache sync.Map // map[string]string
+
+// worktreeMarkerCache holds the folder of the nearest .git at the probe of dir.
+var worktreeMarkerCache sync.Map // map[string]string
 
 // gitProbeTimeout bounds the git probes rush runs at startup.
 var gitProbeTimeout = 15 * time.Second
@@ -61,8 +53,14 @@ func gitProbe(dir string, args ...string) ([]byte, error) {
 // top-level, which is what callers want when bounding lookups.
 func worktreeRoot(dir string) string {
 	if cached, ok := worktreeRootCache.Load(dir); ok {
-		return cached.(string)
+		// A repository created or removed on the way up changes the answer.
+		marker, known := worktreeMarkerCache.Load(dir)
+		if !known || marker.(string) == dotGitRoot(dir) {
+			return cached.(string)
+		}
+		worktreeRootCache.Delete(dir)
 	}
+	worktreeMarkerCache.Store(dir, dotGitRoot(dir))
 
 	// Rush may be launched from a git hook: its GIT_DIR names another checkout.
 	out, err := gitProbe(dir, "rev-parse", "--show-toplevel")

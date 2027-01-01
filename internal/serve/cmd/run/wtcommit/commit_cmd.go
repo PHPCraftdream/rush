@@ -331,7 +331,7 @@ func runWorktreeCommit(cmd *cobra.Command, args []string, liveProbe LiveProbe) e
 			return err
 		}
 	default:
-		selected, err = lastRunSelection(ctx, slug, lane.Path, globs)
+		selected, err = lastRunSelection(ctx, slug, lane.MainRoot, lane.Path, globs)
 		if err != nil {
 			return err
 		}
@@ -421,9 +421,6 @@ func runWorktreeCommit(cmd *cobra.Command, args []string, liveProbe LiveProbe) e
 	branch, err := currentBranch(ctx, lane.Path)
 	if err != nil {
 		return err
-	}
-	if branch == "HEAD" {
-		branch = lane.Branch
 	}
 	report := commitReport{Commit: sha, Branch: branch}
 	report.Paths = make([]commitReportPath, 0, len(paths))

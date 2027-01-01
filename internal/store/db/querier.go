@@ -366,7 +366,8 @@ type Querier interface {
 	DeleteMessage(ctx context.Context, id string) error
 	// Compaction candidates may have been pinned after the caller selected them.
 	// Keep both the pin check and the existing terminal-write guard inside this
-	// DELETE so a late pin cannot be lost between a read and deletion.
+	// DELETE so a late pin cannot be lost between a read and deletion. parts is the
+	// content the caller has just compared with the one it summarized.
 	DeleteMessageForCompaction(ctx context.Context, arg DeleteMessageForCompactionParams) (int64, error)
 	// task #595 (P1-1 of the 2026-08-19 static follow-up review): plain
 	// DeleteMessage above deletes an assistant message unconditionally, even

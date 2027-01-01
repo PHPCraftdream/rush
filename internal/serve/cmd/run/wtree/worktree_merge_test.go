@@ -655,3 +655,83 @@ func TestWorktreeMergeSoftResultsExitZero(t *testing.T) {
 	require.NoError(t, keepErr, "keep-conflicts must exit 0")
 	require.Contains(t, keepOut, "left in place")
 }
+
+func TestWorktreeMergeRejectsExistingMergeState(t *testing.T) {
+	// Breaking change: not refusing a pre-existing MERGE_HEAD overwrites an operator's unfinished merge.
+	main, target := wtMergeSetup(t)
+	lane := wtAddWorktree(t, main, "task-a")
+	wtMakeLaneCommit(t, lane)
+	wtTestGitRun(t, target, "merge", "--no-commit", "--no-ff", "refs/heads/task-a")
+	before := wtMergeFingerprint(t, target)
+
+	_, err := wtRunMerge(t, main, "task-a", "target", nil)
+	require.Error(t, err)
+	require.Contains(t, strings.Join(strings.Fields(err.Error()), " "), "merge in progress")
+	require.Contains(t, strings.Join(strings.Fields(err.Error()), " "), "git merge --abort")
+	require.Equal(t, before, wtMergeFingerprint(t, target), "refusal must leave operator state unchanged")
+}
+
+// Breaking change: using task-a instead of refs/heads/task-a lets the same-named tag hide the lane tip.
+func TestWorktreeMergeTagCannotShadowLaneBranch(t *testing.T) {
+	main, target := wtMergeSetup(t)
+	laneTagTip := wtTestGitRun(t, main, "rev-parse", "HEAD")
+	wtTestGitRun(t, main, "tag", "task-a", laneTagTip)
+	lane := wtAddWorktree(t, main, "task-a")
+	wtMakeLaneCommit(t, lane)
+	laneTip := wtTestGitRun(t, lane, "rev-parse", "HEAD")
+	wtTestGitRun(t, main, "tag", "target", laneTip)
+
+	preview, previewErr := wtRunMergeJSON(t, main, "task-a", "target",
+		map[string]string{"dry-run": "true"})
+	require.NoError(t, previewErr)
+	require.Equal(t, "would_merge", preview.Result)
+	require.Equal(t, []WorktreeMergeFile{{Path: "lane.txt", Status: "A"}}, preview.Files)
+
+	report, err := wtRunMergeJSON(t, main, "task-a", "target", nil)
+	require.NoError(t, err)
+	require.Equal(t, "merged", report.Result)
+	require.Equal(t, laneTagTip, wtTestGitRun(t, main, "rev-parse", "refs/tags/task-a"),
+		"the same-named lane tag should remain at the original tip")
+	require.Equal(t, laneTip, wtTestGitRun(t, main, "rev-parse", "refs/tags/target"),
+		"the same-named target tag points to the lane tip, not the target branch")
+	head := wtTestGitRun(t, target, "rev-parse", "HEAD")
+	ancestor, ancestorErr := gitcmd.IsAncestor(t.Context(), target, laneTip, head)
+	require.NoError(t, ancestorErr)
+	require.True(t, ancestor, "the lane branch tip must be in the merged target history")
+	require.Equal(t, "lane.txt", report.Files[0].Path)
+}
+
+// Breaking change: omitting --commit or --no-squash lets target mergeOptions leave a successful merge unfinished.
+func TestWorktreeMergeOverridesTargetMergeOptions(t *testing.T) {
+	main, target := wtMergeSetup(t)
+	lane := wtAddWorktree(t, main, "task-a")
+	wtMakeLaneCommit(t, lane)
+	laneTip := wtTestGitRun(t, lane, "rev-parse", "HEAD")
+	wtTestGitRun(t, target, "config", "branch.target.mergeOptions", "--no-commit --squash")
+
+	report, err := wtRunMergeJSON(t, main, "task-a", "target", nil)
+	require.NoError(t, err)
+	require.Equal(t, "merged", report.Result)
+	require.NotEqual(t, laneTip, report.MergeCommit, "the merge must create a commit, not leave a squash")
+	require.Equal(t, report.MergeCommit, wtTestGitRun(t, target, "rev-parse", "HEAD"))
+	mergeInProgress, mergeErr := gitcmd.HasMergeHead(t.Context(), target)
+	require.NoError(t, mergeErr)
+	require.False(t, mergeInProgress)
+	require.Empty(t, wtTestGitRun(t, target, "status", "--porcelain"))
+	require.Equal(t, []WorktreeMergeFile{{Path: "lane.txt", Status: "A"}}, report.Files)
+}
+
+// Breaking change: dropping the ancestor check in wtMergeReportMerged reports a
+// merge that is no longer in the target.
+func TestWorktreeMergeVerifiesTheResult(t *testing.T) {
+	main, _ := wtMergeSetup(t)
+	lane := wtAddWorktree(t, main, "task-a")
+	wtMakeLaneCommit(t, lane)
+	hooks := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(hooks, "post-merge"), []byte("#!/bin/sh\ngit reset -q --hard HEAD~1\n"), 0o755))
+	wtTestGitRun(t, main, "config", "core.hooksPath", filepath.ToSlash(hooks))
+
+	_, err := wtRunMerge(t, main, "task-a", "target", nil)
+	require.Error(t, err)
+	require.Contains(t, strings.Join(strings.Fields(err.Error()), " "), "is not an ancestor of HEAD")
+}

@@ -1,5 +1,5 @@
-// Fingerprints of untracked files: an untracked path counts as changed by the
-// run only if it appeared, changed or disappeared between the two snapshots.
+// Fingerprints of untracked and dirty tracked files: a path counts as changed
+// only if it appeared, changed or disappeared between the two snapshots.
 
 package review
 
@@ -7,6 +7,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/PHPCraftdream/rush/internal/kit/fs/writescope"
@@ -57,9 +58,13 @@ func readUntracked(ctx context.Context, dir string) (string, map[string]Untracke
 	if err != nil {
 		return "", nil
 	}
+	return root, printFiles(root, strings.Split(out, "\x00"))
+}
+
+func printFiles(root string, paths []string) map[string]UntrackedPrint {
 	files := make(map[string]UntrackedPrint)
 	budget := int64(untrackedTotalHashMax)
-	for _, path := range strings.Split(out, "\x00") {
+	for _, path := range paths {
 		if path == "" {
 			continue
 		}
@@ -74,7 +79,29 @@ func readUntracked(ctx context.Context, dir string) (string, map[string]Untracke
 		}
 		files[path] = untrackedPrintOf(full, hash)
 	}
-	return root, files
+	return files
+}
+
+// readTracked fingerprints the tracked files that status lists as dirty.
+func readTracked(root string, status map[string]string) map[string]UntrackedPrint {
+	if root == "" {
+		return nil
+	}
+	var paths []string
+	for path, xy := range status {
+		if xy != "??" {
+			paths = append(paths, path)
+		}
+	}
+	slices.Sort(paths) // the same files fall under the budget in both snapshots
+	return printFiles(root, paths)
+}
+
+// trackedSame compares a file that was dirty before the run. A submodule has no
+// content to compare: its status and numstat decide alone.
+func trackedSame(before, after GitSnapshot, path string) bool {
+	was, now := before.Tracked[path], after.Tracked[path]
+	return was.same(now) && was.Stat != "" || was.Stat == "dir:" && now.Stat == "dir:"
 }
 
 // untrackedKnown reports whether both snapshots listed their untracked files.
