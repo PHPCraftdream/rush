@@ -2,7 +2,9 @@ package sessclean
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -260,13 +262,28 @@ func sessionsGcCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Comma
 			fmt.Fprintf(os.Stderr, "kept session %s (%s): %s\n", cliout.Short(session.HashID(item.ID)), cliout.Truncate(item.Title, 40), protectionReason)
 			continue
 		}
-		remove := a.Sessions.Delete
-		if inTree[item.ID] {
-			remove = func(ctx context.Context, id string) error { return sesslocks.DeleteTreeSession(ctx, a, id) }
-		}
-		if err := remove(cmd.Context(), item.ID); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: failed to delete session %s: %v\n", item.ID, err)
-			continue
+		if item.Reason == "empty session older than threshold" {
+			deleted, err := deleteOldEmptyCandidate(cmd.Context(), a, item, now, olderThan)
+			if errors.Is(err, errOldEmptyGCChanged) {
+				fmt.Fprintf(os.Stderr, "kept session %s (%s): no longer an old empty session\n", cliout.Short(session.HashID(item.ID)), cliout.Truncate(item.Title, 40))
+				continue
+			}
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "warning: failed to delete session %s: %v\n", item.ID, err)
+				continue
+			}
+			if !deleted {
+				continue
+			}
+		} else {
+			remove := a.Sessions.Delete
+			if inTree[item.ID] {
+				remove = func(ctx context.Context, id string) error { return sesslocks.DeleteTreeSession(ctx, a, id) }
+			}
+			if err := remove(cmd.Context(), item.ID); err != nil {
+				fmt.Fprintf(os.Stderr, "warning: failed to delete session %s: %v\n", item.ID, err)
+				continue
+			}
 		}
 		deletedSessions++
 		if asJSON {
@@ -340,6 +357,42 @@ func sessionsGcCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Comma
 	}
 
 	return nil
+}
+
+var errOldEmptyGCChanged = errors.New("session no longer matches old-empty GC rule")
+
+func deleteOldEmptyCandidate(ctx context.Context, a *app.App, item sessbatch.GcItem, now time.Time, olderThan time.Duration) (bool, error) {
+	if item.Reason != "empty session older than threshold" {
+		return false, fmt.Errorf("unsupported GC reason %q", item.Reason)
+	}
+	guard := func(txCtx context.Context, tx *sql.Tx) error {
+		var createdAt, messageCount int64
+		err := tx.QueryRowContext(txCtx, `SELECT created_at, message_count FROM sessions WHERE id = ?`, item.ID).Scan(&createdAt, &messageCount)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return errOldEmptyGCChanged
+			}
+			return err
+		}
+		if messageCount != 0 || !time.Unix(createdAt, 0).Before(now.Add(-olderThan)) {
+			return errOldEmptyGCChanged
+		}
+		return nil
+	}
+	var err error
+	if resident, treeErr := sesslocks.TreeSessionProtection(ctx, a, item.ID); treeErr != "" {
+		return false, fmt.Errorf("session tree protection: %s", treeErr)
+	} else if resident {
+		err = sesslocks.DeleteTreeSessionGuarded(ctx, a, item.ID, guard)
+	} else {
+		err = a.Sessions.(interface {
+			DeleteTreeGuarded(context.Context, []string, func(context.Context, *sql.Tx) error) error
+		}).DeleteTreeGuarded(ctx, []string{item.ID}, guard)
+	}
+	if errors.Is(err, errOldEmptyGCChanged) {
+		return false, err
+	}
+	return err == nil, err
 }
 
 func reclaimOwnHostID(a *app.App) string {

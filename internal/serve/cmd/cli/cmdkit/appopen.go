@@ -353,6 +353,18 @@ func ResolveCwd(cmd *cobra.Command) (string, error) {
 
 // ResolveSessionID resolves a session by exact UUID or hash prefix.
 func ResolveSessionID(ctx context.Context, svc session.Service, id string) (session.Session, error) {
+	return resolveSessionID(ctx, svc, id, false)
+}
+
+// ResolveSessionIDStrict requires an exact ID or full hash when the list is incomplete.
+func ResolveSessionIDStrict(ctx context.Context, svc session.Service, id string) (session.Session, error) {
+	return resolveSessionID(ctx, svc, id, true)
+}
+
+func resolveSessionID(ctx context.Context, svc session.Service, id string, strict bool) (session.Session, error) {
+	if strings.TrimSpace(id) == "" {
+		return session.Session{}, fmt.Errorf("session ID is empty")
+	}
 	if s, err := svc.Get(ctx, id); err == nil {
 		return s, nil
 	}
@@ -365,13 +377,16 @@ func ResolveSessionID(ctx context.Context, svc session.Service, id string) (sess
 	var matches []session.Session
 	for _, s := range sessions {
 		hash := session.HashID(s.ID)
-		if hash == id || strings.HasPrefix(hash, id) {
+		if (strict && s.ID == id) || hash == id || (!strict || listErr == nil) && strings.HasPrefix(hash, id) {
 			matches = append(matches, s)
 		}
 	}
 
 	if len(matches) == 0 {
 		if listErr != nil {
+			if strict {
+				return session.Session{}, fmt.Errorf("session not found: %s (the session list is incomplete; use an exact session ID or full hash: %w)", id, listErr)
+			}
 			return session.Session{}, fmt.Errorf("session not found: %s (%w)", id, listErr)
 		}
 		return session.Session{}, fmt.Errorf("session not found: %s", id)

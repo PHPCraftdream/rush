@@ -12,6 +12,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	cliout "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/out"
+	sesslocks "github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/live/locks"
 	"github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/session/service/routed"
@@ -28,6 +29,10 @@ The <id> can be a full session id or a hash prefix (as printed by
 "sessions list"). Use this to clean up scratch sessions created during
 experiments — for example, the per-PR ids that "rush run --session pr-NN"
 leaves behind after the work is merged.
+
+Deletion is refused while a turn holds the session lock or a live run driver
+owns the session. Wait for it to finish, or use "rush sessions kill <id>" if
+the lock holder is stuck.
 
 With --damaged it removes a session whose own tree database is missing or
 damaged, together with every session of that tree. The files are moved aside in
@@ -70,11 +75,19 @@ func deleteSessionByIDOrHash(ctx context.Context, a *app.App, idOrHash string, d
 	if damaged {
 		return deleteDamaged(ctx, a, idOrHash)
 	}
-	sess, err := cmdkit.ResolveSessionID(ctx, a.Sessions, idOrHash)
+	sess, err := cmdkit.ResolveSessionIDStrict(ctx, a.Sessions, idOrHash)
 	if err != nil {
 		return hintDamaged(ctx, a, idOrHash, err)
 	}
-	if err := a.Sessions.Delete(ctx, sess.ID); err != nil {
+	guard, release := acquireSessionLocks(a.Config().Options.DataDirectory)
+	defer release()
+	if err := guard([]string{sess.ID}); err != nil {
+		return fmt.Errorf("refusing to delete session %s: %w; wait for it to finish, or run `rush sessions kill %s` if it is stuck", sess.ID, err, sess.ID)
+	}
+	if reason := sesslocks.LiveDriverProtection(ctx, a, sess.ID); reason != "" {
+		return fmt.Errorf("refusing to delete session %s: %s; wait for it to finish, or run `rush sessions kill %s` if it is stuck", sess.ID, reason, sess.ID)
+	}
+	if err := sesslocks.DeleteUndriven(ctx, a, sess.ID); err != nil {
 		return hintDamaged(ctx, a, sess.ID, fmt.Errorf("failed to delete session %s: %w", sess.ID, err))
 	}
 	fmt.Fprintf(os.Stderr, "deleted session %s (%s)\n", sess.ID, cliout.Short(session.HashID(sess.ID)))

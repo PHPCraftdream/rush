@@ -11,6 +11,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/app"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	"github.com/PHPCraftdream/rush/internal/session/service/routed"
+	"github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/PHPCraftdream/rush/internal/store/treestore"
 )
 
@@ -30,6 +31,13 @@ func LiveOwnerProtection(ctx context.Context, a *app.App, id string) string {
 	}
 	_ = lock.Release()
 
+	return LiveDriverProtection(ctx, a, id)
+}
+
+// LiveDriverProtection reports whether the durable run-driver marker exists or
+// cannot be read. Callers holding the session lock use it before destructive
+// work; owner probes can use it after briefly checking that lock.
+func LiveDriverProtection(ctx context.Context, a *app.App, id string) string {
 	activity, err := a.SessionActivity(ctx, id)
 	if err != nil {
 		return "live-owner state could not be read (fail closed)"
@@ -100,9 +108,50 @@ func TreeSessionProtection(ctx context.Context, a *app.App, id string) (resident
 	return true, ""
 }
 
+// DeleteUndriven deletes one session unless a `rush run` loop claimed it. The
+// claim needs no session lock, so it is read in the transaction that deletes.
+func DeleteUndriven(ctx context.Context, a *app.App, id string) error {
+	guard := func(txCtx context.Context, tx *sql.Tx) error {
+		var host string
+		err := tx.QueryRowContext(txCtx, `SELECT host_id FROM session_drivers WHERE session_id = ?`, id).Scan(&host)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if status, err := sessionhosts.ProbeHostShared(a.Config().Options.DataDirectory, host); err != nil || status != sessionhosts.HostStatusDead {
+			return errors.Join(errors.New("a `rush run` loop has just claimed it"), err)
+		}
+		return nil
+	}
+	if sessions, ok := a.Sessions.(*routed.Service); ok && sessions.Trees().Unavailable() == nil {
+		tree, err := sessions.Trees().ResidentTree(ctx, id)
+		if err != nil {
+			return err
+		}
+		if tree != "" {
+			return sessions.DeleteResidentGuarded(ctx, []string{id}, guard)
+		}
+	}
+	deleter, ok := a.Sessions.(interface {
+		DeleteTreeGuarded(context.Context, []string, func(context.Context, *sql.Tx) error) error
+	})
+	if !ok {
+		return errors.New("session store cannot delete under a guard")
+	}
+	return deleter.DeleteTreeGuarded(ctx, []string{id}, guard)
+}
+
 // DeleteTreeSession deletes one tree session, holding its lock, and only while
 // it has no unfinished work.
 func DeleteTreeSession(ctx context.Context, a *app.App, id string) error {
+	return DeleteTreeSessionGuarded(ctx, a, id, nil)
+}
+
+// DeleteTreeSessionGuarded holds the same liveness probes and tree transaction,
+// then runs an optional caller predicate before deleting the session.
+func DeleteTreeSessionGuarded(ctx context.Context, a *app.App, id string, additionalGuard func(context.Context, *sql.Tx) error) error {
 	return withExpireCandidateProbes(a.Config().Options.DataDirectory, id, []string{id}, func() error {
 		return deleteResidentSessions(ctx, a, []string{id}, func(txCtx context.Context, tx *sql.Tx) error {
 			work, err := countSessionWorkReferences(txCtx, tx, id)
@@ -111,6 +160,9 @@ func DeleteTreeSession(ctx context.Context, a *app.App, id string) error {
 			}
 			if work > 0 {
 				return fmt.Errorf("session has unfinished work: %q", id)
+			}
+			if additionalGuard != nil {
+				return additionalGuard(txCtx, tx)
 			}
 			return nil
 		})

@@ -295,7 +295,7 @@ func sessionsLocksCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Co
 
 	onlyStem := ""
 	if len(args) == 1 {
-		if onlyStem, err = resolveLocksFilterStem(cmd.Context(), a, args[0]); err != nil {
+		if onlyStem, err = resolveLocksFilterStem(cmd.Context(), a, args[0], prune); err != nil {
 			return err
 		}
 	}
@@ -725,8 +725,12 @@ func stemIDsForLocks(ctx context.Context, a *app.App, warn io.Writer) []string {
 // names no session is taken as a literal id or stem, so a lock whose
 // session was deleted can still be inspected; an ambiguous prefix is an
 // error.
-func resolveLocksFilterStem(ctx context.Context, a *app.App, arg string) (string, error) {
-	sess, err := cmdkit.ResolveSessionID(ctx, a.Sessions, arg)
+func resolveLocksFilterStem(ctx context.Context, a *app.App, arg string, prune bool) (string, error) {
+	resolve := cmdkit.ResolveSessionID
+	if prune {
+		resolve = cmdkit.ResolveSessionIDStrict
+	}
+	sess, err := resolve(ctx, a.Sessions, arg)
 	switch {
 	case err == nil:
 		return sessionfacts.SessionLockStem(sess.ID), nil

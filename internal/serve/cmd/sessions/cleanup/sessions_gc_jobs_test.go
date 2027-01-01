@@ -14,6 +14,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
+	sessbatch "github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/report/batch"
 	"github.com/PHPCraftdream/rush/internal/session"
 	sessionservice "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/session/service/routed"
@@ -148,6 +149,42 @@ func runGcBatchOwnerCommand(t *testing.T, cmd *cobra.Command, args ...string) (s
 	stdout, stderr := cmdtest.CaptureStdoutAndStderr(t, func() { runErr = cmd.RunE(cmd, nil) })
 	require.NoError(t, runErr)
 	return stdout, stderr
+}
+
+func TestGCReportsKeptAfterOldEmptyRowChanges(t *testing.T) {
+	// Fails if the guard's message-count check is omitted after a real history insert.
+	for _, layout := range []string{"shared", "per_tree"} {
+		t.Run(layout, func(t *testing.T) {
+			seed, _, _, _ := isolatedGcBatchOwnerEnv(t)
+			require.Equal(t, "per_tree", seed.Config().Options.Store.EffectiveLayout(), "fixture must use the configured per-tree default")
+			const id = "gc-empty-rechecked-history"
+			sharedSessions := seed.Sessions
+			if layout == "shared" {
+				sharedSessions = sessionservice.NewService(db.New(seed.DB()), seed.DB())
+			}
+			sess, err := sharedSessions.CreateWithID(context.Background(), id, "GC history fixture")
+			require.NoError(t, err)
+			ownerDB := gcOwnerWriter(t, context.Background(), seed.Sessions, id, seed.DB())
+			if layout == "shared" {
+				require.Same(t, seed.DB(), ownerDB, "shared session must be routed to the shared database")
+			} else {
+				require.NotSame(t, seed.DB(), ownerDB, "per-tree session must be routed to its tree database")
+			}
+			_, err = ownerDB.ExecContext(context.Background(), `UPDATE sessions SET created_at = ?, message_count = 0 WHERE id = ?`, time.Now().Add(-8*24*time.Hour).Unix(), id)
+			require.NoError(t, err)
+			old, err := seed.Sessions.Get(context.Background(), id)
+			require.NoError(t, err)
+			reason := classifyForGC(old, 8*24*time.Hour, map[string]struct{}{id: {}}, 7*24*time.Hour)
+			require.Equal(t, "empty session older than threshold", reason)
+			_, err = message.NewService(db.New(ownerDB)).Create(context.Background(), id, message.CreateMessageParams{Role: message.User})
+			require.NoError(t, err)
+			_, err = deleteOldEmptyCandidate(context.Background(), seed, sessbatch.GcItem{ID: id, Title: sess.Title, Reason: reason}, time.Now(), 7*24*time.Hour)
+			require.ErrorIs(t, err, errOldEmptyGCChanged)
+			var actualMessages int
+			require.NoError(t, ownerDB.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM messages WHERE session_id = ?`, id).Scan(&actualMessages))
+			require.Equal(t, 1, actualMessages, "message history survives recheck refusal")
+		})
+	}
 }
 
 func TestGcJobsOnlyDeletionRunsStoreReclaim(t *testing.T) {
