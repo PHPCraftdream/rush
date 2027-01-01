@@ -2,9 +2,11 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -27,20 +29,24 @@ func TestPeakRequestGateRechecksAfterSlotGrantAllMethods(t *testing.T) {
 	start := time.Date(2027, time.January, 1, 11, 59, 0, 0, time.UTC)
 	var clock atomic.Int64
 	clock.Store(start.UnixNano())
-	coord.cfg.Config().Options = &config.Options{MaxConcurrentRequests: map[string]int{"peak-queue-probe": 1}}
 	var requests atomic.Int64
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		requests.Add(1)
 		w.WriteHeader(http.StatusBadGateway)
 	}))
 	defer server.Close()
-	providerCfg := config.ProviderConfig{
-		ID: "peak-queue-probe", Type: "openai", APIKey: "fixture", BaseURL: server.URL,
-		PeakHours: &config.ProviderPeakHours{Policy: &config.PeakHoursPolicy{
-			Timezone: "UTC", Windows: []config.PeakHoursWindowSpec{{Start: "12:00", End: "13:00"}},
-		}},
-	}
-	coord.cfg.Config().Providers.Set(providerCfg.ID, providerCfg)
+	// On disk: the slot files change the folder, so the check reloads the config.
+	require.NoError(t, os.MkdirAll(filepath.Dir(config.GlobalConfigData()), 0o700))
+	require.NoError(t, os.WriteFile(config.GlobalConfigData(), fmt.Appendf(nil, `{
+		"options": {"max_concurrent_requests": {"peak-queue-probe": 1}},
+		"providers": {"peak-queue-probe": {
+			"type": "openai", "api_key": "fixture", "base_url": %q, "models": [{"id": "fixture"}],
+			"peak_hours": {"timezone": "UTC", "windows": [{"start": "12:00", "end": "13:00"}]}
+		}}
+	}`, server.URL), 0o600))
+	require.NoError(t, coord.cfg.ReloadFromDisk(ctx))
+	providerCfg, ok := coord.cfg.Config().Providers.Get("peak-queue-probe")
+	require.True(t, ok)
 	provider, err := coord.buildProviderWithValuesAndAuth(coord.cfg.Config(), providerCfg, config.SelectedModel{Model: "fixture"}, false, "fixture", server.URL, false, providerCfg.ID, func() time.Time { return time.Unix(0, clock.Load()) })
 	require.NoError(t, err)
 	model, err := provider.LanguageModel(ctx, "fixture")
