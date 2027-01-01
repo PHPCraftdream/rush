@@ -14,16 +14,17 @@ import (
 )
 
 type cliRefreshTool struct {
-	name        string
-	resolveDir  func(cwd string, global bool) (string, error)
-	init        func(dir string) error
-	cleanup     func(dir string) error
-	presenceDir string
+	name           string
+	resolveDir     func(cwd string, global bool) (string, error)
+	init           func(dir string) error
+	cleanup        func(dir string) error
+	migrationCheck func(dir string) error
+	presenceDir    string
 }
 
 func cliRefreshTools() []cliRefreshTool {
 	return []cliRefreshTool{
-		{name: "claude", resolveDir: resolveCommandsDir, init: installClaudeCommands, cleanup: removeLegacyClaudeCommands, presenceDir: claudeCommandsDir},
+		{name: "claude", resolveDir: resolveCommandsDir, init: installClaudeCommands, cleanup: removeLegacyClaudeCommands, migrationCheck: checkClaudeMigration, presenceDir: claudeCommandsDir},
 		{name: "codex", resolveDir: targets.ResolveCodexSkillsDir, init: targets.InstallCodexSkills, cleanup: targets.RemoveLegacyCodexSkills, presenceDir: targets.CodexSkillsDir},
 		{name: "gemini", resolveDir: targets.ResolveGeminiCommandsDir, init: targets.InstallGeminiCommands, cleanup: targets.RemoveLegacyGeminiCommands, presenceDir: targets.GeminiCommandsDir},
 		{name: "grok", resolveDir: targets.ResolveGrokSkillsDir, init: targets.InstallGrokSkills, cleanup: targets.RemoveLegacyGrokSkills, presenceDir: targets.GrokSkillsDir},
@@ -169,6 +170,11 @@ func refreshOneDir(cmd *cobra.Command, tool cliRefreshTool, dir, scope string, d
 	if err := tool.init(dir); err != nil {
 		return pathError("init", err)
 	}
+	if tool.migrationCheck != nil {
+		if err := tool.migrationCheck(dir); err != nil {
+			return pathError("migration", err)
+		}
+	}
 	if tool.cleanup != nil {
 		if err := tool.cleanup(dir); err != nil {
 			return pathError("cleanup", err)
@@ -176,6 +182,30 @@ func refreshOneDir(cmd *cobra.Command, tool cliRefreshTool, dir, scope string, d
 	}
 	fmt.Fprintf(cmd.OutOrStdout(), "[%s] refreshed %s (%s)\n", tool.name, dir, scope)
 	return nil
+}
+
+func checkClaudeMigration(dir string) error {
+	legacyPath := filepath.Join(dir, "crush.md")
+	legacy, err := os.ReadFile(legacyPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("read legacy command %s: %w", legacyPath, err)
+	}
+	if !targets.IsOwned(string(legacy), targets.ClaudeSlashCommandSentinel) {
+		return nil
+	}
+
+	rushPath := filepath.Join(dir, "rush.md")
+	rush, err := os.ReadFile(rushPath)
+	if err != nil {
+		return fmt.Errorf("read current command %s: %w", rushPath, err)
+	}
+	if targets.IsOwned(string(rush), targets.ClaudeSlashCommandSentinel) {
+		return nil
+	}
+	return fmt.Errorf("incomplete migration: owned /crush remains because /rush is owned by someone else at %s", rushPath)
 }
 
 var newCliRefreshCmdOnce sync.Once

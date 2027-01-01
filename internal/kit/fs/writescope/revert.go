@@ -27,6 +27,16 @@ func Revert(
 	violations []Violation,
 	preDirty map[string]bool,
 ) (reverted []string, refused []RevertRefusal) {
+	return revert(ctx, root, head, violations, preDirty, nil)
+}
+
+func revert(
+	ctx context.Context,
+	root, head string,
+	violations []Violation,
+	preDirty map[string]bool,
+	uncertain map[string]bool,
+) (reverted []string, refused []RevertRefusal) {
 	reverted = make([]string, 0)
 	refused = make([]RevertRefusal, 0)
 
@@ -48,6 +58,11 @@ func Revert(
 				Reason: "path is outside the worktree",
 			})
 
+			continue
+		}
+
+		if uncertain[rel] {
+			refused = append(refused, RevertRefusal{Path: rel, Reason: "path is under an ignored directory; original contents were not enumerated"})
 			continue
 		}
 

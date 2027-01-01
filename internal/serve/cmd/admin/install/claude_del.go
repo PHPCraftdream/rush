@@ -162,28 +162,25 @@ func stripClaudeMdBlocks(path string) (int, error) {
 	}
 
 	body := string(data)
-	matches := claudeInitBlockPattern.FindAllString(body, -1)
-	if len(matches) == 0 {
+	cleaned, count := stripLegacyClaudeInitBlocks(body)
+	if count == 0 {
 		fmt.Fprintf(os.Stderr, "no crush-claude-init block found in %s\n", path)
 		return 0, nil
 	}
 
-	cleaned := claudeInitBlockPattern.ReplaceAllString(body, "")
-	cleaned = strings.TrimRight(cleaned, " \t\n")
-
-	if cleaned == "" {
+	if strings.TrimSpace(cleaned) == "" {
 		if err := os.Remove(path); err != nil {
 			return 0, fmt.Errorf("failed to remove %s: %w", path, err)
 		}
 		fmt.Fprintf(os.Stderr, "removed empty %s\n", claudeMdFile)
-		return len(matches), nil
+		return count, nil
 	}
 
-	if err := fsext.AtomicRewriteFile(path, []byte(cleaned+"\n"), 0o644); err != nil {
+	if err := fsext.AtomicRewriteFile(path, []byte(cleaned), 0o644); err != nil {
 		return 0, fmt.Errorf("failed to write %s: %w", path, err)
 	}
-	fmt.Fprintf(os.Stderr, "stripped %d crush-claude-init block(s) from %s\n", len(matches), claudeMdFile)
-	return len(matches), nil
+	fmt.Fprintf(os.Stderr, "stripped %d crush-claude-init block(s) from %s\n", count, claudeMdFile)
+	return count, nil
 }
 
 // NewClaudeDelCmd returns the rush claudeDelCmd command tree, registering its flags and children

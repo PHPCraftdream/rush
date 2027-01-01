@@ -21,6 +21,51 @@ func AtomicRewriteFile(path string, data []byte, perm os.FileMode) error {
 	return commitTemp(f, path, data)
 }
 
+var linkFile = os.Link // test seam
+
+// AtomicCreateFile creates path and never replaces a file there: it links a
+// complete temp file into place. Without hard links it creates path directly.
+func AtomicCreateFile(path string, data []byte, perm os.FileMode) error {
+	path = filepath.Clean(path)
+	f, err := CreateRewriteTemp(path, perm)
+	if err != nil {
+		return fmt.Errorf("atomic create: create temp: %w", err)
+	}
+
+	tmp := f.Name()
+	defer func() { _ = os.Remove(tmp) }()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("atomic create: write temp: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("atomic create: fsync temp: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("atomic create: close temp: %w", err)
+	}
+	if err := linkFile(tmp, path); err == nil {
+		return nil
+	} else if errors.Is(err, fs.ErrExist) {
+		return fmt.Errorf("atomic create: link %s -> %s: %w", tmp, path, err)
+	}
+	return createDirectly(path, data, perm)
+}
+
+func createDirectly(path string, data []byte, perm os.FileMode) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if err != nil {
+		return fmt.Errorf("atomic create: %w", err)
+	}
+	_, err = f.Write(data)
+	if err = errors.Join(err, f.Close()); err != nil {
+		_ = os.Remove(path)
+		return fmt.Errorf("atomic create: write %s: %w", path, err)
+	}
+	return nil
+}
+
 // CreateRewriteTemp creates the temp file to be renamed over path, with the
 // mode AtomicRewriteFile promises.
 func CreateRewriteTemp(path string, perm os.FileMode) (*os.File, error) {

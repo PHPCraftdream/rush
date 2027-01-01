@@ -236,8 +236,11 @@ func CreateNewFile(edit EditContext, filePath, content string, call fantasy.Tool
 	if err := toolcore.CheckForbiddenWriteResolved(writePath); err != nil {
 		return fantasy.NewTextErrorResponse(err.Error()), nil
 	}
-	err = fsext.AtomicRewriteFile(writePath, []byte(content), 0o644)
+	err = fsext.AtomicCreateFile(writePath, []byte(content), 0o644)
 	if err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return staleCreateRefusal(filePath), nil
+		}
 		if regularopen.IsFatalOSFailure(err) {
 			return fantasy.ToolResponse{}, fmt.Errorf("failed to write file: %w", err)
 		}
@@ -259,6 +262,13 @@ func CreateNewFile(edit EditContext, filePath, content string, call fantasy.Tool
 			Removals:   removals,
 		},
 	), nil
+}
+
+func staleCreateRefusal(filePath string) fantasy.ToolResponse {
+	return fantasy.NewTextErrorResponse(fmt.Sprintf(
+		"Cannot create %s: the file appeared after permission was requested. Nothing was written. Read the current file and retry with its latest contents.",
+		filePath,
+	))
 }
 
 // findAndReplace performs a find-and-replace on content. When replaceAll is
