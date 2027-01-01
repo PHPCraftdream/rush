@@ -25,6 +25,102 @@ func isolateLockEnv(t *testing.T) {
 	t.Setenv("TEMP", dir)
 }
 
+// Breaks if updateRecord truncates the holder file before the replacement JSON is ready.
+func TestHolderUpdateInterruptionPreservesPublishedRecord(t *testing.T) {
+	isolateLockEnv(t)
+	name := "atomic-holder-update-" + uniqueSuffix(t)
+	h, err := Acquire(context.Background(), name, Record{Command: "original"}, time.Second)
+	require.NoError(t, err)
+	path := filepath.Join(lockDir(name), "holder.json")
+	var before Record
+	require.NoError(t, readJSON(path, &before))
+	injected := errors.New("simulated interruption before replace")
+	previous := holderReplaceBeforeCommit
+	holderReplaceBeforeCommit = func(string) error { return injected }
+	t.Cleanup(func() { holderReplaceBeforeCommit = previous })
+	require.ErrorIs(t, updateRecord(h, func(r *Record) { r.Command = "replacement" }), injected)
+	var after Record
+	require.NoError(t, readJSON(path, &after), "interrupted update must leave a complete published JSON record")
+	require.Equal(t, before, after)
+	require.NoError(t, h.Release())
+}
+
+// Breaks if malformed-holder recovery removes a young legacy record still being written.
+func TestMalformedHolderRecoveryKeepsFreshAndReclaimsAged(t *testing.T) {
+	isolateLockEnv(t)
+	name := "malformed-holder-recovery-" + uniqueSuffix(t)
+	path := filepath.Join(lockDir(name), "holder.json")
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	require.NoError(t, os.WriteFile(path, []byte("{"), 0o600))
+	record := Record{PID: os.Getpid(), Command: "replacement", Token: "new-token", StartedAt: time.Now()}
+	taken, err := takeHolder(path, record)
+	require.NoError(t, err)
+	require.False(t, taken, "fresh malformed legacy file may still have an in-place writer")
+	contents, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "{", string(contents))
+	old := time.Now().Add(-slotStaleGrace - time.Second)
+	require.NoError(t, os.Chtimes(path, old, old))
+	taken, err = takeHolder(path, record)
+	require.NoError(t, err)
+	if !taken {
+		taken, err = takeHolder(path, record)
+		require.NoError(t, err)
+	}
+	require.True(t, taken, "aged malformed file should become claimable on the following poll")
+	var recovered Record
+	require.NoError(t, readJSON(path, &recovered))
+	require.Equal(t, record.Token, recovered.Token)
+	require.NoError(t, (&Handle{path: path, token: record.Token}).Release())
+}
+
+// Breaking line: the brokenRecordAlive check in takeHolder.
+func TestBrokenHolderOfALiveProcessIsKept(t *testing.T) {
+	isolateLockEnv(t)
+	path := filepath.Join(lockDir("cut-live-holder-"+uniqueSuffix(t)), "holder.json")
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	cut := fmt.Sprintf(`{"pid":%d,"command":`, os.Getpid())
+	require.NoError(t, os.WriteFile(path, []byte(cut), 0o600))
+	old := time.Now().Add(-slotStaleGrace - time.Second)
+	require.NoError(t, os.Chtimes(path, old, old))
+	taken, err := takeHolder(path, Record{PID: os.Getpid(), Token: "new"})
+	require.NoError(t, err)
+	require.False(t, taken)
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, cut, string(data))
+}
+
+// Breaking line: the writeJSONExclusive fallback of writeWaiterExclusive.
+func TestAcquireWorksWithoutHardLinks(t *testing.T) {
+	isolateLockEnv(t)
+	previous := linkFile
+	linkFile = func(string, string) error { return errors.New("hard links are not supported") }
+	t.Cleanup(func() { linkFile = previous })
+	h, err := Acquire(context.Background(), "no-links-"+uniqueSuffix(t), Record{Command: "go test"}, time.Second)
+	require.NoError(t, err)
+	require.NoError(t, h.Release())
+}
+
+// Breaks if List silently omits an unreadable holder record.
+func TestListShowsBrokenHolderRecord(t *testing.T) {
+	isolateLockEnv(t)
+	base := filepath.Join(lockRoot(), "broken-holder-fixture")
+	require.NoError(t, os.MkdirAll(base, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(base, "holder.json"), []byte("{"), 0o600))
+	entries, err := List()
+	require.NoError(t, err)
+	var found *Entry
+	for i := range entries {
+		if entries[i].Name == "broken-holder-fixture" {
+			found = &entries[i]
+			break
+		}
+	}
+	require.NotNil(t, found)
+	require.True(t, found.HolderBroken)
+}
+
 func TestStaleHolderTakeover(t *testing.T) {
 	isolateLockEnv(t)
 	name := "dead-holder-" + uniqueSuffix(t)
@@ -58,13 +154,29 @@ func TestAcquireSkipsDeadWaiterAtHead(t *testing.T) {
 	require.True(t, os.IsNotExist(statErr), "the dead waiter record must be removed")
 }
 
-// A half-written (unreadable) waiter record is treated as alive and kept.
+// Breaks if firstWaiter keeps an unreadable dead-filename waiter at FIFO head.
+func TestAcquireReclaimsCorruptDeadWaiterFilename(t *testing.T) {
+	isolateLockEnv(t)
+	name := "corrupt-dead-waiter-" + uniqueSuffix(t)
+	waitDir := filepath.Join(lockDir(name), "waiters")
+	require.NoError(t, os.MkdirAll(waitDir, 0o755))
+	path := filepath.Join(waitDir, fmt.Sprintf("%020d-%010d-%d.json", 1, 99999999, 1))
+	require.NoError(t, os.WriteFile(path, []byte("{"), 0o600))
+	h, err := Acquire(context.Background(), name, Record{Command: "live"}, time.Second)
+	require.NoError(t, err, "a corrupt waiter with a dead filename PID must not block FIFO")
+	require.NoError(t, h.Release())
+	_, err = os.Stat(path)
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+// A half-written record of a live process is kept: it may be written right now.
+
 func TestAcquireKeepsUnreadableWaiterRecord(t *testing.T) {
 	isolateLockEnv(t)
 	name := "partial-waiter-" + uniqueSuffix(t)
 	waitDir := filepath.Join(lockDir(name), "waiters")
 	require.NoError(t, os.MkdirAll(waitDir, 0o755))
-	partial := filepath.Join(waitDir, fmt.Sprintf("%020d-%010d-%d.json", 1, 1, 1))
+	partial := filepath.Join(waitDir, fmt.Sprintf("%020d-%010d-%d.json", 1, os.Getpid(), 1))
 	require.NoError(t, os.WriteFile(partial, []byte("{"), 0o600))
 	first, err := firstWaiter(waitDir)
 	require.NoError(t, err)
