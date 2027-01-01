@@ -62,6 +62,7 @@ func ReadGitSnapshot(ctx context.Context, dir string) GitSnapshot {
 		snap.Head = strings.TrimSpace(head)
 	}
 	snap.Root, snap.Untracked = readUntracked(ctx, dir)
+	snap.Tracked = readTracked(snap.Root, snap.Status)
 	return snap
 }
 

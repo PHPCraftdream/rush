@@ -176,6 +176,15 @@ func runWorktreeMerge(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	mergeInProgress, err := gitcmd.HasMergeHead(ctx, targetPath)
+	if err != nil {
+		return fmt.Errorf("could not inspect target merge state in %s: %w; check `git status` before merging",
+			targetPath, err)
+	}
+	if mergeInProgress {
+		return fmt.Errorf("target worktree %s already has a merge in progress; finish it or run `git merge --abort` there before merging",
+			targetPath)
+	}
 	targetDirty, err := gitcmd.IsDirty(ctx, targetPath)
 	if err != nil {
 		return err
@@ -203,8 +212,26 @@ func runWorktreeMerge(cmd *cobra.Command, args []string) error {
 		}
 	}
 
+	// Resolve branch tips from their fully-qualified refs so a same-named tag
+	// cannot shadow either worktree branch.
+	laneRef := "refs/heads/" + plan.Branch
+	targetRef := "refs/heads/" + into
+	laneTip, err := gitcmd.ResolveCommit(ctx, mainRoot, laneRef)
+	if err != nil {
+		return fmt.Errorf("could not resolve lane branch %s: %w", laneRef, err)
+	}
+	targetTip, err := gitcmd.ResolveCommit(ctx, mainRoot, targetRef)
+	if err != nil {
+		return fmt.Errorf("could not resolve target branch %s: %w", targetRef, err)
+	}
+
 	// Already merged: lane tip is an ancestor of the target tip.
-	if ancestor, err := gitcmd.IsAncestor(ctx, mainRoot, plan.Branch, into); err == nil && ancestor {
+	ancestor, err := gitcmd.IsAncestor(ctx, mainRoot, laneTip, targetTip)
+	if err != nil {
+		return fmt.Errorf("could not check whether %s is already merged into %s: %w",
+			laneRef, targetRef, err)
+	}
+	if ancestor {
 		report := worktreeMergeReport{
 			Slug: slug, LaneBranch: plan.Branch, Target: into,
 			Result: "already_merged",
@@ -214,9 +241,11 @@ func runWorktreeMerge(cmd *cobra.Command, args []string) error {
 	}
 
 	if dryRun {
-		return wtMergeDryRun(cmd, ctx, targetPath, into, slug, plan.Branch, asJSON)
+		return wtMergeDryRun(cmd, ctx, targetPath, into, slug, plan.Branch,
+			targetRef, laneRef, asJSON)
 	}
-	return wtMergeReal(cmd, ctx, targetPath, into, slug, plan.Branch, ff, message, keepConflicts, asJSON)
+	return wtMergeReal(cmd, ctx, targetPath, into, slug, plan.Branch,
+		targetTip, laneRef, laneTip, ff, message, keepConflicts, asJSON)
 }
 
 // wtMergeResolveTarget finds the single worktree with branch checked
@@ -261,27 +290,43 @@ func wtMergeCommitMessage(laneBranch, into, extra string) string {
 // wtMergeReal runs the real merge in the target worktree.
 func wtMergeReal(
 	cmd *cobra.Command, ctx context.Context, targetPath, into, slug, laneBranch string,
-	ff bool, message string, keepConflicts, asJSON bool,
+	targetTip, laneRef, laneTip string, ff bool, message string,
+	keepConflicts, asJSON bool,
 ) error {
-	args := []string{"merge"}
+	args := []string{"merge", "--commit", "--no-squash"}
 	if ff {
 		args = append(args, "--ff")
 	} else {
 		args = append(args, "--no-ff")
 	}
-	args = append(args, "-m", wtMergeCommitMessage(laneBranch, into, message), laneBranch)
+	args = append(args, "-m", wtMergeCommitMessage(laneBranch, into, message), laneRef)
 
 	// P2b: capture the target's pre-merge HEAD BEFORE merging so the
 	// files report is diff pre..head (head^1..head is wrong for a
 	// fast-forward, where head has no first-parent relation to pre).
-	pre, preErr := GitIn(ctx, targetPath, "rev-parse", "HEAD")
+	pre, preErr := gitcmd.ResolveCommit(ctx, targetPath, "HEAD")
 	if preErr != nil {
-		return preErr
+		return fmt.Errorf("could not resolve target HEAD in %s before merging: %w",
+			targetPath, preErr)
+	}
+	if pre != targetTip {
+		return fmt.Errorf("target branch %s moved from %s to %s before merging; rerun the merge after reviewing the target state",
+			into, targetTip, pre)
+	}
+	currentLaneTip, laneErr := gitcmd.ResolveCommit(ctx, targetPath, laneRef)
+	if laneErr != nil {
+		return fmt.Errorf("could not resolve lane branch %s in %s before merging: %w",
+			laneRef, targetPath, laneErr)
+	}
+	if currentLaneTip != laneTip {
+		return fmt.Errorf("lane branch %s moved from %s to %s before merging; rerun the merge after reviewing the lane state",
+			laneRef, laneTip, currentLaneTip)
 	}
 
 	_, mergeErr := gitcmd.Combined(ctx, targetPath, args...)
 	if mergeErr == nil {
-		return wtMergeReportMerged(cmd, ctx, targetPath, slug, laneBranch, into, pre, asJSON)
+		return wtMergeReportMerged(cmd, ctx, targetPath, slug, laneBranch, into,
+			pre, laneTip, asJSON)
 	}
 
 	code, ok := gitcmd.ExitCode(mergeErr)
@@ -379,11 +424,39 @@ func wtMergeConflictsFromStatus(ctx context.Context, targetPath string) ([]Workt
 
 // wtMergeReportMerged prints the success report after a real merge.
 func wtMergeReportMerged(
-	cmd *cobra.Command, ctx context.Context, targetPath, slug, laneBranch, into, pre string, asJSON bool,
+	cmd *cobra.Command, ctx context.Context, targetPath, slug, laneBranch, into,
+	pre, laneTip string, asJSON bool,
 ) error {
 	head, err := GitIn(ctx, targetPath, "rev-parse", "HEAD")
 	if err != nil {
-		return err
+		return fmt.Errorf("merge of %s into %s returned success but HEAD could not be verified in %s: %w; inspect the worktree state before proceeding",
+			laneBranch, into, targetPath, err)
+	}
+	mergeInProgress, err := gitcmd.HasMergeHead(ctx, targetPath)
+	if err != nil {
+		return fmt.Errorf("merge of %s into %s returned success but merge state could not be verified in %s: %w; inspect `git status` before proceeding",
+			laneBranch, into, targetPath, err)
+	}
+	if mergeInProgress {
+		return fmt.Errorf("merge of %s into %s returned success but left MERGE_HEAD in %s; finish the merge or run `git merge --abort` there",
+			laneBranch, into, targetPath)
+	}
+	for _, expected := range []struct {
+		label string
+		tip   string
+	}{
+		{label: "original target tip", tip: pre},
+		{label: "lane tip", tip: laneTip},
+	} {
+		ancestor, ancestorErr := gitcmd.IsAncestor(ctx, targetPath, expected.tip, head)
+		if ancestorErr != nil {
+			return fmt.Errorf("merge of %s into %s returned success but could not verify that the %s is contained in HEAD %s: %w; inspect `git status` in %s",
+				laneBranch, into, expected.label, head, ancestorErr, targetPath)
+		}
+		if !ancestor {
+			return fmt.Errorf("merge of %s into %s returned success but the %s %s is not an ancestor of HEAD %s; inspect `git status` in %s and run `git reset --merge %s` only if no other changes need to be kept",
+				laneBranch, into, expected.label, expected.tip, head, targetPath, pre)
+		}
 	}
 	files, err := wtMergeNameStatus(ctx, targetPath, pre, head)
 	if err != nil {
@@ -418,10 +491,11 @@ func wtMergeNameStatus(ctx context.Context, dir, from, to string) ([]WorktreeMer
 // wtMergeDryRun computes the merge outcome with git merge-tree
 // --write-tree without touching anything.
 func wtMergeDryRun(
-	cmd *cobra.Command, ctx context.Context, targetPath, into, slug, laneBranch string, asJSON bool,
+	cmd *cobra.Command, ctx context.Context, targetPath, into, slug, laneBranch,
+	targetRef, laneRef string, asJSON bool,
 ) error {
 	out, err := gitcmd.Combined(ctx, targetPath,
-		"merge-tree", "--write-tree", into, laneBranch)
+		"merge-tree", "--write-tree", targetRef, laneRef)
 	report := worktreeMergeReport{
 		Slug: slug, LaneBranch: laneBranch, Target: into,
 		Files: []WorktreeMergeFile{}, Conflicts: []WorktreeMergeConflict{},
@@ -432,7 +506,7 @@ func wtMergeDryRun(
 		// same view a real merge would produce (diff pre..head).
 		lines := strings.Split(out, "\n")
 		if len(lines) > 0 && strings.TrimSpace(lines[0]) != "" {
-			files, listErr := wtMergeNameStatus(ctx, targetPath, into, strings.TrimSpace(lines[0]))
+			files, listErr := wtMergeNameStatus(ctx, targetPath, targetRef, strings.TrimSpace(lines[0]))
 			if listErr != nil {
 				return listErr
 			}

@@ -2,7 +2,10 @@ package gitcmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 )
@@ -118,6 +121,33 @@ func BranchExists(ctx context.Context, dir, branch string) (bool, error) {
 		return false, fmt.Errorf("git show-ref exited %d for refs/heads/%s", code, branch)
 	}
 	return false, fmt.Errorf("git show-ref could not start: %w", err)
+}
+
+// ResolveCommit returns the object ID of ref after verifying that it peels to a
+// commit. Callers can pass fully-qualified refs to avoid revision-name
+// precedence such as a tag shadowing a branch.
+func ResolveCommit(ctx context.Context, dir, ref string) (string, error) {
+	if ref == "" {
+		return "", fmt.Errorf("git commit ref must not be empty")
+	}
+	return In(ctx, dir, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
+}
+
+// HasMergeHead reports whether a merge is in progress in dir. It looks for the
+// file: as a revision the name could also be a tag.
+func HasMergeHead(ctx context.Context, dir string) (bool, error) {
+	path, err := In(ctx, dir, "rev-parse", "--git-path", "MERGE_HEAD")
+	if err != nil {
+		return false, fmt.Errorf("could not locate MERGE_HEAD in %s: %w", dir, err)
+	}
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(dir, path)
+	}
+	_, err = os.Stat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // IsAncestor reports whether commit a is an ancestor of commit b in dir.
