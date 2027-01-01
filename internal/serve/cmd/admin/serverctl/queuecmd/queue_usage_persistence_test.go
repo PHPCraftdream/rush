@@ -424,6 +424,15 @@ func TestQueueAdd_BaseOrBranchWithoutWorktreeRefused(t *testing.T) {
 	assert.Empty(t, listJSON(t, env))
 }
 
+// Breaking edit: drop the IsNaN or IsInf check of queue add; such a limit is never reached.
+func TestQueueAdd_NonFiniteMaxCostRefused(t *testing.T) {
+	env := newQueueTestEnv(t)
+	for _, value := range []string{"NaN", "+Inf", "-Inf"} {
+		require.ErrorContains(t, addPromptErr(t, env, "p", map[string]string{"max-cost": value}), "--max-cost: invalid value")
+	}
+	assert.Empty(t, listJSON(t, env))
+}
+
 func TestQueueAdd_DuplicateWorktreeSlugRefused(t *testing.T) {
 	env := newQueueTestEnv(t)
 	first := addPrompt(t, env, "one", map[string]string{"worktree": "lane-dup"})

@@ -302,7 +302,7 @@ func (ts *turnStream) onStepFinish(stepResult fantasy.StepResult) error {
 	persistErr := ts.persistStepFinish()
 	ts.recordPersistError(errors.Join(finishErr, persistErr))
 	ts.a.getMailbox(ts.call.SessionID).ConfirmWebInjects() // the step was answered
-	if err := ts.enforceRunawayCaps(updatedSession); err != nil {
+	if err := ts.enforceRunawayCaps(updatedSession, finishReason); err != nil {
 		if persistErr != nil {
 			slog.Warn("agent: step finish not persisted before a cap abort", "session_id", ts.call.SessionID, "err", persistErr)
 		}
@@ -627,6 +627,7 @@ func (ts *turnStream) applyStepUsage(stepResult fantasy.StepResult) (session.Ses
 	usage = provauth.NormalizeProviderUsage(ts.smartModel.Model.Provider(), usage)
 	ts.logCacheStepUsage(usage, estimated, stepResult.ProviderMetadata)
 	ts.runTotalTokens = provauth.AddStepUsageTokens(ts.runTotalTokens, usage)
+	agentcall.AddRunTokens(ts.ctx, ts.call.MaxTokens, provauth.AddStepUsageTokens(0, usage))
 	if ts.recovery != nil {
 		ts.recovery.Spent.Add(provauth.AddStepUsageTokens(0, usage))
 	}
@@ -672,7 +673,7 @@ func (ts *turnStream) applyStepUsage(stepResult fantasy.StepResult) (session.Ses
 // activeRequests entry before the turn ends silently turns these aborts
 // into no-ops: the error is returned but the turn keeps running. Pinned by
 // TestActiveRequests_HoldsLiveCancelDuringTurn.
-func (ts *turnStream) enforceRunawayCaps(updatedSession session.Session) error {
+func (ts *turnStream) enforceRunawayCaps(updatedSession session.Session, finishReason message.FinishReason) error {
 	canc, cancErr := ts.a.sessions.IsCancelRequested(ts.ctx, ts.call.SessionID)
 	if cancErr != nil {
 		// A failed read is NOT treated as a cancellation: a transient
@@ -727,7 +728,8 @@ func (ts *turnStream) enforceRunawayCaps(updatedSession session.Session) error {
 	if ts.recovery != nil {
 		totalTokens = ts.recovery.Spent.Load()
 	}
-	if ts.call.MaxTokens > 0 && totalTokens > ts.call.MaxTokens {
+	if ts.call.MaxTokens > 0 && (totalTokens > ts.call.MaxTokens ||
+		(totalTokens == ts.call.MaxTokens && finishReason == message.FinishReasonToolUse)) {
 		slog.Warn(
 			"agent: aborting — max-tokens exceeded",
 			"session_id", ts.call.SessionID,

@@ -51,7 +51,7 @@ func TestApplyStepUsageEnforcesTotalTokensIndependentOfCumulativeUsage(t *testin
 	}}}
 	_, err = ts.applyStepUsage(step)
 	require.NoError(t, err)
-	err = ts.enforceRunawayCaps(sess)
+	err = ts.enforceRunawayCaps(sess, message.FinishReasonEndTurn)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "750 tokens exceeds max 500")
 }
@@ -81,10 +81,10 @@ func TestApplyStepUsageEnforcesCumulativeTokenCap(t *testing.T) {
 		_, err := ts.applyStepUsage(step)
 		require.NoError(t, err)
 		if i == 0 {
-			require.NoError(t, ts.enforceRunawayCaps(sess), "one step stays under the 150-token cap")
+			require.NoError(t, ts.enforceRunawayCaps(sess, message.FinishReasonEndTurn), "one step stays under the 150-token cap")
 			continue
 		}
-		err = ts.enforceRunawayCaps(sess)
+		err = ts.enforceRunawayCaps(sess, message.FinishReasonEndTurn)
 		require.Error(t, err, "two steps total 200 tokens and must exceed the cap")
 		require.Contains(t, err.Error(), "200 tokens exceeds max 150")
 	}
@@ -120,7 +120,7 @@ func TestApplyStepUsageCLICostAndSpentCap(t *testing.T) {
 	spent, err := env.sessions.SubtreeBudget(t.Context(), sess.ID)
 	require.NoError(t, err)
 	require.InDelta(t, 0.2, spent, 1e-9)
-	err = ts.enforceRunawayCaps(sess)
+	err = ts.enforceRunawayCaps(sess, message.FinishReasonEndTurn)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "exceeds max")
 }

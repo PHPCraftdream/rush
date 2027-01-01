@@ -8,9 +8,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/watchdog"
 	"github.com/PHPCraftdream/rush/internal/app"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/stretchr/testify/require"
 )
 
@@ -248,6 +251,33 @@ func TestRunNonInteractiveAwaitingSealResolvesOwnerFromRunResult(t *testing.T) {
 	require.Equal(t, []string{"real-owner"}, gate.awaitedOwners(),
 		"the real session id must be awaited, not the pre-run value")
 	require.Equal(t, "FINAL", rec.buf.String())
+}
+
+func TestRunNonInteractiveAwaitingSealTimeoutNoRecordUsesSQLiteGate(t *testing.T) {
+	conn, err := db.Connect(t.Context(), t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.ReleaseConn(conn)) })
+	gate := session.NewPollingFinalizationTerminalGate(session.NewAgentFinalizationStore(conn), time.Millisecond)
+	cause := &watchdog.RunTimeoutCause{Duration: time.Second, Source: "test"}
+	ctx, cancel := context.WithTimeoutCause(t.Context(), -time.Second, cause)
+	defer cancel()
+	require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+	require.Same(t, cause, context.Cause(ctx))
+	rec := &recordingWriter{}
+	run := func(out io.Writer) (*app.RunResult, error) {
+		_, writeErr := out.Write([]byte("FINAL"))
+		return &app.RunResult{SessionID: "timeout-owner", ExitReason: "timeout"}, writeErr
+	}
+
+	// Breaking edit: ignore the timeout result and await with the expired context.
+	res, err := runNonInteractiveAwaitingSeal(ctx, gate, "timeout-owner", rec, run, nil)
+
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.Equal(t, "timeout-owner", res.SessionID)
+	require.Equal(t, "timeout", res.ExitReason)
+	require.Equal(t, "FINAL", rec.buf.String())
+	require.Equal(t, 1, rec.writes)
 }
 
 // An unresolvable owner behind a failed run needs no fail-closed refusal:

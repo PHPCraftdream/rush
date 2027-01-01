@@ -366,7 +366,9 @@ options.stream_tool_input_max_bytes and stream_tool_input_max_seconds (0 = off).
 Runaway protection:
   --max-cost 0.50     abort when session cost (USD) crosses the threshold
   --max-tokens 100k   abort when prompt+completion tokens cross the limit
-                      (supports k/M suffixes: 100k = 100000, 1M = 1000000)
+                      (supports k/M suffixes: 100k = 100000, 1M = 1000000);
+                      counts this run's turns and recovery steps, not earlier
+                      runs of the session and not sub-agents
   Both checks fire after each agent step. The session is saved with its
   partial work so you can inspect or fork from it.
   A CLI model's whole turn is one step. Inside a turn --max-tokens acts only

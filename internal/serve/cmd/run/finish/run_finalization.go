@@ -5,7 +5,9 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/watchdog"
 	"github.com/PHPCraftdream/rush/internal/app"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 )
@@ -59,9 +61,12 @@ func defaultRunFinalizationGate() session.FinalizationTerminalGate {
 //
 // The ctx is passed through as-is: it already carries the `rush run`
 // deadline installed by installRunDeadline, so a cancel or deadline while
-// waiting yields a finalizationGateRefusal wrapping ctx.Err(). While the
-// owner is actively running, stream mode loses token liveness — the output
-// arrives only after the seal — which is exactly the requested behavior.
+// waiting yields a finalizationGateRefusal wrapping ctx.Err(). A finished
+// run-timeout may use one bounded, detached wait so finalization can seal
+// after the run context expires; all other cancellation and gate errors stay
+// fail-closed. While the owner is actively running, stream mode loses token
+// liveness — the output arrives only after the seal — which is exactly the
+// requested behavior.
 //
 // The owner's finalization record is created DURING the run, so the owner is
 // resolved after it returns: resolveOwnerAfterRun maps the run result to the
@@ -101,7 +106,15 @@ func runNonInteractiveAwaitingSeal(
 		}
 		return res, runErr
 	}
-	if err := gate.AwaitSealed(ctx, owner); err != nil {
+	awaitCtx := ctx
+	if res != nil && res.ExitReason == "timeout" {
+		if cause, ok := context.Cause(ctx).(*watchdog.RunTimeoutCause); ok && cause != nil {
+			var cancel context.CancelFunc
+			awaitCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			defer cancel()
+		}
+	}
+	if err := gate.AwaitSealed(awaitCtx, owner); err != nil {
 		// Fail-closed: discard the held output, do not print it.
 		return res, &finalizationGateRefusal{
 			OwnerSessionID: owner,

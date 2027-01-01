@@ -260,12 +260,42 @@ func TestRunNonInteractive_StopDuringProviderStreamPreservesPartialText(t *testi
 	}
 }
 
-// B1: --max-tokens: the Drain's step crosses the cap and is aborted, but the
-// step is a recorded reaction, so the loop ends -- with an error -- instead of
-// paying for the same reaction again and again.
-//
-// Revert-check: restoring the old onStepFinish order (caps before the
-// reaction write) leaves the notice unreacted and this test goes red.
+// B1 pins the run-wide paid-step budget when usage snapshots repeat.
+// Breaking edit: removing meter.Add loses the second paid step from the cap.
+func TestRunNonInteractive_TokenCapDrainCountsPaidSteps(t *testing.T) {
+	h := newLoopHarness(t, func(_ *loopHarness, w http.ResponseWriter, _ []byte, drain bool, _ int) {
+		if drain {
+			loopText(w, "drain-step", "answer", 11, 3)
+			return
+		}
+		loopText(w, "first-step", "answer", 11, 3)
+	})
+	h.afterFirstTurn(h.seedDebt)
+
+	res, _, err := h.run(loopCtx(t), RunOverrides{MaxTokens: 20})
+
+	require.Error(t, err, "the Drain crosses the cap")
+	require.NotNil(t, res)
+	require.EqualValues(t, 2, h.requests.Load(), "the first turn and one paid Drain")
+	require.EqualValues(t, 28, res.Usage.DeltaTokens, "both paid steps count despite repeated snapshots")
+}
+
+// Breaking edit: changing >= to > allows another turn at the exact token cap.
+func TestRunNonInteractive_TokenCapExactPreflight(t *testing.T) {
+	h := newLoopHarness(t, func(_ *loopHarness, w http.ResponseWriter, _ []byte, _ bool, _ int) {
+		loopText(w, "first-step", "answer", 11, 3)
+	})
+	h.afterFirstTurn(h.seedDebt)
+
+	res, _, err := h.run(loopCtx(t), RunOverrides{MaxTokens: 14})
+
+	require.Error(t, err, "an exact cap prevents the next turn")
+	require.NotNil(t, res)
+	require.EqualValues(t, 1, h.requests.Load(), "the Drain is rejected by preflight")
+	require.EqualValues(t, 14, res.Usage.DeltaTokens)
+}
+
+// Snapshot counters repeat the prior step when usage declines.
 func TestRunNonInteractive_TokenCapDrainEndsLoop(t *testing.T) {
 	h := newLoopHarness(t, func(h *loopHarness, w http.ResponseWriter, _ []byte, drain bool, _ int) {
 		if drain {

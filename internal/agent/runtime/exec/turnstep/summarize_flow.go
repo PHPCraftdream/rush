@@ -655,6 +655,7 @@ func (c *Recovery) RunSummarizeSilentForRecovery(ctx context.Context, sessionID 
 		recoveryAccounted = true
 		if !recoverySpentAdded {
 			state.Spent.Add(recoverySpent)
+			agentcall.AddRunTokens(ctx, state.MaxTokens, recoverySpent)
 			recoverySpentAdded = true
 		}
 		accountCtx, accountCancel := context.WithTimeout(context.WithoutCancel(ctx), provauth.SummaryCommitMaxDuration)
@@ -664,7 +665,9 @@ func (c *Recovery) RunSummarizeSilentForRecovery(ctx context.Context, sessionID 
 	if validationErr := validateSummaryResult(resp, smartModel.Model.Provider(), smartModel.Model.Model()); validationErr != nil {
 		accountErr := accountDiscardedSummaryResult(ctx, sessionID, smartModel, resp, c.host.CompactionSessions(), provauth.NormalizeProviderUsage, c.host.UpdateSessionUsage, c.host.OpenrouterCost, provauth.SummaryCommitMaxDuration)
 		if recovery && resp != nil {
-			state.Spent.Add(provauth.AddStepUsageTokens(0, provauth.NormalizeProviderUsage(smartModel.Model.Provider(), resp.TotalUsage)))
+			spent := provauth.AddStepUsageTokens(0, provauth.NormalizeProviderUsage(smartModel.Model.Provider(), resp.TotalUsage))
+			state.Spent.Add(spent)
+			agentcall.AddRunTokens(ctx, state.MaxTokens, spent)
 		}
 		cleanupErr := provauth.CleanupUncommittedSummary(c.host.CompactionMessages(), ctx, sessionID, summaryMessage.ID, nil)
 		return errors.Join(validationErr, accountErr, cleanupErr)
@@ -688,7 +691,8 @@ func (c *Recovery) RunSummarizeSilentForRecovery(ctx context.Context, sessionID 
 			capacityErr = errors.Join(capacityErr, errors.New("automatic context recovery summary was empty"))
 		}
 		var tokenErr error
-		if state.MaxTokens > 0 && state.Spent.Load()+recoverySpent > state.MaxTokens {
+		// At the cap exactly nothing is left for the continuation.
+		if state.MaxTokens > 0 && state.Spent.Load()+recoverySpent >= state.MaxTokens {
 			tokenErr = errors.New("automatic context recovery would exceed the call token cap")
 		}
 		costErr := c.host.CheckRecoverySummaryCost(ctx, sessionID, state.MaxCost, recoveryCostDelta)
@@ -704,6 +708,7 @@ func (c *Recovery) RunSummarizeSilentForRecovery(ctx context.Context, sessionID 
 			return provauth.CleanupUncommittedSummary(c.host.CompactionMessages(), ctx, sessionID, summaryMessage.ID, errors.Join(capacityErr, tokenErr, costErr, accountErr))
 		}
 		state.Spent.Add(recoverySpent)
+		agentcall.AddRunTokens(ctx, state.MaxTokens, recoverySpent)
 		recoverySpentAdded = true
 	}
 	summaryMessage.AddFinish(message.FinishReasonEndTurn, "", "")

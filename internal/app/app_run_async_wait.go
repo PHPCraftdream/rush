@@ -213,12 +213,11 @@ func pt2SoleTaskLabel(ctx context.Context, q *db.Queries, n batchsession.BatchLi
 // stopError is the run's end by its own limits or by the operator (nil when
 // neither applies): --max-cost compares the SUBTREE BUDGET (#1130: own +
 // delegation children, minus the reset base — the same query the agent's
-// enforceRunawayCaps runs), --max-tokens compares the root row's token
-// snapshots (per-node counters, not tree-summed). Both are read before every
-// paid turn and at every wake of a wait on running work or on the launch
-// gate (at least every 5s), so a crossed cap or a cancel takes effect within
-// one step, not when the awaited work ends (R7C-1, R8B-3): a delegated child
-// charges its own cost_self the moment it spends, and the next budget read
+// enforceRunawayCaps runs), --max-tokens the run's own token meter. Both are
+// read before every paid turn and at every wake of a wait on running work or
+// on the launch gate (at least every 5s), so a crossed cap or a cancel takes
+// effect within one step, not when the awaited work ends (R7C-1, R8B-3): a
+// delegated child charges its own cost_self the moment it spends, and the next budget read
 // sees it. The exit goes through exitPrecheck: envelope, ended_reason,
 // --on-finish, and the caller's Shutdown cancels the run's jobs as Ctrl-C does.
 func (l *cliLoop) stopError() error {
@@ -273,9 +272,14 @@ func (l *cliLoop) capExceeded(sess sessionservice.Session) error {
 		// A failed budget read is not an abort: like stopError's snapshot
 		// read, a transient DB error is no evidence the cap is crossed.
 	}
-	if total := sess.PromptTokens + sess.CompletionTokens; l.overrides.MaxTokens > 0 && total > l.overrides.MaxTokens {
-		return &runIncompleteError{Reason: "error", Detail: fmt.Sprintf(
-			"session %s aborted: %d tokens exceeds max %d", l.sessionID, total, l.overrides.MaxTokens)}
+	if l.overrides.MaxTokens > 0 {
+		total := sess.PromptTokens + sess.CompletionTokens
+		if l.runTokenMeter != nil {
+			total = l.runTokenMeter.Load()
+		}
+		if total > l.overrides.MaxTokens {
+			return &runIncompleteError{Reason: "error", Detail: fmt.Sprintf("session %s aborted: %d tokens exceeds max %d", l.sessionID, total, l.overrides.MaxTokens)}
+		}
 	}
 	return nil
 }
@@ -405,6 +409,10 @@ func (l *cliLoop) todoNudgeDue() bool {
 // after a non-replayable provider failure. Cancellation, stop, queued
 // reminders, and questions keep their own paths.
 func (l *cliLoop) nudgePhase() cliStepResult {
+	if err := l.turnBudgetError(); err != nil {
+		final, exitErr := l.exitPrecheck(err)
+		return cliStepResult{ev: evNudgeEnded, final: final, err: exitErr}
+	}
 	if err := l.stopError(); err != nil {
 		final, exitErr := l.exitPrecheck(err)
 		return cliStepResult{ev: evNudgeEnded, final: final, err: exitErr}
@@ -458,7 +466,7 @@ func (l *cliLoop) runTodoNudgeTurn() (*RunResult, *bytes.Buffer, error) {
 	// The loop-private controls travel through the exported control API
 	// (design §3.3).
 	req := RunRequest{
-		Prompt: todoNudgePrompt, Overrides: l.turnOverrides, Mode: l.mode,
+		Prompt: todoNudgePrompt, Overrides: l.turnOverridesForNextTurn(), Mode: l.mode,
 		ContinueSessionID: l.sessionID,
 		Origin:            l.overrides.Origin, Stdout: turnOutput, Stderr: l.errOut(),
 		HideSpinner: l.hideSpinner,
@@ -545,6 +553,7 @@ func (l *cliLoop) runWaitingInterrupt(messageID string) error {
 		return fmt.Errorf("rush run: interrupt requires the durable run queue")
 	}
 	before := l.sessionUsage()
+	recorded, known := l.recordedTokens()
 	if err := l.host.drainPendingBeforeRun(l.ctx, l.sessionID, l.errOut()); err != nil {
 		return err
 	}
@@ -604,6 +613,9 @@ func (l *cliLoop) runWaitingInterrupt(messageID string) error {
 	result := buildRunResult(l.sessionID, text, notes, string(final.FinishReason()), nil, false, counts, tokens, cost, time.Since(l.started), "", "", stripped, stripError, stripReason, subOutputs, "")
 	if usage, err := l.env.Messages().UsageBySession(l.ctx, l.sessionID); err == nil {
 		result.Usage.Session = buildSessionUsageInfo(usage)
+	}
+	if total, ok := l.recordedTokens(); ok && known && l.runTokenMeter != nil {
+		l.runTokenMeter.Add(max(total-recorded, 0))
 	}
 	l.flushQueuedUsage(before)
 	l.tot.add(&result)

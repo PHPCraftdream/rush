@@ -41,8 +41,10 @@ type PassConfig struct {
 	MaxAttempts int
 	// MaxCost is --max-cost (0 = no cap); Spent reads the session's
 	// cumulative subtree budget for the pre-attempt refusal.
-	MaxCost float64
-	Spent   func(ctx context.Context, sessionID string) (spent float64, known bool)
+	MaxCost   float64
+	MaxTokens int64
+	Overrides *app.RunOverrides
+	Spent     func(ctx context.Context, sessionID string) (spent float64, known bool)
 	// Canceled reports, and consumes, a `sessions cancel` that landed after
 	// the previous attempt's last check: the next attempt's admission would
 	// clear it as stale.
@@ -84,6 +86,7 @@ func RunUntilPass(ctx context.Context, cfg PassConfig) (*app.RunResult, error) {
 	var lastRes *app.RunResult
 	var lastErr error
 	var lastBuf *bytes.Buffer
+	var spentTokens int64
 	startAll := time.Now()
 
 	for n := 1; n <= cfg.MaxAttempts; n++ {
@@ -108,6 +111,20 @@ func RunUntilPass(ctx context.Context, cfg PassConfig) (*app.RunResult, error) {
 			lastErr = err
 			break
 		}
+		if n > 1 && cfg.MaxTokens > 0 && spentTokens >= cfg.MaxTokens {
+			err := tokenBudgetError(n, sessionID, spentTokens, cfg.MaxTokens)
+			if lastRes != nil {
+				lastRes.ExitReason, lastRes.Error = "error", err.Error()
+			}
+			lastErr = err
+			break
+		}
+		if cfg.Overrides != nil {
+			cfg.Overrides.AutomaticRetry = n > 1
+			if cfg.MaxTokens > 0 {
+				cfg.Overrides.MaxTokens = max(cfg.MaxTokens-spentTokens, 0)
+			}
+		}
 		start := time.Now()
 		buf := &bytes.Buffer{}
 		out := io.Writer(buf)
@@ -128,6 +145,9 @@ func RunUntilPass(ctx context.Context, cfg PassConfig) (*app.RunResult, error) {
 		}
 		attempts = append(attempts, att)
 		lastRes, lastErr = res, err
+		if res != nil {
+			spentTokens += max(res.Usage.DeltaTokens, 0)
+		}
 		if attemptMode != app.RunModeStream {
 			lastBuf = buf
 		}
@@ -208,6 +228,10 @@ func (s stopRefusal) reason() string {
 		return "stopped"
 	}
 	return "error"
+}
+
+func tokenBudgetError(n int, sessionID string, spent, cap int64) error {
+	return &app.RunIncompleteError{Reason: "error", Detail: fmt.Sprintf("--until-review-pass: token budget exhausted before attempt %d: session %q spent %d tokens against --max-tokens %d", n, sessionID, spent, cap)}
 }
 
 func preAttemptExitReason(err error) string {

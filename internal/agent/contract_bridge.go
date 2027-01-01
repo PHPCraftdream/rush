@@ -10,6 +10,7 @@ package agent
 import (
 	"context"
 	"io"
+	"sync/atomic"
 
 	"charm.land/fantasy"
 
@@ -145,6 +146,10 @@ func EnsureCallBuildScope(opts *CallOptions) *buildResourceScope {
 func newBuildResourceScope() *buildResourceScope { return agentcall.NewBuildResourceScope() }
 
 // thin delegate to agentcall (name kept for staying/external callers).
+func WithRunTokenMeter(ctx context.Context, meter *atomic.Int64) context.Context {
+	return agentcall.WithRunTokenMeter(ctx, meter)
+}
+
 func WithRateLimitNotifySink(ctx context.Context, w io.Writer) context.Context {
 	return agentcall.WithRateLimitNotifySink(ctx, w)
 }
