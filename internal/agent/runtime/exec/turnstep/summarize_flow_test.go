@@ -91,7 +91,16 @@ func (s shortHistorySessions) Get(_ context.Context, id string) (session.Session
 	return session.Session{ID: id}, nil
 }
 
-// shortHistoryHost implements only the two reads the early return needs: any
+type shortHistoryMessages struct {
+	message.Service
+	msgs []message.Message
+}
+
+func (m shortHistoryMessages) List(context.Context, string) ([]message.Message, error) {
+	return m.msgs, nil
+}
+
+// shortHistoryHost implements only the reads the early return needs: any
 // other host method nil-panics, so a pass proves the flow stopped there.
 type shortHistoryHost struct {
 	RecoveryHost
@@ -104,6 +113,10 @@ type shortHistoryHost struct {
 func (h *shortHistoryHost) CompactionSessions() session.Service {
 	h.compactionSessions++
 	return shortHistorySessions{gets: &h.sessionGets}
+}
+
+func (h *shortHistoryHost) CompactionMessages() message.Service {
+	return shortHistoryMessages{msgs: h.msgs}
 }
 
 func (h *shortHistoryHost) GetSessionMessages(context.Context, session.Session) ([]message.Message, error) {
